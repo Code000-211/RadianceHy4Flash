@@ -260,6 +260,22 @@ __global__ __launch_bounds__(NTHR) void r4dchain_moe_gather16(R4D_MG_PARAMS) {
     gather_body<NTHR, F32, 16, kGatherCols>(R4D_MG_ARGS, s_i, s_w);
     r4d_chain_done();
 }
+/* The quantising form chained (moe_gather_inv_i8g at a decode height). The bracket is outside the
+ * body, so the body's cross-lane amax and rotation still see the whole wave: every lane of a block
+ * reaches the wait and the add, and the launcher's shape rule (n a whole number of 256-column
+ * waves) keeps every lane live inside. */
+template <uint32_t NTHR, bool F32 = false>
+__global__ __launch_bounds__(NTHR) void r4dchain_moe_gather16_q8(R4D_MG_PARAMS,
+                                                                 uint8_t* __restrict__ q8,
+                                                                 float* __restrict__ s8,
+                                                                 uint32_t q_ld, uint32_t s_ld,
+                                                                 uint32_t g8) {
+    __shared__ int32_t s_i[kGatherSlots];
+    __shared__ float   s_w[kGatherSlots];
+    r4d_chain_wait();
+    gather_body<NTHR, F32, 16, kGatherCols, true>(R4D_MG_ARGS, s_i, s_w, q8, s8, q_ld, s_ld, g8);
+    r4d_chain_done();
+}
 #undef R4D_MG_ARGS
 #undef R4D_MG_PARAMS
 

@@ -956,6 +956,7 @@ void gather_quant_launcher_cases(std::mt19937& rng, int& cases, int& fails) {
         int M, n, g8, pin;
         bool f32w, wide;
         int axis = 0;   /* K-59's `form` axis, passed as a param with the pin off */
+        int chain = 0;  /* the `chain` parameter a chained row's launch carries (r4d_chain.h) */
     };
     const LShape shapes[] = {
         { 8, 2560, 128, 0, false, false },    /* a decode height: the sixteen-slot form */
@@ -969,6 +970,14 @@ void gather_quant_launcher_cases(std::mt19937& rng, int& cases, int& fails) {
          * ran names the axis's form and not the rule's. */
         { 48, 2560, 128, 0, false, false, 3 },
         { 48, 512, 128, 0, false, true, 2 },
+        /* With `chain`: the chained sixteen-slot form up to 64 rows, the same sums and codes (no
+         * engine record reaches the emulator, so its wait and add do nothing), and the plain forms
+         * where the chained one is not taken -- past 64 rows, and the wide form at prefill. */
+        { 1, 2560, 128, 0, false, false, 0, 1 },
+        { 8, 2560, 256, 0, true, false, 0, 1 },
+        { 64, 512, 128, 3, false, false, 0, 1 },
+        { 65, 512, 128, 3, true, false, 0, 1 },
+        { 48, 2560, 128, 0, false, true, 0, 1 },
     };
     const int k = 16, ne = 288;
     const float s_poison = -1234.5f;
@@ -1025,12 +1034,15 @@ void gather_quant_launcher_cases(std::mt19937& rng, int& cases, int& fails) {
                                sh.f32w ? RAD_F32 : RAD_BF16, M, k, k),
                            vec1(inv.inv.data(), RAD_I32, T), mat(q.data(), RAD_I8, M, n, n),
                            mat(s.data(), RAD_F32, M, nkb, nkb), mat(y.data(), RAD_BF16, M, n, n) };
-        RadParam p[4] = { pint("n", n), pint("top_k", k), pint("group", g8), pint("form", sh.axis) };
+        RadParam p[5] = { pint("n", n), pint("top_k", k), pint("group", g8) };
+        int np = 3;
+        if (sh.axis) p[np++] = pint("form", sh.axis);
+        if (sh.chain) p[np++] = pint("chain", 1);
         RadArgs a{};
         a.t = t;
         a.n_t = 6;
         a.p = p;
-        a.n_p = sh.axis ? 4 : 3;
+        a.n_p = np;
         a.world_size = 1;
         ++cases;
         if (inv.rc != RAD_OK) {
@@ -1041,11 +1053,14 @@ void gather_quant_launcher_cases(std::mt19937& rng, int& cases, int& fails) {
         r4d_moe_gather_pin_form(sh.pin);
         const int rc = r4d_rad_moe_gather_inv_i8g(&a, nullptr);
         r4d_moe_gather_pin_form(0);
-        const char* want_kernel = sh.wide ? "gather_wide_kernel" : "gather_kernel16_q8";
+        const char* want_kernel = sh.wide                 ? "gather_wide_kernel"
+                                : sh.chain && M <= 64 ? "r4dchain_moe_gather16_q8"
+                                                      : "gather_kernel16_q8";
         if (rc != RAD_OK || !std::strstr(emu_last_kernel, want_kernel)) {
             std::printf("FAIL moe_gather_inv_i8g through its launcher at M=%d n=%d g8=%d pin %d "
-                        "axis %d %s weights: rc %d, %s, wanted the %s form\n", M, n, g8, sh.pin,
-                        sh.axis, sh.f32w ? "f32" : "bf16", rc, emu_last_kernel, want_kernel);
+                        "axis %d chain %d %s weights: rc %d, %s, wanted the %s form\n", M, n, g8,
+                        sh.pin, sh.axis, sh.chain, sh.f32w ? "f32" : "bf16", rc, emu_last_kernel,
+                        want_kernel);
             ++fails;
             continue;
         }
