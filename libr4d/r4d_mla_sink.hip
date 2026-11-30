@@ -235,8 +235,12 @@ __device__ __forceinline__ void sink_spans(const SinkPro& p, const SinkMeta& m, 
 /* FUSED: the fused form (m.fused), its own instance so its accumulator's registers do not touch
  * the other forms' schedule. KB: key buffers in LDS (K-41's `kb` axis). 2 double-buffers the
  * fetched chunk so its store never waits for the chunk being read; 1 stores in place and costs a
- * third barrier a chunk, for half the LDS (a second workgroup a WGP). */
-template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, int KB = 2>
+ * third barrier a chunk, for half the LDS (a second workgroup a WGP). ROT: `kv_rot wht128` (m.rot),
+ * the rotated epilogues, its own instance too: compiled into the unrotated instances they cost no
+ * instruction on the path a launch takes, but they moved the chunk loop's schedule, and the bf16
+ * prefill rows at 64 heads a workgroup ran 16 to 52 % slower for it (#355's measurement, M 64-2048
+ * at window 512). */
+template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, int KB = 2, bool ROT = false>
 __device__ __forceinline__ void mla_sink_rows_body(
     const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt, const int* used,
     const int* cu, const int* len, const float* sinks, uint16_t* out, float* scratch, SinkMeta m,
@@ -573,13 +577,13 @@ __device__ __forceinline__ void mla_sink_rows_body(
      * epilogue's barrier below is reached by the whole block. */
     if (FUSED) fold();
     /* The rotated epilogue's half-wave exchange reads the other half of the lane's block, which is
-     * the partner lane's fold: publish the folds first. m.rot and FUSED are uniform in the block. */
-    if (FUSED && m.rot) __syncthreads();
+     * the partner lane's fold: publish the folds first. */
+    if (FUSED && ROT) __syncthreads();
     if (!mine) return;
     if (FUSED) {
         const float inv = sink_inv(acc_m, acc_d, sinks[(long)head * m.ss]);
         uint16_t* const o = out + (long)r * m.orr + (long)head * m.oh;
-        if (m.rot) {
+        if constexpr (ROT) {
             v8f v[8];
 #pragma unroll
             for (int mt = 0; mt < 8; ++mt)
@@ -603,7 +607,7 @@ __device__ __forceinline__ void mla_sink_rows_body(
         /* The sink joins the softmax once (sink_inv). One slot: the law's bytes as well. */
         const float inv = sink_inv(run_max, run_den, sinks[(long)head * m.ss]);
         uint16_t* const o = out + (long)r * m.orr + (long)head * m.oh;
-        if (m.rot) {
+        if constexpr (ROT) {
             r4d_fwht_tile<8>(value, lane);
             sink_out_rot(o, value, quarter, inv * r4d_row_i8::kRotScale, lane, true);
             return;
@@ -693,7 +697,7 @@ __device__ __forceinline__ void merge_sink_body(const float* scratch, const floa
  * is the vector-cache one; the paged form's range and table slice are read in front of it (K-29).
  * The int8 row's scales are read as the one 16-byte piece they are, from the address the row's
  * thread holds, and dequantised at the LDS stash; the audit's zero holds for that form too. */
-template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, class CH, int KB = 2>
+template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, class CH, int KB = 2, bool ROT = false>
 __global__ __launch_bounds__(HG * 128) void mla_sink_rows(
     const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt, const int* used,
     const int* cu, const int* len, const float* sinks, uint16_t* out, float* scratch, SinkMeta m) {
@@ -708,8 +712,8 @@ __global__ __launch_bounds__(HG * 128) void mla_sink_rows(
         __syncthreads();
     }
     if (CH::on) r4d_chain_wait_vec();
-    mla_sink_rows_body<HG, WIDE, KV8, SEL, FUSED, KB>(q, qrot, kv, bt, used, cu, len, sinks, out,
-                                                      scratch, m, pro, span_pages);
+    mla_sink_rows_body<HG, WIDE, KV8, SEL, FUSED, KB, ROT>(q, qrot, kv, bt, used, cu, len, sinks,
+                                                           out, scratch, m, pro, span_pages);
     if (CH::on) r4d_chain_done();
 }
 
@@ -973,16 +977,20 @@ int sink_body(const RadArgs* a, RadStream stream) {
     auto* op = (uint16_t*)o.data;
     auto* scr = (float*)a->scratch;
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && rows <= 64;   /* decode heights */
-#define SINK_EMIT4(HG, WD, K8, FU, CH, KB)                                                         \
-    R4D_EMIT(stream, (mla_sink_rows<HG, WD, K8, SEL, FU, CH, KB>),                                 \
+#define SINK_EMIT4(HG, WD, K8, FU, CH, KB, RT)                                                     \
+    R4D_EMIT(stream, (mla_sink_rows<HG, WD, K8, SEL, FU, CH, KB, RT>),                             \
              dim3((unsigned)rows, (unsigned)((heads + 16 * HG - 1) / (16 * HG)), (unsigned)splits), \
              dim3(HG * 128), 0, qp, rp, kp, bp, up, cp, lp, sp, op, scr, m)
-#define SINK_EMIT3(HG, WD, K8, FU, KB)                                                             \
-    (chain ? SINK_EMIT4(HG, WD, K8, FU, r4dchain, KB) : SINK_EMIT4(HG, WD, K8, FU, R4dUnchained, KB))
-#define SINK_EMIT2(HG, WD, K8, KB)                                                                 \
-    (fused ? SINK_EMIT3(HG, WD, K8, true, KB) : SINK_EMIT3(HG, WD, K8, false, KB))
+#define SINK_EMIT3(HG, WD, K8, FU, KB, RT)                                                         \
+    (chain ? SINK_EMIT4(HG, WD, K8, FU, r4dchain, KB, RT)                                          \
+           : SINK_EMIT4(HG, WD, K8, FU, R4dUnchained, KB, RT))
+#define SINK_EMIT2(HG, WD, K8, KB, RT)                                                             \
+    (fused ? SINK_EMIT3(HG, WD, K8, true, KB, RT) : SINK_EMIT3(HG, WD, K8, false, KB, RT))
 /* `kb`: one key buffer (a second workgroup a WGP) or two (a barrier a chunk fewer). */
-#define SINK_EMIT(HG, WD, K8) (kb == 1 ? SINK_EMIT2(HG, WD, K8, 1) : SINK_EMIT2(HG, WD, K8, 2))
+#define SINK_EMITK(HG, WD, K8, RT)                                                                 \
+    (kb == 1 ? SINK_EMIT2(HG, WD, K8, 1, RT) : SINK_EMIT2(HG, WD, K8, 2, RT))
+/* `kv_rot`: the rotated epilogues are an instance of their own (ROT above). */
+#define SINK_EMIT(HG, WD, K8) (rot ? SINK_EMITK(HG, WD, K8, true) : SINK_EMITK(HG, WD, K8, false))
     int rc;
     if (kv8) {
         if (hg == 4) rc = SINK_EMIT(4, true, true);
@@ -995,6 +1003,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
     else
         rc = wide ? SINK_EMIT(1, true, false) : SINK_EMIT(1, false, false);
 #undef SINK_EMIT
+#undef SINK_EMITK
 #undef SINK_EMIT2
 #undef SINK_EMIT3
 #undef SINK_EMIT4
