@@ -309,13 +309,10 @@ void sweep(Server& srv, bool deep) {
 TEST(every_route_answers_malformed_input_with_an_error_object) {
     FakeMultimodal mm;
     FakeEmbedder emb;
-    FakeImageGen img;
     Fixture f(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
         d.mm = &mm;
         d.embed = &emb;
-        d.images = &img;
         o.allow_image = o.allow_audio = o.allow_video = true;
-        o.decision_type = "d1";
     } });
     sweep(*f.srv, true);
     CHECK(f.sched.submitted.empty());

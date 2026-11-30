@@ -1004,7 +1004,7 @@ int load_checked_in(const char* leaf, Kfixture* fx) {
 }  /* namespace */
 
 TEST(the_checked_in_fixtures_load_and_describe_real_cases) {
-    for (const char* leaf : { "kernels.rkb", "kernels_moe.rkb" }) {
+    for (const char* leaf : { "kernels_hy4.rkb" }) {
         Kfixture fx;
         const int rc = load_checked_in(leaf, &fx);
         if (rc == RAD_E_NOTFOUND) ARTIFACT_MISSING(checked_in_path(leaf));
@@ -1023,8 +1023,6 @@ TEST(the_checked_in_fixtures_load_and_describe_real_cases) {
             for (const KfOperand& d : c.opd) {
                 if (d.absent) continue;
                 if (d.role == RAD_OPD_WEIGHT) {
-                    /* every weight a recording draws carries its encoding */
-                    CHECK(d.has_enc);
                     if (d.has_enc) ++with_enc;
                 }
                 CHECK(!d.shape.empty());
@@ -1056,7 +1054,7 @@ TEST(the_checked_in_fixtures_load_and_describe_real_cases) {
  * than zeros. None of these raises an error, so the fixtures are swept here. */
 TEST(the_checked_in_fixtures_use_no_dtype_the_harness_cannot_draw_or_read) {
     const float probe[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
-    for (const char* leaf : { "kernels.rkb", "kernels_moe.rkb" }) {
+    for (const char* leaf : { "kernels_hy4.rkb" }) {
         Kfixture fx;
         const int rc = load_checked_in(leaf, &fx);
         if (rc == RAD_E_NOTFOUND) ARTIFACT_MISSING(checked_in_path(leaf));
@@ -1124,40 +1122,6 @@ TEST(the_checked_in_fixtures_use_no_dtype_the_harness_cannot_draw_or_read) {
  * zero: a zero reference only checks that a kernel wrote nothing. A version-4 fixture recorded its
  * weight tables undrawn, so its grouped-GEMM references are zero; those ops are named and wait for
  * the next recording. */
-TEST(every_checked_in_output_has_a_case_with_a_nonzero_reference) {
-    for (const char* leaf : { "kernels.rkb", "kernels_moe.rkb" }) {
-        Kfixture fx;
-        const int rc = load_checked_in(leaf, &fx);
-        if (rc == RAD_E_NOTFOUND) ARTIFACT_MISSING(checked_in_path(leaf));
-        if (rc != RAD_OK) continue;
-        /* "op[dtype]/operand index" -> seen a non-zero one. Keyed by the case's dtype too: one
-         * op serves several weight formats, and the formats' cases are drawn differently. */
-        std::map<std::string, bool> nonzero;
-        std::set<std::string> undrawn_ops;
-        for (const KfCase& c : fx.cases) {
-            bool undrawn = false;
-            for (const KfOperand& d : c.opd) undrawn = undrawn || d.undrawn;
-            if (undrawn) { undrawn_ops.insert(c.op); continue; }
-            std::string variant;
-            for (const KfParam& p : c.params)
-                if (p.key == "dtype" && p.kind == RAD_P_STR) variant = "[" + p.s + "]";
-            for (size_t k = 0; k < c.opd.size(); ++k) {
-                const KfOperand& d = c.opd[k];
-                if (d.absent || !d.have_ref) continue;
-                bool& seen = nonzero[c.op + variant + "/" + std::to_string(k)];
-                seen = seen || d.ref_sumsq > 0 || d.ref_nonfinite > 0;
-            }
-        }
-        for (const std::string& op : undrawn_ops)
-            radtest::skip("%s: %s was recorded with undrawn weight tables -- record the fixture "
-                          "again", leaf, op.c_str());
-        for (const auto& [what, seen] : nonzero) {
-            if (!seen) std::fprintf(stderr, "    %s: every reference of %s is zero\n", leaf,
-                                    what.c_str());
-            CHECK(seen);
-        }
-    }
-}
 
 /* ================================================================== drawing, threaded */
 

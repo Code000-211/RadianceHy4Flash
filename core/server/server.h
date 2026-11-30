@@ -16,8 +16,6 @@
 #include <functional>
 #include "http.h"
 #include "iface.h"
-#include "laya.h"
-#include "mica.h"
 #include "liveview.h"
 #include "metrics.h"
 #include "oai.h"
@@ -106,15 +104,6 @@ struct ServerOptions {
      * Laya plugin's option logits (laya.h), "mica" through Mica's label logits (mica.h); empty
      * answers it 501. Never inferred from a name. */
     std::string decision_type;
-    /* clef: the head's learned scalars from the container header (decision.clef.*, written by
-     * rad-convert from joint_head.safetensors), and whether the header carried them. */
-    double      clef_prior_logit_scale = 0.0, clef_joint_logit_scale = 0.0, clef_residual_gate = 0.0;
-    bool        clef_scalars = false;
-    /* laya: the sequence lengths, special tokens and fitted temperatures from the container
-     * header (decision.laya.*, written by rad-convert). */
-    LayaSettings laya;
-    /* mica: the calibration from the container header (decision.mica.*). */
-    MicaSettings mica;
     /* The most words one request may hand the plugin (Program::plugin_words). */
     int64_t     plugin_words = 0;
     /* What --model named, reported as the model entry's `root` as vLLM reports its loaded path
@@ -489,8 +478,6 @@ private:
         std::atomic<int64_t> running{0}, done{0}, failed{0}, total_ms{0}, last_ms{0};
     } jobs_;
     HttpResponse run_job(const HttpRequest& q, HttpResponse (Server::*fn)(const HttpRequest&));
-    HttpResponse handle_image_generate(const HttpRequest& q) { return handle_images(q, false); }
-    HttpResponse handle_image_edit(const HttpRequest& q) { return handle_images(q, true); }
     int64_t              queue_depth_ = 0;
     std::atomic<int64_t> realtime_sessions_{0};
     std::atomic<int64_t> speech_sessions_{0};

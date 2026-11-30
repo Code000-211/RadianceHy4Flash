@@ -10,6 +10,7 @@
 #include "rad_abi.h"
 
 #ifdef __cplusplus
+#include <initializer_list>
 extern "C" {
 #endif
 
@@ -575,11 +576,18 @@ rad_op rad_decl_op(RadBuilder* b, const char* op,
  *                     RAD_PARAMS(RAD_RANGE("M",1,max_tok), RAD_INT("N",8192), RAD_INT("K",5120)),
  *                     RAD_WEIGHTS(w));
  */
+#ifdef __cplusplus
+#define RAD_PARAMS(...)   (::std::initializer_list<RadParam>{ __VA_ARGS__ }).begin(), \
+                          (int)(::std::initializer_list<RadParam>{ __VA_ARGS__ }).size()
+#define RAD_WEIGHTS(...)  (::std::initializer_list<rad_weight>{ __VA_ARGS__ }).begin(), \
+                          (int)(::std::initializer_list<rad_weight>{ __VA_ARGS__ }).size()
+#else
 #define RAD_PARAMS(...)   ((const RadParam[]){ __VA_ARGS__ }), \
                           (int)(sizeof((const RadParam[]){ __VA_ARGS__ }) / sizeof(RadParam))
-#define RAD_NOPARAMS      ((const RadParam*)0), 0
 #define RAD_WEIGHTS(...)  ((const rad_weight[]){ __VA_ARGS__ }), \
                           (int)(sizeof((const rad_weight[]){ __VA_ARGS__ }) / sizeof(rad_weight))
+#endif
+#define RAD_NOPARAMS      ((const RadParam*)0), 0
 #define RAD_NOWEIGHTS     ((const rad_weight*)0), 0
 #define RAD_OP(b, op, ...) rad_decl_op((b), (op), __VA_ARGS__)
 

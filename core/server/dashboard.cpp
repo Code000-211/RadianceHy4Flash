@@ -12,7 +12,6 @@
  */
 #include "server.h"
 #include "oai.h"
-#include "dashboard_page.h"
 
 #include "rad_internal.h"
 
@@ -622,28 +621,8 @@ HttpResponse Server::handle_graph(const HttpRequest& req) {
 }
 
 /* ================================================================== the page */
-HttpResponse Server::handle_dashboard(const HttpRequest&) { return dashboard_page(); }
-
-HttpResponse dashboard_page() {
-    HttpResponse r;
-    r.status = 200;
-    r.content_type = "text/html; charset=utf-8";
-    r.body = kPage;
-    /* No caching: the page must match the binary's /stats shape, and a stale copy shows only
-     * blank panels. */
-    r.set_header("Cache-Control", "no-store");
-    /* The page is fixed markup that talks only to its own origin, and CSP is how that promise
-     * becomes enforceable: even a future markup bug could not phone an injected payload's
-     * findings home, and could not reach the key beyond this origin. script/style 'unsafe-inline'
-     * is the cost of shipping as one compiled-in literal with its own <style> and <script>;
-     * frame-ancestors keeps a hostile page from framing the Model view and clickjacking its
-     * guardrail toggle. */
-    r.set_header("Content-Security-Policy",
-                 "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                 "connect-src 'self'; img-src 'self' data:; font-src data:; frame-ancestors 'none'; "
-                 "base-uri 'none'; form-action 'none'");
-    r.set_header("X-Frame-Options", "DENY");
-    return r;
+HttpResponse Server::handle_dashboard(const HttpRequest&) {
+    return HttpResponse::json_body(404, "{\"error\":\"dashboard removed in hy4flash-only\"}");
 }
 
 }  /* namespace server */

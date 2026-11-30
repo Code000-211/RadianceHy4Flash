@@ -232,9 +232,6 @@ void Front::install_routes(const Router& model_router) {
     }
     for (const auto& [p, fn] : own)
         router_.get(p, [this, fn = fn](const HttpRequest& q) { return (this->*fn)(q); });
-    /* The page itself, from here: it names no model, and asking one for it would wake that one. */
-    router_.get("/", [](const HttpRequest&) { return dashboard_page(); });
-    router_.get("/dashboard", [](const HttpRequest&) { return dashboard_page(); });
     for (const std::string& path : model_router.socket_routes())
         router_.socket(path, [this](const HttpRequest& q, WsConn& c) { forward_socket(q, c); });
 }

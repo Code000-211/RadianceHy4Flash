@@ -50,13 +50,6 @@
 
 using namespace rad;
 
-namespace rad {
-int rad_add_gemma4_vision(const std::string& base_path, const std::string& input,
-                         const std::string& config_dir, const std::string& out,
-                         const std::string& home, const std::vector<std::string>& hierarchy,
-                         bool plan_only);
-}
-
 namespace {
 
 bool file_exists(const std::string& p) { std::ifstream f(p); return (bool)f; }
@@ -568,10 +561,8 @@ int main(int argc, char** argv) {
                     "(see --help)");
             return 2;
         }
-        const int rc = rad_add_gemma4_vision(vision_base, in, config_dir, out, home, hierarchy,
-                                             plan_only);
-        if (rc < 0) RAD_ERR("--add-vision: %s", rad_strerror(rc));
-        return rc < 0 ? 1 : 0;
+        RAD_ERR("--add-vision (Gemma4) was removed in hy4flash-only");
+        return 2;
     }
 
     /* ---------------------------------------------------------------- --list-quantizers */

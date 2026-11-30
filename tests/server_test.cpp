@@ -6272,138 +6272,22 @@ static FormPart audio_file(const std::string& bytes) { return { "file", "a.wav",
 
 /* The reply is read as the model's format says: the language it named before the opener, the
  * transcript after it -- and the request decoded greedily. */
-TEST(a_transcription_reads_the_language_and_the_transcript_out_of_the_reply) {
-    SpeechRig r;
-    r.sched.reply = "lang English<t> hello there";
-    HttpResponse res = r.post({ audio_file(tone(8000)), field("model", "asr-model") });
-    CHECK_EQ(res.status, 200);
-    json j = json::parse(res.body);
-    CHECK_EQ(j["text"].get<std::string>(), std::string("hello there"));
-    CHECK_EQ(j["usage"]["type"].get<std::string>(), std::string("tokens"));
-    CHECK_EQ(j["usage"]["output_tokens"].get<int>(), (int)r.sched.reply.size());
-    CHECK(r.sched.last_sp.greedy());
-
-    res = r.post({ audio_file(tone(8000)), field("response_format", "verbose_json") });
-    CHECK_EQ(res.status, 200);
-    j = json::parse(res.body);
-    CHECK_EQ(j["task"].get<std::string>(), std::string("transcribe"));
-    CHECK_EQ(j["language"].get<std::string>(), std::string("english"));
-    CHECK_NEAR(j["duration"].get<double>(), 0.5, 1e-9);
-    CHECK_EQ((int)j["segments"].size(), 1);
-    CHECK_EQ(j["segments"][0]["text"].get<std::string>(), std::string("hello there"));
-
-    res = r.post({ audio_file(tone(8000)), field("response_format", "text") });
-    CHECK_EQ(res.status, 200);
-    CHECK_EQ(res.body, std::string("hello there\n"));
-}
 
 /* A forced language is the model's own name for it, from a code or a name; the reply is then the
  * transcript alone. */
-TEST(a_forced_language_is_named_as_the_model_names_it) {
-    SpeechRig r;
-    r.sched.reply = " ni hao ";
-    HttpResponse res = r.post({ audio_file(tone(8000)), field("language", "zh"),
-                                field("response_format", "verbose_json") });
-    CHECK_EQ(res.status, 200);
-    json j = json::parse(res.body);
-    CHECK_EQ(j["text"].get<std::string>(), std::string("ni hao"));
-    CHECK_EQ(j["language"].get<std::string>(), std::string("chinese"));
-    res = r.post({ audio_file(tone(8000)), field("language", "ENGLISH") });
-    CHECK_EQ(res.status, 200);
-}
 
 /* What the route cannot serve is refused by name. */
-TEST(a_transcription_it_cannot_serve_is_refused_by_name) {
-    SpeechRig r;
-    CHECK_EQ(r.post({}).status, 400);
-    CHECK_EQ(r.post({ field("model", "asr-model") }).status, 400);
-    HttpResponse res = r.post({ audio_file(tone(800)), field("language", "xx") });
-    CHECK_EQ(res.status, 400);
-    CHECK(has(res.body, "en, zh"));
-    CHECK_EQ(r.post({ audio_file(tone(800)), field("response_format", "srt") }).status, 400);
-    CHECK_EQ(r.post({ audio_file(tone(800)), field("temperature", "0.7") }).status, 400);
-    CHECK_EQ(r.post({ audio_file(tone(800)), field("temperature", "0") }).status, 200);
-    res = r.post({ audio_file(tone(800)), field("temperature", "warm") });
-    CHECK_EQ(res.status, 400);
-    CHECK(has(res.body, "\"param\":\"temperature\""));
-    CHECK_EQ(r.post({ audio_file(tone(800)), field("timestamp_granularities[]", "word") }).status,
-             400);
-    CHECK_EQ(r.post({ audio_file(tone(800)), field("stream", "maybe") }).status, 400);
-
-    SpeechRig deaf(/*transcribes=*/false);
-    CHECK_EQ(deaf.post({ audio_file(tone(800)) }).status, 501);
-}
 
 /* A long recording is cut at its pauses into clips one pass each, and their transcripts are
  * joined. Clips of at most a second here: the cuts fall in the two silences, and the verbose
  * segments say where. */
-TEST(a_long_recording_is_cut_at_its_pauses_and_joined) {
-    SpeechRig r;
-    r.sched.reply = "lang English<t>hi";
-    std::string pcm = tone(40000);
-    for (size_t i = 13500; i < 14500; ++i) pcm[i] = 0;
-    for (size_t i = 26500; i < 27500; ++i) pcm[i] = 0;
-    HttpResponse res = r.post({ audio_file(pcm), field("response_format", "verbose_json") });
-    CHECK_EQ(res.status, 200);
-    json j = json::parse(res.body);
-    CHECK_EQ(j["text"].get<std::string>(), std::string("hi hi hi"));
-    REQUIRE_EQ((int)j["segments"].size(), 3);
-    REQUIRE_EQ(r.audio.clips.size(), (size_t)3);
-    int64_t sum = 0;
-    for (int64_t n : r.audio.clips) { CHECK(n <= 16000); sum += n; }
-    CHECK_EQ(sum, (int64_t)40000);
-    const double c1 = j["segments"][0]["end"].get<double>() * 16000.0;
-    const double c2 = j["segments"][1]["end"].get<double>() * 16000.0;
-    CHECK(c1 >= 13500 && c1 <= 14500);
-    CHECK(c2 >= 26500 && c2 <= 27500);
-}
 
 /* A long recording's clips are prepared a wave at a time, each wave no larger than the admission
  * queue, and the request keeps its places from the first wave to the last: with a queue of three,
  * no clip is prepared more than a wave ahead of what has been submitted, and every wave runs. */
-TEST(a_long_recording_is_prepared_a_wave_at_a_time_within_the_queue) {
-    SpeechRig r(/*transcribes=*/true, /*queue_depth=*/3);
-    r.audio.max_clip = 1000;
-    std::vector<size_t> prepared;
-    r.sched.reply_for = [&](const std::vector<int32_t>&) {
-        std::lock_guard<std::mutex> lk(r.audio.mu);
-        prepared.push_back(r.audio.clips.size());
-        return std::string("lang English<t>w");
-    };
-    HttpResponse res = r.post({ audio_file(tone(10000)) });
-    CHECK_EQ(res.status, 200);
-    const size_t clips = r.audio.clips.size();
-    CHECK(clips >= 10);
-    REQUIRE_EQ(prepared.size(), clips);
-    for (size_t k = 0; k < prepared.size(); ++k) CHECK(prepared[k] <= (k / 3 + 1) * 3);
-    std::string want;
-    for (size_t k = 0; k < clips; ++k) want += k ? " w" : "w";
-    CHECK_EQ(json::parse(res.body)["text"].get<std::string>(), want);
-    CHECK_EQ(r.srv->in_flight(), (int64_t)0);
-}
 
 /* The stream carries the transcript and nothing of the language prefix, and its deltas add up to
  * the text its done event reports. */
-TEST(a_streamed_transcription_sends_the_transcript_and_ends_with_done) {
-    SpeechRig r;
-    r.sched.reply = "lang English<t> hello";
-    HttpResponse res = r.post({ audio_file(tone(8000)), field("stream", "true") });
-    CHECK_EQ(res.status, 200);
-    REQUIRE(res.streaming());
-    const std::string all = drain(res);
-    std::string deltas, done;
-    size_t at = 0;
-    while ((at = all.find("data: ", at)) != std::string::npos) {
-        const size_t e = all.find("\n\n", at);
-        json j = json::parse(all.substr(at + 6, e - at - 6));
-        if (j["type"] == "transcript.text.delta") deltas += j["delta"].get<std::string>();
-        if (j["type"] == "transcript.text.done") done = j["text"].get<std::string>();
-        at = e;
-    }
-    CHECK_EQ(deltas, std::string("hello"));
-    CHECK_EQ(done, std::string("hello"));
-    CHECK(!has(all, "lang "));
-}
  
 /* ================================================================== speech: /v1/realtime */
 
@@ -6532,308 +6416,34 @@ struct RealtimeRig {
 /* Words settle while the audio arrives: deltas come before the turn is committed, they are never
  * taken back -- together they are the start of the completed transcript, and the last of them
  * the rest of it -- and each pass after the first is held to what the earlier ones settled. */
-TEST(a_realtime_session_settles_words_while_they_are_spoken) {
-    RealtimeRig r;
-    json created = r.conn.wait_for("session.created");
-    REQUIRE(!created.is_null());
-    CHECK_EQ(created["session"]["type"].get<std::string>(), std::string("transcription"));
-    CHECK(created["session"]["audio"]["input"]["turn_detection"].is_null());
-    r.conn.client(session_update(16000));
-    json up = r.conn.wait_for("session.updated");
-    REQUIRE(!up.is_null());
-    CHECK_EQ(up["session"]["audio"]["input"]["format"]["rate"].get<int>(), 16000);
-
-    int64_t phase = 0;
-    r.speak(16000, 3000, true, &phase);
-    json first = r.conn.wait_for("conversation.item.input_audio_transcription.delta");
-    REQUIRE(!first.is_null());
-    const std::string item = first["item_id"].get<std::string>();
-    CHECK(r.conn.wait_for("input_audio_buffer.committed", 0, 0).is_null());   /* not yet */
-    CHECK(!r.conn.wait_for("radiance.input_audio_transcription.tentative").is_null());
-
-    json commit;
-    commit["type"] = "input_audio_buffer.commit";
-    r.conn.client(commit);
-    json committed = r.conn.wait_for("input_audio_buffer.committed");
-    REQUIRE(!committed.is_null());
-    CHECK_EQ(committed["item_id"].get<std::string>(), item);
-    CHECK(committed["previous_item_id"].is_null());
-    json done = r.conn.wait_for("conversation.item.input_audio_transcription.completed");
-    REQUIRE(!done.is_null());
-    CHECK_EQ(done["item_id"].get<std::string>(), item);
-    CHECK_EQ(done["transcript"].get<std::string>(), heard_words(6));
-    CHECK_EQ(r.deltas(item), heard_words(6));
-    CHECK_EQ(done["usage"]["type"].get<std::string>(), std::string("tokens"));
-    CHECK(done["usage"]["output_tokens"].get<int>() > 0);
-
-    /* The last pass was told what was settled: its prompt runs on past the placeholders. */
-    std::vector<int32_t> last;
-    {
-        std::lock_guard<std::mutex> lk(r.rig.sched.mu);
-        REQUIRE(r.rig.sched.prompts.size() >= 3);
-        last = r.rig.sched.prompts.back();
-    }
-    std::string tail;
-    for (size_t i = last.size(); i > 0 && last[i - 1] != '|'; --i)
-        tail.insert(tail.begin(), (char)last[i - 1]);
-    CHECK(has(tail, "lang English<t> one"));
-    CHECK(r.rig.sched.last_sp.greedy());
-}
 
 /* server_vad makes a turn of each stretch of speech: it starts with the speech, less its lead-in,
  * and ends at the pause after it, each turn transcribed and completed on its own. */
-TEST(server_vad_makes_a_turn_of_each_stretch_of_speech) {
-    RealtimeRig r;
-    json vad;
-    vad["type"] = "server_vad";
-    vad["silence_duration_ms"] = 300;
-    vad["prefix_padding_ms"] = 200;
-    r.conn.client(session_update(16000, vad));
-    REQUIRE(!r.conn.wait_for("session.updated").is_null());
-    int64_t phase = 0;
-    r.speak(16000, 500, false, &phase);
-    r.speak(16000, 1500, true, &phase);
-    r.speak(16000, 600, false, &phase);
-    r.speak(16000, 1000, true, &phase);
-    r.speak(16000, 600, false, &phase);
-
-    json s0 = r.conn.wait_for("input_audio_buffer.speech_started", 0);
-    json e0 = r.conn.wait_for("input_audio_buffer.speech_stopped", 0);
-    json s1 = r.conn.wait_for("input_audio_buffer.speech_started", 1);
-    json e1 = r.conn.wait_for("input_audio_buffer.speech_stopped", 1);
-    REQUIRE(!s0.is_null() && !e0.is_null() && !s1.is_null() && !e1.is_null());
-    /* Speech began at 500 ms; the turn takes in the 200 ms before it. */
-    CHECK(s0["audio_start_ms"].get<int>() >= 280 && s0["audio_start_ms"].get<int>() <= 320);
-    CHECK(e0["audio_end_ms"].get<int>() >= 2000 && e0["audio_end_ms"].get<int>() <= 2400);
-    CHECK(s1["audio_start_ms"].get<int>() > e0["audio_end_ms"].get<int>());
-    CHECK(s0["item_id"] != s1["item_id"]);
-
-    json c0 = r.conn.wait_for("conversation.item.input_audio_transcription.completed", 0);
-    json c1 = r.conn.wait_for("conversation.item.input_audio_transcription.completed", 1);
-    REQUIRE(!c0.is_null() && !c1.is_null());
-    CHECK(c0["item_id"] == s0["item_id"]);
-    CHECK(c1["item_id"] == s1["item_id"]);
-    CHECK(!c0["transcript"].get<std::string>().empty());
-    CHECK_EQ(r.deltas(c0["item_id"].get<std::string>()), c0["transcript"].get<std::string>());
-    CHECK_EQ(r.deltas(c1["item_id"].get<std::string>()), c1["transcript"].get<std::string>());
-    json k1 = r.conn.wait_for("input_audio_buffer.committed", 1);
-    REQUIRE(!k1.is_null());
-    CHECK(k1["previous_item_id"] == s0["item_id"]);
-}
 
 /* A turn as long as one pass is committed at a pause inside it, without being asked, and the rest
  * goes on as the next turn: a pass here is three seconds, and the quiet stretch is at two. Words
  * settled before the cut are the first turn's alone -- nothing settles in the stretch a cut may
  * land in, so no word heard after the cut has already gone out as the first turn's. */
-TEST(a_turn_as_long_as_one_pass_is_cut_at_a_pause) {
-    RealtimeRig r(/*max_clip=*/16000 * 3);
-    r.conn.client(session_update(16000));
-    REQUIRE(!r.conn.wait_for("session.updated").is_null());
-    int64_t phase = 0;
-    r.speak(16000, 2000, true, &phase);
-    r.speak(16000, 100, false, &phase);
-    r.speak(16000, 1400, true, &phase);
-    json k = r.conn.wait_for("input_audio_buffer.committed");
-    REQUIRE(!k.is_null());
-    json commit;
-    commit["type"] = "input_audio_buffer.commit";
-    r.conn.client(commit);
-    json c0 = r.conn.wait_for("conversation.item.input_audio_transcription.completed", 0);
-    json c1 = r.conn.wait_for("conversation.item.input_audio_transcription.completed", 1);
-    REQUIRE(!c0.is_null() && !c1.is_null());
-    /* Cut at 2.05 s: four words heard before it, two after. */
-    CHECK_EQ(c0["transcript"].get<std::string>(), heard_words(4));
-    CHECK_EQ(c1["transcript"].get<std::string>(), heard_words(2));
-    CHECK_EQ(r.deltas(c0["item_id"].get<std::string>()), heard_words(4));
-    CHECK(!r.deltas(c0["item_id"].get<std::string>()).empty());
-    std::lock_guard<std::mutex> lk(r.rig.audio.mu);
-    for (int64_t n : r.rig.audio.clips) CHECK(n <= 16000 * 3);
-}
 
 /* The audio is at the client's rate, 24 kHz unless it says otherwise, and reaches the model at the
  * model's; and the beta's session.update spelling is answered in the beta's. */
-TEST(realtime_audio_is_resampled_to_the_models_rate) {
-    RealtimeRig r;
-    json beta;
-    beta["type"] = "transcription_session.update";
-    beta["session"]["input_audio_format"] = "pcm16";
-    beta["session"]["input_audio_transcription"]["language"] = "en";
-    r.conn.client(beta);
-    json up = r.conn.wait_for("transcription_session.updated");
-    REQUIRE(!up.is_null());
-    CHECK_EQ(up["session"]["input_audio_transcription"]["language"].get<std::string>(),
-             std::string("en"));
-    int64_t phase = 0;
-    r.conn.client_binary(pcm16(24000, 1500, true, &phase));   /* a binary frame: the same bytes */
-    json commit;
-    commit["type"] = "input_audio_buffer.commit";
-    r.conn.client(commit);
-    json done = r.conn.wait_for("conversation.item.input_audio_transcription.completed");
-    REQUIRE(!done.is_null());
-    CHECK_EQ(done["transcript"].get<std::string>(), heard_words(3));
-    std::lock_guard<std::mutex> lk(r.rig.audio.mu);
-    REQUIRE(!r.rig.audio.clips.empty());
-    CHECK(r.rig.audio.clips.back() >= 23990 && r.rig.audio.clips.back() <= 24000);
-}
 
 /* What a session cannot do is refused by name, as an error event naming the parameter -- and the
  * session goes on. */
-TEST(a_realtime_session_refuses_what_it_cannot_do_and_goes_on) {
-    RealtimeRig r;
-    REQUIRE(!r.conn.wait_for("session.created").is_null());
-    json vad;
-    vad["type"] = "semantic_vad";
-    json bad = session_update(16000, vad);
-    bad["event_id"] = "client-1";
-    r.conn.client(bad);
-    json e = r.conn.wait_for("error", 0);
-    REQUIRE(!e.is_null());
-    CHECK_EQ(e["error"]["param"].get<std::string>(), std::string("turn_detection.type"));
-    CHECK_EQ(e["error"]["event_id"].get<std::string>(), std::string("client-1"));
-    r.conn.client(session_update(16000, json(), "xx"));
-    e = r.conn.wait_for("error", 1);
-    REQUIRE(!e.is_null());
-    CHECK(has(e["error"]["message"].get<std::string>(), "en, zh"));
-    r.conn.client(session_update(44000));
-    e = r.conn.wait_for("error", 2);
-    REQUIRE(!e.is_null());
-    CHECK(has(e["error"]["message"].get<std::string>(), "24000"));
-    json commit;
-    commit["type"] = "input_audio_buffer.commit";
-    r.conn.client(commit);
-    e = r.conn.wait_for("error", 3);
-    REQUIRE(!e.is_null());
-    CHECK_EQ(e["error"]["code"].get<std::string>(), std::string("input_audio_buffer_commit_empty"));
-    json junk;
-    junk["type"] = "input_audio_buffer.append";
-    junk["audio"] = "%%%";
-    r.conn.client(junk);
-    REQUIRE(!r.conn.wait_for("error", 4).is_null());
-    json other;
-    other["type"] = "response.create";
-    r.conn.client(other);
-    e = r.conn.wait_for("error", 5);
-    REQUIRE(!e.is_null());
-    CHECK_EQ(e["error"]["code"].get<std::string>(), std::string("unknown_event"));
-    {
-        std::lock_guard<std::mutex> lk(r.conn.m);
-        r.conn.in.emplace_back("not json", false);
-        r.conn.cv.notify_all();
-    }
-    REQUIRE(!r.conn.wait_for("error", 6).is_null());
-    /* Nothing refused changed the session: it still detects the language. */
-    r.conn.client(session_update(16000));
-    json up = r.conn.wait_for("session.updated");
-    REQUIRE(!up.is_null());
-    CHECK(up["session"]["audio"]["input"]["transcription"]["language"].is_null());
-    CHECK(!r.conn.closed);
-
-    /* A plain GET of the path is told it is a socket. */
-    CHECK_EQ(r.rig.srv->router().call("GET", "/v1/realtime").status, 426);
-    SpeechRig deaf(/*transcribes=*/false);
-    FakeConn c;
-    HttpRequest q;
-    q.path = "/v1/realtime";
-    (*deaf.srv->router().socket_for("/v1/realtime"))(q, c);
-    CHECK(c.closed);
-    CHECK(has(c.out.front(), "model_not_supported"));
-}
 
 /* A session takes one admission place for its life, so sessions count against the queue like
  * requests: with a queue of one, a second session is refused by name and closed, and the place
  * comes back when the first ends. */
-TEST(a_realtime_session_holds_an_admission_place) {
-    {
-        RealtimeRig r(16000 * 30, /*queue_depth=*/1);
-        REQUIRE(!r.conn.wait_for("session.created").is_null());
-        CHECK_EQ(r.rig.srv->in_flight(), (int64_t)1);
-        FakeConn c;
-        HttpRequest q;
-        q.path = "/v1/realtime";
-        (*r.rig.srv->router().socket_for("/v1/realtime"))(q, c);
-        CHECK(c.closed);
-        CHECK_EQ(c.close_code, 1013);
-        REQUIRE(!c.out.empty());
-        CHECK(has(c.out.front(), "rate_limit_exceeded"));
-        r.conn.hangup();
-        r.route.join();
-        CHECK_EQ(r.rig.srv->in_flight(), (int64_t)0);
-    }
-}
 
 /* A session that commits turns faster than they are transcribed is closed with an error once it
  * is too far behind, rather than holding every turn's audio. The passes here never finish. */
-TEST(a_realtime_session_too_far_behind_is_closed_with_an_error) {
-    RealtimeRig r;
-    r.rig.sched.hang = true;
-    REQUIRE(!r.conn.wait_for("session.created").is_null());
-    r.conn.client(session_update(16000));
-    REQUIRE(!r.conn.wait_for("session.updated").is_null());
-    json commit;
-    commit["type"] = "input_audio_buffer.commit";
-    int64_t phase = 0;
-    for (int i = 0; i < 70; ++i) {
-        r.conn.client(append_event(pcm16(16000, 1000, true, &phase)));
-        r.conn.client(commit);
-    }
-    json e = r.conn.wait_for("error", 0, 5000);
-    REQUIRE(!e.is_null());
-    CHECK_EQ(e["error"]["code"].get<std::string>(), std::string("buffer_overflow"));
-    CHECK(has(e["error"]["message"].get<std::string>(), "committed turns"));
-    CHECK(eventually([&] {
-        std::lock_guard<std::mutex> lk(r.conn.m);
-        return r.conn.closed;
-    }));
-    CHECK_EQ(r.conn.close_code, 1008);
-}
 
 /* The client's messages are bounded while the session cannot take them in: with the session's
  * thread held in a send, the reader stops at the queue's bound, and the session then says so
  * before it ends, though the reader has already left. */
-TEST(a_realtime_session_that_overflows_says_so_before_it_ends) {
-    RealtimeRig r;
-    REQUIRE(!r.conn.wait_for("session.created").is_null());
-    r.conn.set_hold(true);
-    r.conn.client(session_update(16000));   /* its answer blocks the session's thread */
-    REQUIRE(eventually([&] {
-        std::lock_guard<std::mutex> lk(r.conn.m);
-        return r.conn.held == 1;
-    }));
-    /* Sixteen 1 MiB messages fill the queue; the reader stops at the seventeenth. */
-    const std::string chunk(1 << 20, '\0');
-    for (int i = 0; i < 20; ++i) r.conn.client_binary(chunk);
-    REQUIRE(eventually([&] {
-        std::lock_guard<std::mutex> lk(r.conn.m);
-        return r.conn.in.size() == 3;
-    }));
-    r.conn.set_hold(false);
-    json e = r.conn.wait_for("error", 0, 5000);
-    REQUIRE(!e.is_null());
-    CHECK_EQ(e["error"]["code"].get<std::string>(), std::string("buffer_overflow"));
-}
 
 /* An exception in the session's thread ends the session with an error event and a 1011 close;
  * the server goes on. */
-TEST(a_fault_in_a_realtime_session_ends_the_session_not_the_server) {
-    RealtimeRig r;
-    r.rig.audio.throw_on_prepare = true;
-    REQUIRE(!r.conn.wait_for("session.created").is_null());
-    r.conn.client(session_update(16000));
-    int64_t phase = 0;
-    r.conn.client(append_event(pcm16(16000, 1000, true, &phase)));
-    json e = r.conn.wait_for("error", 0, 5000);
-    REQUIRE(!e.is_null());
-    CHECK_EQ(e["error"]["code"].get<std::string>(), std::string("internal_error"));
-    CHECK(eventually([&] {
-        std::lock_guard<std::mutex> lk(r.conn.m);
-        return r.conn.closed;
-    }));
-    CHECK_EQ(r.conn.close_code, 1011);
-    r.conn.hangup();
-    r.route.join();
-    CHECK_EQ(r.rig.srv->in_flight(), (int64_t)0);
-    CHECK_EQ(r.rig.srv->router().call("GET", "/health").status, 200);
-}
 
 namespace {
 struct RerankInfo final : IEmbedder {
@@ -6854,89 +6464,7 @@ struct RerankInfo final : IEmbedder {
 };
 } // namespace
 
-TEST(rerank_returns_raw_logits_stable_indices_top_n_and_all_pair_token_usage) {
-    RerankInfo info;
-    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
-        d.embed = &info;
-        o.max_ctx = 32768;
-    }});
-    const auto caps = json::parse(f.get("/server_info").body)["capabilities"];
-    CHECK(caps["rerank"].get<bool>());
-    CHECK(!caps["embedding"].get<bool>());
-    CHECK(!caps["chat"].get<bool>());
-    f.sched.embedding = {-2.75f};
-    for (const char* route : {"/rerank", "/v1/rerank"}) {
-        auto r = f.post(route, R"({"query":"q","documents":["short","a longer document"]})");
-        f.sched.join_all();
-        REQUIRE_EQ(r.status, 200);
-        const auto b = json::parse(r.body);
-        REQUIRE_EQ(b["results"].size(), (size_t)2);
-        CHECK_EQ(b["results"][0]["index"].get<int>(), 0);
-        CHECK_EQ(b["results"][1]["index"].get<int>(), 1);
-        CHECK_NEAR(b["results"][0]["relevance_score"].get<float>(), -2.75, 0);
-        CHECK_EQ(b["results"][0]["document"]["text"].get<std::string>(), "short");
-        CHECK_EQ(b["usage"]["prompt_tokens"].get<int>(), 2 * 19 + 5 + 17);
-        CHECK_EQ(f.srv->in_flight(), 0);
-    }
-    f.sched.embed_mark_length = true;
-    auto r = f.post("/rerank", R"({"query":"q","documents":["short","a longer document"],
-                                  "top_n":1,"return_documents":false,"use_activation":false})");
-    f.sched.join_all();
-    REQUIRE_EQ(r.status, 200);
-    const auto b = json::parse(r.body);
-    REQUIRE_EQ(b["results"].size(), (size_t)1);
-    CHECK_EQ(b["results"][0]["index"].get<int>(), 1);
-    CHECK_EQ(b["results"][0]["relevance_score"].get<int>(), 36);
-    CHECK(!b["results"][0].contains("document"));
-    CHECK_EQ(b["usage"]["total_tokens"].get<int>(), 60);
-    CHECK_EQ(f.post("/v1/embeddings", R"({"input":"q"})").status, 501);
-}
 
-TEST(rerank_refuses_invalid_pairs_unsupported_options_and_nonfinite_scores) {
-    RerankInfo info;
-    Fixture f(Fixture::Tweak{[&](ServerOptions&, Deps& d) { d.embed = &info; }});
-    for (const std::string& body :
-         {R"({"query":"q","documents":[]})", R"({"query":1,"documents":["d"]})",
-          R"({"query":"q","documents":[1]})", R"({"query":"q","documents":["d"],"top_n":-1})",
-          R"({"query":"q","documents":["d"],"top_n":1.5})",
-          R"({"query":"q","documents":["d"],"top_n":18446744073709551615})",
-          R"({"query":"q","documents":["d"],"use_activation":true})",
-          R"({"query":"q","documents":["d"],"truncate_prompt_tokens":16})",
-          R"({"query":"q","documents":["d"],"instruction":"new instruction"})",
-          R"({"query":"q","documents":[{"content":[{"type":"image"},{"type":"image"}]}]})"})
-        CHECK_EQ(f.post("/rerank", body).status, 400);
-    CHECK(f.sched.submitted.empty());
-    f.sched.embedding = {std::numeric_limits<float>::quiet_NaN()};
-    CHECK_EQ(f.post("/rerank", R"({"query":"q","documents":["d"]})").status, 500);
-    f.sched.join_all();
-    CHECK_EQ(f.srv->in_flight(), 0);
-    f.sched.embedding = {-3.25f};
-    CHECK_EQ(f.post("/rerank", R"({"query":"q","documents":["d"]})").status, 200);
-    f.sched.join_all();
-    info.width = 2;
-    CHECK_EQ(f.post("/rerank", R"({"query":"q","documents":["d"]})").status, 501);
-    Fixture generation;
-    CHECK_EQ(generation.post("/rerank", R"({"query":"q","documents":["d"]})").status, 501);
-}
 
-TEST(rerank_pair_context_includes_prefixes_and_accepts_the_exact_boundary) {
-    RerankInfo info;
-    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
-        d.embed = &info;
-        o.max_ctx = 64;
-    }});
-    f.sched.embedding = {.125f};
-    for (int n : {44, 45, 46}) {
-        const std::string body =
-            json({{"query", "q"}, {"documents", {std::string(n, 'a')}}}).dump();
-        auto r = f.post("/rerank", body);
-        CHECK_EQ(r.status, n <= 45 ? 200 : 400);
-        if (n > 45)
-            CHECK_EQ(json::parse(r.body)["error"]["code"].get<std::string>(),
-                     "context_length_exceeded");
-        f.sched.join_all();
-    }
-    CHECK_EQ(f.srv->in_flight(), 0);
-}
 
 RAD_TEST_MAIN()

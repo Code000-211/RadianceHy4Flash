@@ -8,10 +8,6 @@
 #include "rad_internal.h"
 #include "engine_hostmem.h"
 #include "kld.h"
-#include "gen/driver.h"
-#include "gen/audio_driver.h"
-#include "gen/video_driver.h"
-#include "gen/shape_driver.h"
 
 #include "build/startup.h"
 #include "build/rad_build.h"
@@ -2241,11 +2237,7 @@ int Engine::plan() {
                 const int64_t w = probe.state_index_width((int32_t)i);
                 if (w > 0) kg.g[i].sidx_width = w;
             }
-            f.staging = r->program.is_generator()       ? gen::Driver::device_bytes(r->program)
-                      : r->program.is_audio_generator() ? gen::AudioDriver::device_bytes(r->program)
-                      : r->program.is_video_generator() ? gen::VideoDriver::device_bytes(r->program)
-                      : r->program.is_shape_generator() ? gen::ShapeDriver::device_bytes(r->program)
-                                                        : BatchBuilder::device_bytes(r->program, cfg_, kg);
+            f.staging = BatchBuilder::device_bytes(r->program, cfg_, kg);
             if (f.staging < 0) return RAD_E_INVAL;
             late_step_bytes_ = std::max(late_step_bytes_, f.staging);
             int64_t lazy = r->program.scratch_regions > 1 ? f.queue_bytes : 0;

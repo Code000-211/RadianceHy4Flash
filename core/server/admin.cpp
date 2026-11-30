@@ -418,12 +418,7 @@ json Server::capabilities() const {
     caps["audio_generation"] = deps_.audio != nullptr;
     caps["video_generation"] = deps_.videos != nullptr;
     caps["shape_generation"] = deps_.shapes != nullptr;
-    /* The decision protocol /v1/systemone serves (ServerOptions::decision_type), so a proxy can
-     * route to a decision model without trying a generation; null when it serves none. */
-    caps["decision"] = opt_.decision_type.empty() ? json(nullptr) : json(opt_.decision_type);
-    /* What a video request may carry. */
-    if (deps_.videos) video_caps(caps, deps_.videos);
-    if (deps_.shapes) shape_caps(caps, deps_.shapes);
+    caps["decision"] = nullptr;
     /* The efforts a chat request may send, probed from the template at startup; null when it
      * takes any word. "none" and "minimal" are this server's and turn thinking off. */
     if (lim_.reasoning_efforts.empty()) {

@@ -179,23 +179,10 @@ file(MAKE_DIRECTORY ${RAD_PLUGIN_OUT}/kernels ${RAD_PLUGIN_OUT}/architectures)
 # IQ8R container that carries its DFlash2 drafter:
 #
 #   rad-kbench -m <model.rad> --max-cases 1 --record data/kernels.rkb
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/data/kernels.rkb)
-  configure_file(${CMAKE_CURRENT_SOURCE_DIR}/data/kernels.rkb
-                 ${RAD_PLUGIN_OUT}/kernels.rkb COPYONLY)
-  install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/kernels.rkb
-          DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance)
-endif()
-
-# A recording covers one container's geometries, and no single model declares the whole vocabulary.
-# The 27B is dense with a DFlash2 drafter and gqa 6; the 35B-A3B IQ8R container is routed
-# (moe_gemm_q, the fused router, moe_gather, scale_rows) with an MTP head and gqa 8. Re-record with
-#
-#   rad-kbench -m <model.rad> --max-cases 1 --record data/kernels_moe.rkb
-#
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/data/kernels_moe.rkb)
-  configure_file(${CMAKE_CURRENT_SOURCE_DIR}/data/kernels_moe.rkb
-                 ${RAD_PLUGIN_OUT}/kernels_moe.rkb COPYONLY)
-  install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/kernels_moe.rkb
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/data/kernels_hy4.rkb)
+  configure_file(${CMAKE_CURRENT_SOURCE_DIR}/data/kernels_hy4.rkb
+                 ${RAD_PLUGIN_OUT}/kernels_hy4.rkb COPYONLY)
+  install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/kernels_hy4.rkb
           DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance)
 endif()
 # The published refusal-direction vector for qwen4exp, copied into the built home's vectors/ so a
@@ -219,15 +206,12 @@ endif()
 # request default off -- and because it is derived from Hy4-flash's weights it stays under that
 # model's licence, not radiance's Apache-2.0.
 file(MAKE_DIRECTORY ${RAD_PLUGIN_OUT}/vectors)
-foreach(rrad_vector qwen4exp-control-vector.gguf qwen4exp-control-vector.json
-                     hyv4flash-control-vector.gguf hyv4flash-control-vector.json)
+foreach(rrad_vector hyv4flash-control-vector.gguf hyv4flash-control-vector.json)
   configure_file(${CMAKE_CURRENT_SOURCE_DIR}/data/vectors/${rrad_vector}
                  ${RAD_PLUGIN_OUT}/vectors/${rrad_vector} COPYONLY)
   install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/vectors/${rrad_vector}
           DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance/vectors)
 endforeach()
-install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/vectors/LICENSE.qwen-community-1.0.txt
-        DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME qwen-community.LICENSE)
 
 # The downloader behind a model source naming a repo, `model: <owner/name>` (core/hf_model.cpp).
 # The engine looks in <bin>/../libexec/radiance/, so the build tree mirrors that layout.
@@ -235,13 +219,6 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/scripts/hfget.sh
                ${CMAKE_BINARY_DIR}/libexec/radiance/hfget.sh COPYONLY)
 install(PROGRAMS ${CMAKE_CURRENT_SOURCE_DIR}/scripts/hfget.sh
         DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/radiance)
-
-# rad-export (a finetune to a .rad with the stock model's recipe) runs on the host, beside the
-# trainer. It is installed with the tools so the image hands it out
-# (`docker run --entrypoint busybox <image> cat /opt/radiance/bin/rad-export`), though the image
-# has no Python to run it.
-install(PROGRAMS ${CMAKE_CURRENT_SOURCE_DIR}/tools/rad-export
-        DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # rad_add_plugin() and rad_hipify(), shared with the installed package config. The variables it
 # expects are all set above.
@@ -416,7 +393,3 @@ install(FILES vendor/yyjson/LICENSE
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME yyjson.LICENSE)
 install(FILES vendor/cpp-httplib/LICENSE
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME cpp-httplib.LICENSE)
-install(FILES core/server/LICENSE.lfm
-        DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME liquidai-d1.LICENSE)
-install(FILES dashboard/THIRD-PARTY-LICENSES.txt
-        DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME dashboard.LICENSES)

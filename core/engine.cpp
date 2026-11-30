@@ -3,10 +3,6 @@
  * their own files (engine_priv.h).
  */
 #include "engine_priv.h"
-#include "gen/driver.h"
-#include "gen/audio_driver.h"
-#include "gen/video_driver.h"
-#include "gen/shape_driver.h"
 #include "kld.h"
 #include "mm/processor.h"
 #include "mm/media.h"
@@ -1206,7 +1202,7 @@ void Engine::rank_loop(int index) {
         if (b) {
             /* This rank's view of the step, pointing at this card's staging. Its upload was issued
              * on this rank's stream, so no cross-rank fence is needed. */
-            const RadBatch* mine = gen_ ? gen_->batch_for(index) : sched_.batch_for(index);
+            const RadBatch* mine = sched_.batch_for(index);
             if (!mine) {
                 RAD_ERR("rank %d: the builder has no batch for this rank", index);
                 step_status_.store(RAD_E_STATE, std::memory_order_release);
@@ -3188,45 +3184,10 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         rio.push_back({ rk->device, rk->ctx.stream(), &rk->program, rk->pools.kv().base(),
                         rank_stream_views_[r].data() });
     }
-    if (shape_gen) {
-        /* As for the image generator below. */
-        std::vector<gen::ShapeDriver::RankIO> gio;
-        for (auto& rk : ranks_) gio.push_back({ rk->device, rk->ctx.stream() });
-        auto d = std::make_unique<gen::ShapeDriver>();
-        RAD_TRY(d->init(ranks_[0]->program, gio));
-        shp_gen_ = d.get();
-        gen_ = std::move(d);
-        RAD_TRY(rad_dev_set(ranks_[0]->device));
-    } else if (video_gen) {
-        /* As for the image generator below; the plugin lays out each request's rows. */
-        std::vector<gen::VideoDriver::RankIO> gio;
-        for (auto& rk : ranks_) gio.push_back({ rk->device, rk->ctx.stream() });
-        auto d = std::make_unique<gen::VideoDriver>();
-        RAD_TRY(d->init(ranks_[0]->program, rad_tools_video_positions(plugins_), gio,
-                        rad_tools_video_pack(plugins_), rad_tools_encode_geom(plugins_)));
-        vid_gen_ = d.get();
-        gen_ = std::move(d);
-        RAD_TRY(rad_dev_set(ranks_[0]->device));
-    } else if (audio_gen) {
-        /* As for the image generator below. */
-        std::vector<gen::AudioDriver::RankIO> gio;
-        for (auto& rk : ranks_) gio.push_back({ rk->device, rk->ctx.stream() });
-        auto d = std::make_unique<gen::AudioDriver>();
-        RAD_TRY(d->init(ranks_[0]->program, kv_iface_.get(), gio));
-        aud_gen_ = d.get();
-        gen_ = std::move(d);
-        RAD_TRY(rad_dev_set(ranks_[0]->device));
-    } else if (generator) {
-        /* The generator's driver replaces the scheduler, which is never initialised, so its
-         * token-step staging is never allocated. */
-        std::vector<gen::Driver::RankIO> gio;
-        for (auto& rk : ranks_) gio.push_back({ rk->device, rk->ctx.stream() });
-        auto d = std::make_unique<gen::Driver>();
-        RAD_TRY(d->init(ranks_[0]->program, kv_iface_.get(), gio));
-        img_gen_ = d.get();
-        gen_ = std::move(d);
-        RAD_TRY(rad_dev_set(ranks_[0]->device));
-    } else
+    if (shape_gen || video_gen || audio_gen || generator) {
+        RAD_ERR("media generators are removed in hy4flash-only");
+        return RAD_E_UNSUPPORTED;
+    }
     RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
     /* The smallest step the prefill stager overlaps. A chunk held back for other work
      * (--busy-prefill-chunk) stays at or above it; below it every routed layer reads its pooled
@@ -3285,7 +3246,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     std::atomic<bool> stepped{false};
     std::thread stepper([this, &stepped] {
         EngineScope es(owner_, cfg_.served_model_name.c_str());
-        if (gen_) gen_loop(); else step_loop();
+        step_loop();
         stepped.store(true, std::memory_order_release);
     });
 
@@ -3855,7 +3816,7 @@ int Engine::run_server() {
      * declares one, else derived from the template. */
     const RadChatFormat* declared_format = rad_tools_chat_format(plugins_, meta_);
     /* An image model's template is its conditioning network's; nothing is served as chat. */
-    const bool have_tpl = !gen_ && vocab_ && !vocab_->chat_template().empty() &&
+    const bool have_tpl = vocab_ && !vocab_->chat_template().empty() &&
                           chat_bridge.init(*vocab_, declared_format, plugins_.arch_plugin) >= 0 &&
                           chat_bridge.ready();
     if (embedding_) {
@@ -3863,53 +3824,13 @@ int Engine::run_server() {
         if (have_tpl) embed_info.tpl = &chat_bridge;
     } else if (have_tpl) {
         d.chat = &chat_bridge;
-    } else if (!gen_) {
+    } else {
         RAD_WARN("no chat template in this container; /v1/chat/completions will answer 501 and "
                  "/v1/completions is the endpoint to use");
     }
 
     server::ServerOptions o{};
     o.embedding_model = embedding_;
-    o.image_model = img_gen_ != nullptr;
-    o.audio_model = aud_gen_ != nullptr;
-    o.video_model = vid_gen_ != nullptr;
-    o.shape_model = shp_gen_ != nullptr;
-    o.decision_type = rad_meta_gets(&meta_, "decision.type", "");
-    /* clef's learned scalars, which the server applies to what the head returns (server/clef.h);
-     * rad-convert writes them beside decision.type. */
-    if (o.decision_type == "clef") {
-        const char* const keys[3] = { "decision.clef.prior_logit_scale",
-                                      "decision.clef.joint_logit_scale",
-                                      "decision.clef.residual_gate" };
-        o.clef_scalars = true;
-        for (const char* k : keys) o.clef_scalars = o.clef_scalars && rad_meta_gets(&meta_, k, nullptr);
-        o.clef_prior_logit_scale = rad_meta_getf(&meta_, keys[0], 0.0);
-        o.clef_joint_logit_scale = rad_meta_getf(&meta_, keys[1], 0.0);
-        o.clef_residual_gate     = rad_meta_getf(&meta_, keys[2], 0.0);
-    }
-    /* Laya's sequence lengths, special tokens and fitted temperatures, which the server builds
-     * and reads each question with (server/laya.h); rad-convert writes them from the checkpoint's
-     * rl_agent_config.json and tokenizer/. */
-    /* Mica's calibration: one temperature, and a bias on a noul's true logit (server/mica.h). */
-    if (o.decision_type == "mica") {
-        o.mica.temperature     = rad_meta_getf(&meta_, "decision.mica.temperature", 1.0);
-        o.mica.noul_logit_bias = rad_meta_getf(&meta_, "decision.mica.noul_logit_bias", 0.0);
-    }
-    if (o.decision_type == "laya") {
-        server::LayaSettings& l = o.laya;
-        l.max_len      = rad_meta_geti(&meta_, "decision.laya.max_len", 0);
-        l.head_max_len = rad_meta_geti(&meta_, "decision.laya.head_max_len", 0);
-        l.cls  = (int32_t)rad_meta_geti(&meta_, "decision.laya.cls", -1);
-        l.sep  = (int32_t)rad_meta_geti(&meta_, "decision.laya.sep", -1);
-        l.mask = (int32_t)rad_meta_geti(&meta_, "decision.laya.mask", -1);
-        l.mask_token = rad_meta_gets(&meta_, "decision.laya.mask_token", "");
-        std::sscanf(rad_meta_gets(&meta_, "decision.laya.temperature", "1 1 1"), "%lf %lf %lf",
-                    &l.temperature[0], &l.temperature[1], &l.temperature[2]);
-        const std::string tbo = "decision.laya.temperature_by_options.";
-        for (int i = 0; i < meta_.n_kv; ++i)
-            if (std::strncmp(meta_.kv_key[i], tbo.c_str(), tbo.size()) == 0)
-                l.temperature_by_options[meta_.kv_key[i] + tbo.size()] = std::strtod(meta_.kv_val[i], nullptr);
-    }
     o.plugin_words = ranks_.empty() ? 0 : ranks_[0]->program.plugin_words;
     o.model_id = !cfg_.served_model_name.empty() ? cfg_.served_model_name
                : meta_.name && *meta_.name       ? meta_.name : "radiance";
@@ -3932,7 +3853,7 @@ int Engine::run_server() {
     if (cfg_.max_n <= 0)
         decide("--max-n", std::to_string(o.max_n), "the larger of 8 and --max-num-seqs");
     o.max_ctx  = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
-    if (!gen_ && !ranks_.empty()) {
+    if (!ranks_.empty()) {
         o.kv_cache_dtype = cfg_.kv_cache_dtype;
         for (const KVGroupInfo& kg : ranks_[0]->program.kv_groups)
             if (kg.block_size > 0) { o.kv_block_size = kg.block_size; break; }
@@ -3943,9 +3864,9 @@ int Engine::run_server() {
     o.default_reasoning_effort = cfg_.reasoning_effort;
     o.reasoning_effort_map = cfg_.reasoning_effort_map;
     o.default_thinking_budget = cfg_.thinking_token_budget;
-    if (!gen_) {
+    {
         /* The four sampler defaults a file can state: the served value and, per field, its
-         * source. A generator samples by its own rules and serves no text requests. */
+         * source. */
         GenSampling stated;
         std::string src;
         o.default_sampling =
@@ -4327,288 +4248,6 @@ int Engine::run_server() {
 
     /* An image generator's endpoints: the driver's queue, the declared prompts and sizes, and the
      * processor that prepares a reference picture for the conditioning network. */
-    struct ImageBridge final : server::IImageGen {
-        gen::Driver*         drv = nullptr;
-        const mm::Processor* proc = nullptr;
-        server::ImageGenInfo inf;
-        Tokenizer            aux;
-        bool                 has_aux = false;
-        const server::ImageGenInfo& info() const override { return inf; }
-        int encode_aux(const std::string& text, std::vector<int32_t>* out) const override {
-            if (!has_aux) return RAD_E_UNSUPPORTED;
-            out->clear();
-            return aux.encode(text, *out, /*add_special=*/true, /*parse_special=*/true);
-        }
-        int submit(std::unique_ptr<gen::Request> r, std::string* why) override {
-            return drv->submit(std::move(r), why);
-        }
-        int picture(const mm::Frame& f, std::shared_ptr<mm::Item>* out, std::string* why) override {
-            if (!proc) {
-                if (why) *why = "this model reads no pictures";
-                return RAD_E_UNSUPPORTED;
-            }
-            return proc->image_from(f, out, why);
-        }
-        int64_t queued() const override { return drv->queued(); }
-        int64_t running() const override { return drv->running(); }
-    } image_bridge;
-    if (!img_gen_ && (cfg_.image_gen_max_pixels > 0 || cfg_.image_gen_max_refs > 0))
-        RAD_WARN("--image-gen-max-pixels / --image-gen-max-refs: this model makes no images; "
-                 "ignored");
-    if (img_gen_) {
-        const Program& pg = ranks_[0]->program;
-        const RadGeneratorDecl& gd = pg.generator;
-        server::ImageGenInfo& in = image_bridge.inf;
-        /* The bounds are the plugin's to apply: one that keeps fixed buffers is named. */
-        const int64_t px = gd.max_tokens * gd.latent_scale * gd.latent_scale;
-        if (cfg_.image_gen_max_pixels > 0 && px > cfg_.image_gen_max_pixels)
-            RAD_WARN("--image-gen-max-pixels %lld: '%s' sizes its buffers for %lld pixels and does "
-                     "not take the bound", (long long)cfg_.image_gen_max_pixels,
-                     pg.gen_str.name.c_str(), (long long)px);
-        if (cfg_.image_gen_max_refs > 0 && gd.max_refs > cfg_.image_gen_max_refs)
-            RAD_WARN("--image-gen-max-refs %lld: '%s' takes %lld reference pictures and does not "
-                     "take the bound", (long long)cfg_.image_gen_max_refs, pg.gen_str.name.c_str(),
-                     (long long)gd.max_refs);
-        in.name = pg.gen_str.name;
-        in.tmpl_text = pg.gen_str.tmpl_text;
-        in.tmpl_edit = pg.gen_str.tmpl_edit;
-        in.tmpl_image = pg.gen_str.tmpl_image;
-        in.tmpl_image_sep = pg.gen_str.tmpl_image_sep;
-        in.drop_prefix = pg.gen_str.drop_prefix;
-        in.tmpl_transparent = pg.gen_str.tmpl_transparent;
-        in.latent_scale = gd.latent_scale;
-        in.size_multiple = gd.size_multiple;
-        in.pixel_channels = gd.pixel_channels;
-        in.max_tokens = gd.max_tokens;
-        /* Edits need the conditioning network to read pictures, unless only the generator's
-         * own encoder reads them. */
-        in.refs_encoder_only = gd.layout == RAD_GEN_LAYOUT_JOINT_STEP;
-        in.max_refs = mm_proc || in.refs_encoder_only ? gd.max_refs : 0;
-        in.ref_shrink_only = gd.ref_shrink_only != 0;
-        in.ref_area = gd.ref_area;
-        in.default_width = gd.default_width;
-        in.default_height = gd.default_height;
-        in.default_steps = gd.default_steps;
-        in.max_lanes = gd.max_lanes;
-        in.max_cond_tokens = img_gen_->max_cond_tokens();
-        in.fixed_schedule = !pg.gen_str.sigmas.empty();
-        in.fixed_steps = (int64_t)pg.gen_str.sigmas.size();
-        in.default_cfg = gd.default_cfg;
-        in.cfg_original = gd.cfg_original != 0;
-        in.has_default_negative = pg.gen_str.has_default_negative;
-        in.default_negative = pg.gen_str.default_negative;
-        in.min_tokens = gd.min_tokens;
-        in.pad_token = gd.pad_token;
-        in.aux_tokens = gd.aux_tokens != 0;
-        in.aux_max_tokens = gd.aux_max_tokens;
-        if (in.aux_tokens) {
-            if (!aux_vocab_) {
-                RAD_ERR("images: '%s' reads its prompt through a second tokenizer and %s carries "
-                        "none; convert it with rad-convert --tokenizer2", in.name.c_str(),
-                        cfg_.model.c_str());
-                return RAD_E_FORMAT;
-            }
-            RAD_TRY(image_bridge.aux.init(aux_vocab_));
-            image_bridge.has_aux = true;
-        }
-        in.samplers = gd.train_steps > 0 ? gd.samplers : 0;
-        in.default_sampler = gd.default_sampler;
-        in.default_scheduler = gd.default_scheduler;
-        in.chunk_tokens = gd.chunk_tokens;
-        in.chunk_bos = gd.chunk_bos;
-        in.chunk_eos = gd.chunk_eos;
-        in.chunk_pad = gd.pad_token;
-        in.cond_opts = gd.cond_opts;
-        image_bridge.drv = img_gen_;
-        image_bridge.proc = mm_proc.get();
-        d.images = &image_bridge;
-        /* The served model id is the generator's own name (qwen-image-2.1), not the container's
-         * architecture name. */
-        if (cfg_.served_model_name.empty() && !in.name.empty()) {
-            o.model_id = in.name;
-            decide("--served-model-name", o.model_id, "an image generator: its own name");
-        }
-        RAD_INFO("images: '%s', %lldx%lld by default, up to %lld latent tokens, %lld picture(s) an "
-                 "edit, %s", in.name.c_str(), (long long)in.default_width,
-                 (long long)in.default_height, (long long)in.max_tokens, (long long)in.max_refs,
-                 in.fixed_schedule ? (std::to_string(in.fixed_steps) + " fixed steps").c_str()
-                                   : (std::to_string(in.default_steps) + " steps by default").c_str());
-        if (in.samplers)
-            RAD_INFO("images: sampler %s, scheduler %s by default", gen::sampler_name(in.default_sampler),
-                     gen::scheduler_name(in.default_scheduler));
-    }
-
-    /* An audio generator's endpoint: the driver's queue, the declared prompt and limits, and the
-     * plugin's rewrite of a request's texts. */
-    struct AudioBridge final : server::IAudioGen {
-        gen::AudioDriver*      drv = nullptr;
-        const LoadedPlugins*   plugins = nullptr;
-        server::AudioGenInfo   inf;
-        const server::AudioGenInfo& info() const override { return inf; }
-        int prepare(int field, const std::string& in, std::string* out,
-                    std::string* why) const override {
-            const int s = rad_tools_text_prepare(*plugins, field, in, out);
-            if (s < 0 && why)
-                *why = !out->empty()       ? *out
-                       : s == RAD_E_INVAL ? "the model cannot take this text"
-                                          : std::string(rad_strerror(s));
-            return s;
-        }
-        int submit(std::unique_ptr<gen::AudioRequest> r, std::string* why) override {
-            return drv->submit(std::move(r), why);
-        }
-        int64_t queued() const override { return drv->queued(); }
-        int64_t running() const override { return drv->running(); }
-    } audio_bridge;
-    if (aud_gen_) {
-        const Program& pg = ranks_[0]->program;
-        const RadAudioGenDecl& ad = pg.audio_gen;
-        server::AudioGenInfo& in = audio_bridge.inf;
-        in.name = pg.agen_str.name;
-        in.tmpl = pg.agen_str.tmpl;
-        in.tmpl_plain = pg.agen_str.tmpl_plain;
-        in.neg_tmpl = pg.agen_str.neg_tmpl;
-        in.max_prompt = ad.max_prompt;
-        in.max_frames = ad.max_frames;
-        in.frame_rate_num = ad.frame_rate_num;
-        in.frame_rate_den = ad.frame_rate_den;
-        in.sample_rate = ad.sample_rate;
-        in.channels = ad.channels;
-        in.default_steps = ad.voc_chunk > 0 ? 0 : ad.default_steps;
-        in.default_cfg = ad.default_cfg;
-        in.max_lanes = ad.max_lanes;
-        in.branches = ad.branches == 1 ? 1 : 2;
-        in.input_special = ad.input_special != 0;
-        in.tmpl_ref = pg.agen_str.tmpl_ref;
-        in.tmpl_ref_instruct = pg.agen_str.tmpl_ref_instruct;
-        in.neg_tmpl_ref = pg.agen_str.neg_tmpl_ref;
-        in.ref_item = pg.agen_str.ref_item;
-        in.ref_rate = ad.ref_rate;
-        in.ref_hop = ad.ref_hop;
-        in.ref_max_samples = ad.ref_max_samples;
-        in.ref_max = ad.ref_max;
-        audio_bridge.drv = aud_gen_;
-        audio_bridge.plugins = &plugins_;
-        d.audio = &audio_bridge;
-        if (cfg_.served_model_name.empty() && !in.name.empty()) {
-            o.model_id = in.name;
-            decide("--served-model-name", o.model_id, "an audio generator: its own name");
-        }
-        RAD_INFO("audio: '%s', %lld Hz x %lld, up to %lld frames (%lld s), %lld at once, %s",
-                 in.name.c_str(), (long long)in.sample_rate, (long long)in.channels,
-                 (long long)in.max_frames,
-                 (long long)(in.max_frames * in.frame_rate_den / in.frame_rate_num),
-                 (long long)in.max_lanes,
-                 ad.voc_chunk > 0
-                     ? fmt("played %lld frames at a time as they are made",
-                           (long long)ad.voc_chunk).c_str()
-                     : fmt("%lld steps a window by default", (long long)in.default_steps).c_str());
-    }
-
-    /* A video generator's endpoints: the driver's queue and the declared prompt, sizes and
-     * lengths. */
-    struct ShapeBridge final : server::IShapeGen {
-        gen::ShapeDriver* drv = nullptr;
-        const gen::ShapeGenInfo& info() const override { return drv->info(); }
-        int submit(std::unique_ptr<gen::ShapeRequest> r, std::string* why) override {
-            return drv->submit(std::move(r), why);
-        }
-        int64_t queued() const override { return drv->queued(); }
-        int64_t running() const override { return drv->running(); }
-    } shape_bridge;
-    if (shp_gen_) {
-        shape_bridge.drv = shp_gen_;
-        d.shapes = &shape_bridge;
-        const gen::ShapeGenInfo& in = shp_gen_->info();
-        if (cfg_.served_model_name.empty() && !in.name.empty()) {
-            o.model_id = in.name;
-            decide("--served-model-name", o.model_id, "a shape generator: its own name");
-        }
-        RAD_INFO("shape: '%s', a %lldx%lld picture to a field sampled at %lld cells a side by "
-                 "default (%lld..%lld), %lld steps by default at guidance %g",
-                 in.name.c_str(), (long long)in.canvas, (long long)in.canvas,
-                 (long long)in.default_resolution, (long long)in.min_resolution,
-                 (long long)in.max_resolution, (long long)in.default_steps, in.default_guidance);
-    }
-    struct VideoBridge final : server::IVideoGen {
-        gen::VideoDriver*    drv = nullptr;
-        server::VideoGenInfo inf;
-        const server::VideoGenInfo& info() const override { return inf; }
-        int submit(std::unique_ptr<gen::VideoRequest> r, std::string* why) override {
-            return drv->submit(std::move(r), why);
-        }
-        int64_t queued() const override { return drv->queued(); }
-        int64_t running() const override { return drv->running(); }
-    } video_bridge;
-    if (vid_gen_) {
-        const Program& pg = ranks_[0]->program;
-        const RadVideoGenDecl& vd = pg.video_gen;
-        server::VideoGenInfo& in = video_bridge.inf;
-        in.name = pg.vgen_str.name;
-        in.tmpl = pg.vgen_str.tmpl;
-        in.max_text = vd.max_text;
-        in.fps_num = vd.fps_num;
-        in.fps_den = vd.fps_den;
-        in.frames_per_chunk = vd.frames_per_chunk;
-        in.frames_tail = vd.frames_tail;
-        in.min_chunks = vd.min_chunks;
-        in.max_chunks = vd.max_chunks;
-        in.size_multiple = vd.size_multiple;
-        in.min_side = vd.min_side;
-        in.max_area = vd.max_area;
-        in.max_aspect = vd.max_aspect;
-        in.default_width = vd.default_width;
-        in.default_height = vd.default_height;
-        in.default_chunks = vd.default_chunks;
-        in.sample_rate = vd.sample_rate;
-        in.channels = vd.audio_channels;
-        in.default_steps = vd.default_steps;
-        in.max_steps = vd.max_steps;
-        in.fixed_steps = vd.n_rungs > 0;
-        in.shift_video = vd.shift_video;
-        in.shift_audio = vd.shift_audio;
-        in.upscale_max = vd.upscale_max;
-        in.upscale_refine = vd.upscale_refine;
-        in.step_evals = vd.sched_kind == 1;
-        in.guidance = vd.guidance != 0;
-        for (int i = 0; i < 8; ++i) in.guidance_default[i] = vd.guidance_default[i];
-        in.default_negative = pg.vgen_str.default_negative;
-        in.image_cond = vd.image_cond != 0;
-        in.image_crf = vd.image_crf;
-        in.length_head = vd.duration_out != RAD_NULL_HANDLE;
-        in.decoders = pg.vgen_str.decoders;
-        in.decoder_max_area = pg.vgen_str.decoder_max_area;
-        if (in.image_cond && in.image_crf > 0 && !mm::h264_roundtrip_available())
-            RAD_WARN("video: '%s' prepares a first frame with an H.264 round trip at crf %d, which "
-                     "needs an H.264 encoder and decoder; this build's libavcodec lacks one, so "
-                     "input_reference is refused", in.name.c_str(), (int)in.image_crf);
-        in.max_lanes = vd.max_lanes;
-        in.max_ref_images = vd.max_ref_images;
-        in.max_ref_videos = vd.max_ref_videos;
-        in.max_ref_audios = vd.max_ref_audios;
-        in.max_enc_frames = vd.max_enc_frames;
-        in.max_enc_side = vd.max_enc_side;
-        in.max_enc_samples = vd.max_enc_samples;
-        in.enc_ratio = vd.enc_ratio;
-        video_bridge.drv = vid_gen_;
-        d.videos = &video_bridge;
-        if (cfg_.served_model_name.empty() && !in.name.empty()) {
-            o.model_id = in.name;
-            decide("--served-model-name", o.model_id, "a video generator: its own name");
-        }
-        const double fps = (double)in.fps_num / (double)in.fps_den;
-        RAD_INFO("video: '%s', %lldx%lld by default (up to %lld pixels), %.2f to %.2f s at %g fps "
-                 "with %lld Hz x %lld sound, %lld steps by default",
-                 in.name.c_str(), (long long)in.default_width, (long long)in.default_height,
-                 (long long)in.max_area,
-                 (double)(in.frames_per_chunk * in.min_chunks + in.frames_tail) / fps,
-                 (double)(in.frames_per_chunk * in.max_chunks + in.frames_tail) / fps, fps,
-                 (long long)in.sample_rate, (long long)in.channels, (long long)in.default_steps);
-        if (in.upscale_max > 0.0)
-            RAD_INFO("video: latent upscaling up to %gx, the last %lld evaluations at the full size "
-                     "by default", in.upscale_max, (long long)in.upscale_refine);
-    }
-
     if (encd.modalities == 0 && aend.modalities == 0 && cfg_.media_flags_set())
         RAD_WARN("media: the media flags do nothing here -- this model %s",
                  cfg_.mm_max_patches == 0 ? "is served text only (--mm-max-patches 0)"
@@ -4676,19 +4315,6 @@ int Engine::run_server() {
     if (embedding_)
         RAD_INFO("model %s serves  (/v1/embeddings; completions and chat are 501%s)",
                  cfg_.served_model_name.c_str(), keyed);
-    else if (aud_gen_)
-        RAD_INFO("model %s serves  (/v1/audio/speech; completions and chat are 501%s)",
-                 cfg_.served_model_name.c_str(), keyed);
-    else if (vid_gen_)
-        RAD_INFO("model %s serves  (/v1/videos; completions and chat are 501%s)",
-                 cfg_.served_model_name.c_str(), keyed);
-    else if (shp_gen_)
-        RAD_INFO("model %s serves  (/generate, /send and /status/{uid}; completions and "
-                 "chat are 501%s)", cfg_.served_model_name.c_str(), keyed);
-    else if (gen_)
-        RAD_INFO("model %s serves  (/v1/images/generations%s; completions and chat are "
-                 "501%s)", cfg_.served_model_name.c_str(),
-                 d.images && d.images->info().max_refs > 0 ? " and /v1/images/edits" : "", keyed);
     else
         RAD_INFO("model %s serves  (/v1/completions%s%s)", cfg_.served_model_name.c_str(),
                  d.chat ? "; /v1/chat/completions with tools and reasoning" : "; chat is 501",

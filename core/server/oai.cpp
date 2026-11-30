@@ -3,7 +3,6 @@
 #include "json_partial.h"
 #include "rad_internal.h"
 #include "mm/processor.h"
-#include "server/nemotron35.h"
 
 #include "util/json.h"
 #include "util/rowpool.h"
@@ -2607,81 +2606,7 @@ static int embedding_input(const std::string& text,
     return RAD_OK;
 }
 
-/* Keep model-owned image blocks typed: sending an internal sentinel through this template
- * turns it into escaped user text. Adjacent text is joined before tokenization, preserving BPE
- * boundaries, and no implicit BOS/EOS is added to the retrieval template's output. */
-static int nemotron35_embedding_input(const json& messages, const OaiDeps& d, const OaiLimits& lim,
-                                      int32_t image_tokens, const char* field, OaiRequest* out,
-                                      ApiError* err, bool rerank = false) {
-    std::vector<Nemotron35Piece> pieces;
-    std::string why;
-    const int formatted = rerank ? nemotron35_rerank_format(messages, &pieces, &why)
-                                 : nemotron35_format(messages, &pieces, &why);
-    if (formatted < 0) {
-        *err = err_bad(field, why);
-        return RAD_E_INVAL;
-    }
-    size_t n_images = 0;
-    for (const auto& piece : pieces)
-        n_images += piece.image ? 1 : 0;
-    PromptInput p;
-    auto media = std::make_shared<mm::PromptMedia>();
-    for (const auto& piece : pieces) {
-        if (!piece.image) {
-            p.text += piece.text;
-            const auto ids = d.tok->encode(piece.text, false, /*parse_special=*/true);
-            p.tokens.insert(p.tokens.end(), ids.begin(), ids.end());
-            continue;
-        }
-        MediaKind kind;
-        std::vector<uint8_t> bytes;
-        std::string type = piece.content["type"].get<std::string>();
-        if (type == "image")
-            type = "image_url"; // template spelling; transport still requires a data URL
-        const char* part_field = rerank                            ? "documents[].content[]"
-                                 : !std::strcmp(field, "messages") ? "messages[].content[]"
-                                                                   : "input[]";
-        const int rc = read_media_part(piece.content, type, part_field, d, lim, &kind, &bytes, err);
-        if (rc < 0) return rc;
-        if (rc == 0 || kind != MediaKind::Image) {
-            *err = err_bad(part_field,
-                           "Nemotron retrieval inputs support only text and image data URLs");
-            return RAD_E_INVAL;
-        }
-        MediaOpts opts;
-        opts.image_tokens = image_tokens;
-        opts.several_pictures = n_images > 1;
-        std::shared_ptr<mm::Item> item;
-        const int status = d.mm->prepare(kind, bytes, opts, &item, &why);
-        if (status < 0 || !item) {
-            *err = err_bad(part_field, "the image could not be used: " +
-                                           (why.empty() ? std::string(rad_strerror(status)) : why));
-            return status < 0 ? status : RAD_E_INVAL;
-        }
-        p.text += "[IMG]";
-        mm::Placed pl;
-        pl.item = std::move(item);
-        pl.tok = (int32_t)p.tokens.size();
-        p.tokens.insert(p.tokens.end(), pl.item->expand.begin(), pl.item->expand.end());
-        media->items.push_back(std::move(pl));
-    }
-    if (!media->items.empty()) {
-        media->layout();
-        p.media = std::move(media);
-    }
-    out->prompts.push_back(std::move(p));
-    return RAD_OK;
-}
-
-int check_embedding_template(const IEmbedder* embed, bool overridden, std::string* why) {
-    if (overridden && embed &&
-        (nemotron35_retrieval_meta(embed->metadata()) || is_reranker(embed))) {
-        if (why)
-            *why = "Nemotron 3.5 uses its reference retrieval formatter; "
-                   "--override-chat-template is not supported for this model. "
-                   "Use a system prefix or prompt_name.";
-        return RAD_E_UNSUPPORTED;
-    }
+int check_embedding_template(const IEmbedder*, bool, std::string*) {
     return RAD_OK;
 }
 
@@ -2753,14 +2678,8 @@ int parse_embeddings_request(const std::string& body, const OaiDeps& d, const Oa
         }
     }
 
-    const bool nemotron35 =
-        d.embed && nemotron35_retrieval_meta(d.embed->metadata());
     auto finish_inputs = [&]() -> int {
         int64_t cap = lim.max_ctx;
-        if (nemotron35) {
-            cap = cap > 0 ? std::min<int64_t>(cap, 32768) : 32768;
-            if (d.embed->max_input() > 0) cap = std::min(cap, d.embed->max_input());
-        }
         for (size_t i = 0; i < out->prompts.size(); ++i) {
             const int64_t n = (int64_t)out->prompts[i].tokens.size();
             if (n == 0) {
@@ -2770,8 +2689,7 @@ int parse_embeddings_request(const std::string& body, const OaiDeps& d, const Oa
             if (cap > 0 && n > cap) {
                 *err = err_bad("input",
                                "input " + std::to_string(i) + " is " + std::to_string(n) +
-                                   (nemotron35 ? " tokens, more than the embedding input limit of "
-                                               : " tokens, more than the model context of ") +
+                                   " tokens, more than the model context of " +
                                    std::to_string(cap));
                 err->code = "context_length_exceeded";
                 err->n_prompt_tokens = n;
@@ -2781,16 +2699,8 @@ int parse_embeddings_request(const std::string& body, const OaiDeps& d, const Oa
         }
         return RAD_OK;
     };
-    auto retrieval = [&](const json& content) -> int {
-        json messages = json::array();
-        if (!prefix.empty()) messages.push_back({{"role", "system"}, {"content", prefix}});
-        messages.push_back({{"role", "user"}, {"content", content}});
-        return nemotron35_embedding_input(messages, d, lim, out->image_tokens, "input", out, err);
-    };
 
-    /* vLLM's chat embedding (`messages`): one input rendered by the model's chat template
-     * (EmbeddingGemma 2's concatenates the system text, then each message's text and media
-     * placeholders), with the tokenizer's special tokens around the whole. */
+    /* vLLM's chat embedding (`messages`): one input rendered by the model's chat template */
     if (b.contains("messages") && !b.at("messages").is_null()) {
         if (b.contains("input") && !b.at("input").is_null()) {
             *err = err_bad("messages", "a request takes `input` or `messages`, not both");
@@ -2800,11 +2710,6 @@ int parse_embeddings_request(const std::string& body, const OaiDeps& d, const Oa
             *err = err_bad("prompt_name", "a `messages` input is rendered by the chat template "
                                           "and takes no prompt");
             return RAD_E_INVAL;
-        }
-        if (nemotron35) {
-            RAD_TRY(nemotron35_embedding_input(b.at("messages"), d, lim, out->image_tokens,
-                                               "messages", out, err));
-            return finish_inputs();
         }
         IChatTemplate* tpl = d.embed ? d.embed->message_template() : nullptr;
         if (!tpl) {
@@ -2843,17 +2748,11 @@ int parse_embeddings_request(const std::string& body, const OaiDeps& d, const Oa
     };
     /* Control tokens are parsed as for a /v1/completions prompt: no template wraps the input. */
     auto push_text = [&](const std::string& s) {
-        if (nemotron35) return retrieval(s);
         std::vector<std::pair<MediaKind, std::vector<uint8_t>>> none;
         return embedding_input(prefix + s, none, d, out->image_tokens, out, err);
     };
 
-    /* One input of content parts (text, image, video, audio, in order) yields one vector. Parts
-     * are joined with nothing between them, each media part becoming its token run, and the
-     * tokenizer's special tokens go around the whole, matching what HuggingFace's processor feeds
-     * the model (EmbeddingGemma 2's template concatenates text and placeholders). */
     auto push_parts = [&](const json& parts, ApiError* e) -> int {
-        if (nemotron35) return retrieval(parts);
         std::vector<std::pair<MediaKind, std::vector<uint8_t>>> media;
         std::string rendered = prefix;
         for (const auto& part : parts) {
@@ -2929,87 +2828,14 @@ int parse_embeddings_request(const std::string& body, const OaiDeps& d, const Oa
     return finish_inputs();
 }
 
-bool is_reranker(const IEmbedder* embed) {
-    return embed && nemotron35_rerank_meta(embed->metadata());
+bool is_reranker(const IEmbedder*) {
+    return false;
 }
 
-int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
-                         OaiRequest* out, ApiError* err) {
-    if (!is_reranker(d.embed) || d.embed->dim() != 1) {
-        *err = err_unsupported("model", "/rerank requires a reranking model");
-        return RAD_E_UNSUPPORTED;
-    }
-    json b;
-    RAD_TRY(parse_request_object(body, lim, &b, err));
-    for (auto it = b.begin(); it != b.end(); ++it)
-        if (it.key() != "model" && it.key() != "query" && it.key() != "documents" &&
-            it.key() != "top_n" && it.key() != "return_documents" && it.key() != "use_activation") {
-            *err = err_unsupported(it.key(), "this reranker serves query, documents and top_n "
-                                             "without truncation, instructions or activation");
-            return RAD_E_UNSUPPORTED;
-        }
-    out->endpoint = Endpoint::Rerank;
-    out->id = random_id("rerank-");
-    out->created = unix_now();
-    out->model = lim.model_id;
-    bool activation = false;
-    if (!get_str(b, "model", &out->model, err) || !get_int(b, "top_n", &out->top_n, err) ||
-        !get_bool(b, "return_documents", &out->return_documents, err) ||
-        !get_bool(b, "use_activation", &activation, err))
-        return RAD_E_INVAL;
-    if (out->model.empty())
-        out->model = lim.model_id;
-    if (activation) {
-        *err = err_unsupported("use_activation", "this model returns raw relevance logits");
-        return RAD_E_UNSUPPORTED;
-    }
-    if (out->top_n < 0) {
-        *err = err_bad("top_n", "must be zero (all documents) or positive");
-        return RAD_E_INVAL;
-    }
-    if (!b.contains("query") || !b["query"].is_string()) {
-        *err = err_bad("query", "expected a text string");
-        return RAD_E_INVAL;
-    }
-    if (!b.contains("documents") || !b["documents"].is_array() || b["documents"].empty() ||
-        b["documents"].size() > (size_t)INT_MAX) {
-        *err = err_bad("documents", "expected a nonempty array of strings or content objects");
-        return RAD_E_INVAL;
-    }
-    int64_t cap = lim.max_ctx > 0 ? std::min<int64_t>(lim.max_ctx, 32768) : 32768;
-    if (d.embed->max_input() > 0)
-        cap = std::min(cap, d.embed->max_input());
-    for (const auto& doc : b["documents"]) {
-        json content, echo;
-        if (doc.is_string()) {
-            content = doc;
-            echo = {{"text", doc}};
-        } else if (doc.is_object() && doc.size() == 1 && doc.contains("content") &&
-                   doc["content"].is_array()) {
-            content = doc["content"];
-            echo = {{"multi_modal", content}};
-        } else {
-            *err =
-                err_bad("documents", "each document must be a string or {content: [typed blocks]}");
-            return RAD_E_INVAL;
-        }
-        const json messages = json::array({{{"role", "query"}, {"content", b["query"]}},
-                                           {{"role", "document"}, {"content", content}}});
-        RAD_TRY(nemotron35_embedding_input(messages, d, lim, 0, "documents", out, err, true));
-        const int64_t n = (int64_t)out->prompts.back().tokens.size();
-        if (n <= 0 || n > cap) {
-            *err = err_bad("documents",
-                           "query/document pair " + std::to_string(out->prompts.size() - 1) +
-                               " has " + std::to_string(n) +
-                               " tokens; this deployment accepts 1 through " + std::to_string(cap));
-            err->code = "context_length_exceeded";
-            err->n_prompt_tokens = n;
-            err->n_ctx = cap;
-            return RAD_E_INVAL;
-        }
-        out->rerank_documents.push_back(std::move(echo));
-    }
-    return RAD_OK;
+int parse_rerank_request(const std::string&, const OaiDeps&, const OaiLimits&,
+                         OaiRequest*, ApiError* err) {
+    *err = err_unsupported("model", "/rerank requires a reranking model");
+    return RAD_E_UNSUPPORTED;
 }
 
 /* ================================================================== responses */

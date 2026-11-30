@@ -711,23 +711,28 @@ constexpr int64_t kPrefetchRows = 16;
 inline bool prefetch_lane0() { return rad_chain_on() != 0; }
 inline void prefetch_beside(RadCtx* c, rad_op op, rad_weight w, int64_t T) {
     if (!op || T > kPrefetchRows) return;
+    const RadOperand opd[1] = { RAD_W(w) };
     if (prefetch_lane0()) {
-        RAD_ISSUE(c, op, RAD_W(w));
+        rad_issue(c, op, opd, 1, RAD_N_BATCH);
         return;
     }
-    if (rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK) RAD_ISSUE(c, op, RAD_W(w));
+    if (rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK)
+        rad_issue(c, op, opd, 1, RAD_N_BATCH);
     rad_lane(c, 0);
 }
 /* The `prefetch` of `w`'s first `bytes` where a library serves it; 0 otherwise. A plugin declares
  * none where the deployment turns the reads off (RadBuildCtx::weight_prefetch_off). */
 inline rad_op decl_prefetch(RadBuilder* b, rad_weight w, int64_t bytes, int64_t blocks = 0) {
     if (!w || bytes <= 0 || !rad_op_declared(b, "prefetch")) return 0;
+    const rad_weight ws[1] = { w };
     /* `blocks`: the workgroups reading, where the architecture measured its own count (docs/OPS.md);
      * 0 leaves the kernel's. Stated only when asked, so a declaration without it is what it was. */
-    if (blocks > 0)
-        return RAD_OP(b, "prefetch", RAD_PARAMS(RAD_INT("bytes", bytes), RAD_INT("blocks", blocks)),
-                      RAD_WEIGHTS(w));
-    return RAD_OP(b, "prefetch", RAD_PARAMS(RAD_INT("bytes", bytes)), RAD_WEIGHTS(w));
+    if (blocks > 0) {
+        const RadParam p[2] = { RAD_INT("bytes", bytes), RAD_INT("blocks", blocks) };
+        return rad_decl_op(b, "prefetch", p, 2, ws, 1);
+    }
+    const RadParam p[1] = { RAD_INT("bytes", bytes) };
+    return rad_decl_op(b, "prefetch", p, 1, ws, 1);
 }
 
 /* ================================================================== geometry */

@@ -321,16 +321,8 @@ TEST(the_api_key_gate_holds_every_route_but_the_probes) {
         CHECK_EQ(r.status, 200);
         if (r.status != 200) fprintf(stderr, "    %s-> %d\n", h, r.status);
     }
-    for (const char* p : { "/health", "/v1/health", "/ping", "/", "/dashboard" })
+    for (const char* p : { "/health", "/v1/health", "/ping" })
         CHECK_EQ(ask(get(p)).status, 200);
-    /* The page says what bounds it: a CSP that lets its own script talk only to this origin and
-     * keeps it out of a frame, and a type no browser may second-guess -- the last on every
-     * response, refusals included. */
-    const Reply page = ask(get("/"));
-    CHECK(has(page.header("Content-Security-Policy"), "frame-ancestors 'none'"));
-    CHECK(has(page.header("Content-Security-Policy"), "connect-src 'self'"));
-    CHECK_EQ(page.header("X-Frame-Options"), std::string("DENY"));
-    CHECK_EQ(page.header("X-Content-Type-Options"), std::string("nosniff"));
     CHECK_EQ(ask(get("/stats", "Authorization: Bearer k\r\n")).header("X-Content-Type-Options"),
              std::string("nosniff"));
     CHECK_EQ(ask(get("/metrics")).status, 401);
@@ -364,7 +356,7 @@ TEST(the_api_key_gate_holds_every_route_but_the_probes) {
     /* POST /ping is the health-check convention and stays exempt, as every read on an exempt
      * path does. */
     CHECK_EQ(ask("POST /ping HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n").status, 200);
-    CHECK_EQ(ask("HEAD / HTTP/1.1\r\nHost: t\r\n\r\n", /*head_only=*/true).status, 200);
+    CHECK_EQ(ask("HEAD /health HTTP/1.1\r\nHost: t\r\n\r\n", /*head_only=*/true).status, 200);
 }
 
 /* A security-relevant header sent twice is a request built to be read two ways: this server
@@ -806,196 +798,11 @@ TEST(the_listener_retrieves_a_model_whose_name_holds_a_slash) {
 
 /* An upload over a real socket reaches the route as form parts: the transport reads a
  * multipart/form-data body part by part rather than discarding it. */
-TEST(a_multipart_upload_reaches_the_transcription_route_over_a_socket) {
-    FakeScheduler sched;
-    FakeTokenizer tok;
-    FakeAudio audio;
-    SpeechFormat fmt;
-    fmt.transcribe_prompt = "{audio}{language}";
-    fmt.transcript_open = "<t>";
-    fmt.languages = { { "en", "English" } };
-    sched.reply = "<t>socket words";
-    Deps d;
-    d.sched = &sched;
-    d.tok = &tok;
-    d.mm = &audio;
-    d.speech = &fmt;
-    ServerOptions o;
-    o.host = "127.0.0.1";
-    o.port = 0;
-    o.n_threads = 2;
-    o.max_seqs = 2;
-    std::unique_ptr<Server> srv(new Server(d, o));
-    std::thread serving([&] { srv->run(); });
-    for (int i = 0; i < 500 && srv->port() == 0; ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    REQUIRE(srv->port() > 0);
-
-    const std::string b = "BoUnDaRy";
-    std::string body = "--" + b + "\r\nContent-Disposition: form-data; name=\"file\"; "
-                       "filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n" + tone(4000) +
-                       "\r\n--" + b + "\r\nContent-Disposition: form-data; "
-                       "name=\"response_format\"\r\n\r\ntext\r\n--" + b + "--\r\n";
-    const std::string req = "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: t\r\n"
-                            "Content-Type: multipart/form-data; boundary=" + b + "\r\n"
-                            "Content-Length: " + std::to_string(body.size()) +
-                            "\r\nConnection: close\r\n\r\n" + body;
-    const int fd = dial(srv->port(), 5);
-    REQUIRE(fd >= 0);
-    CHECK(send_all(fd, req));
-    std::string got;
-    char buf[4096];
-    for (;;) {
-        const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
-        if (n <= 0) break;
-        got.append(buf, (size_t)n);
-    }
-    ::close(fd);
-    CHECK(has(got, " 200 "));
-    CHECK(has(got, "socket words\n"));
-    CHECK_EQ(audio.clips.size(), (size_t)1);
-    if (!audio.clips.empty()) CHECK_EQ(audio.clips[0], (int64_t)4000);
-
-    srv->stop();
-    serving.join();
-    sched.join_all();
-    srv.reset();
-}
 
 /* Over a real socket: the upgrade, the key a browser carries as a subprotocol, and a session from
  * the first event to the completed transcript. */
-TEST(a_realtime_session_runs_over_a_websocket) {
-    FakeScheduler sched;
-    FakeTokenizer tok;
-    FakeAudio audio;
-    audio.max_clip = 16000 * 30;
-    audio.per_token = 1600;
-    sched.reply_for = asr_reply;
-    SpeechFormat fmt;
-    fmt.transcribe_prompt = "<s>{context}|{audio}|{language}";
-    fmt.language_prompt = "lang {language}<t>";
-    fmt.transcript_open = "<t>";
-    fmt.language_lead = "lang ";
-    fmt.languages = { { "en", "English" } };
-    Deps d;
-    d.sched = &sched;
-    d.tok = &tok;
-    d.mm = &audio;
-    d.speech = &fmt;
-    ServerOptions o;
-    o.host = "127.0.0.1";
-    o.port = 0;
-    o.n_threads = 2;
-    o.max_seqs = 2;
-    o.api_key = "sekrit";
-    std::unique_ptr<Server> srv(new Server(d, o));
-    std::thread serving([&] { srv->run(); });
-    for (int i = 0; i < 500 && srv->port() == 0; ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    REQUIRE(srv->port() > 0);
-    const std::string url = "ws://127.0.0.1:" + std::to_string(srv->port()) + "/v1/realtime";
-
-    {
-        httplib::ws::WebSocketClient nokey(url);
-        CHECK(!nokey.connect());
-    }
-    httplib::Headers h = {
-        { "Sec-WebSocket-Protocol", "realtime, openai-insecure-api-key.sekrit" } };
-    httplib::ws::WebSocketClient ws(url, h);
-    REQUIRE(ws.connect());
-    CHECK_EQ(ws.subprotocol(), std::string("realtime"));
-    std::string msg;
-    REQUIRE(ws.read(msg) == httplib::ws::Text);
-    CHECK_EQ(json::parse(msg)["type"].get<std::string>(), std::string("session.created"));
-    CHECK(ws.send(session_update(16000).dump()));
-    int64_t phase = 0;
-    CHECK(ws.send(append_event(pcm16(16000, 1000, true, &phase)).dump()));
-    json commit;
-    commit["type"] = "input_audio_buffer.commit";
-    CHECK(ws.send(commit.dump()));
-    std::string transcript;
-    for (int i = 0; i < 100 && transcript.empty(); ++i) {
-        if (ws.read(msg) != httplib::ws::Text) break;
-        json j = json::parse(msg);
-        if (j["type"] == "conversation.item.input_audio_transcription.completed")
-            transcript = j["transcript"].get<std::string>();
-    }
-    CHECK_EQ(transcript, heard_words(2));
-    ws.close();
-
-    srv->stop();
-    serving.join();
-    sched.join_all();
-    srv.reset();
-}
 
 /* A WebSocket message is bounded: one over 2 MiB closes the connection instead of being read.
  * The client is spoken by hand, since httplib's own client refuses to send such a message. */
-TEST(a_realtime_message_over_the_bound_closes_the_socket) {
-    FakeScheduler sched;
-    FakeTokenizer tok;
-    FakeAudio audio;
-    audio.max_clip = 16000 * 30;
-    SpeechFormat fmt;
-    fmt.transcribe_prompt = "<s>{context}|{audio}|{language}";
-    fmt.transcript_open = "<t>";
-    fmt.languages = { { "en", "English" } };
-    Deps d;
-    d.sched = &sched;
-    d.tok = &tok;
-    d.mm = &audio;
-    d.speech = &fmt;
-    ServerOptions o;
-    o.host = "127.0.0.1";
-    o.port = 0;
-    o.n_threads = 2;
-    o.max_seqs = 2;
-    std::unique_ptr<Server> srv(new Server(d, o));
-    std::thread serving([&] { srv->run(); });
-    for (int i = 0; i < 500 && srv->port() == 0; ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    REQUIRE(srv->port() > 0);
-
-    /* A masked text frame of `n` bytes of 'x' (a zero mask leaves the payload as it is). */
-    auto frame = [](size_t n) {
-        std::string f;
-        f.push_back((char)0x81);
-        f.push_back((char)(0x80 | 127));
-        for (int i = 7; i >= 0; --i) f.push_back((char)((uint64_t)n >> (8 * i)));
-        f.append(4, '\0');
-        f.append(n, 'x');
-        return f;
-    };
-    auto received = [](int fd, int timeout_ms) {
-        std::string got;
-        char buf[4096];
-        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-        while (std::chrono::steady_clock::now() < until) {
-            const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
-            if (n <= 0) break;
-            got.append(buf, (size_t)n);
-            if (has(got, "invalid_json")) break;
-        }
-        return got;
-    };
-    const int fd = dial(srv->port(), 2);
-    REQUIRE(fd >= 0);
-    CHECK(send_all(fd, "GET /v1/realtime HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\n"
-                       "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                       "Sec-WebSocket-Version: 13\r\n\r\n"));
-    CHECK(has(response_head(fd), " 101 "));
-    /* Under the bound a message that is not JSON is read and answered with an error... */
-    CHECK(send_all(fd, frame((size_t)1 << 20)));
-    CHECK(has(received(fd, 5000), "invalid_json"));
-    /* ...and over it the connection is closed, the message unread. */
-    send_all(fd, frame((size_t)3 << 20));
-    CHECK(!has(received(fd, 5000), "invalid_json"));
-    ::close(fd);
-
-    srv->stop();
-    serving.join();
-    sched.join_all();
-    srv.reset();
-}
 
 RAD_TEST_MAIN()

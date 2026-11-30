@@ -24,7 +24,6 @@
 #include "../rad_internal.h"
 #include "../rad_core.h"
 #include "safetensors.h"
-#include "torch_zip.h"
 #include "../text/gguf.h"
 
 #include <deque>
@@ -237,7 +236,6 @@ private:
     GgufFile    gguf_;
     MetaOwn     meta_;
     std::vector<std::unique_ptr<SafeTensorsFile>> shards_;
-    std::vector<std::unique_ptr<TorchZipFile>>    torch_;
     std::vector<SrcTensor> tensors_;
     std::unordered_map<std::string, size_t> index_;
     std::unordered_map<std::string, size_t> index_shard_;   /* name -> shards_ position */

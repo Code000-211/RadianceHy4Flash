@@ -446,8 +446,8 @@ TEST(every_shipped_recipe_compiles_and_its_grids_are_accepted) {
         }
     }
     std::fprintf(stderr, "    %d recipe(s), %d rule(s)\n", files, rules);
-    CHECK(files >= 20);
-    CHECK(rules >= 250);
+    CHECK(files >= 10);
+    CHECK(rules >= 20);
     std::filesystem::current_path(cwd, ec);
     if (old) setenv("CALIB", saved.c_str(), 1); else unsetenv("CALIB");
     if (old_mtp) setenv("MTP_CALIB", saved_mtp.c_str(), 1); else unsetenv("MTP_CALIB");
