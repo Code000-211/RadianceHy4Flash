@@ -56,9 +56,9 @@ set(RAD_TESTS_WITH_R4D_HOST relayout_parity_test r4d_ar_links_test relayout_iqr_
 # Their relayouts' vector loops, at every CPU level (libr4d/r4d_hsimd.h), built for these tests
 # whether or not libr4d itself is.
 include(${CMAKE_SOURCE_DIR}/cmake/RadSimdLevels.cmake)
-rad_simd_level_objects(r4d_hsimd_test ${CMAKE_SOURCE_DIR}/libr4d/r4d_hsimd_kernels.cpp
+rad_simd_level_objects(r4d_hsimd_test ${CMAKE_SOURCE_DIR}/libr4d_hy4flash/r4d_hsimd_kernels.cpp
                        R4D_HSIMD_TEST_OBJS DEFINE R4D_HSIMD_LEVEL
-                       INCLUDES ${CMAKE_SOURCE_DIR}/libr4d)
+                       INCLUDES ${CMAKE_SOURCE_DIR}/libr4d_hy4flash)
 
 # Chat templates (copied from the model repositories) and media samples, passed by absolute path so
 # test binaries can run from anywhere.
@@ -219,11 +219,11 @@ foreach(t ${RAD_TESTS})
     target_link_libraries(${n} PRIVATE ${RAD_TEST_CORE})
     target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/tools)
   elseif(n IN_LIST RAD_TESTS_WITH_R4D_HOST)
-    add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/libr4d/r4d_layout.cpp
-                            ${CMAKE_SOURCE_DIR}/libr4d/r4d_fp8_layout.cpp
-                            ${CMAKE_SOURCE_DIR}/libr4d/r4d_hsimd.cpp ${R4D_HSIMD_TEST_OBJS})
+    add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/libr4d_hy4flash/r4d_layout.cpp
+                            ${CMAKE_SOURCE_DIR}/libr4d_hy4flash/r4d_fp8_layout.cpp
+                            ${CMAKE_SOURCE_DIR}/libr4d_hy4flash/r4d_hsimd.cpp ${R4D_HSIMD_TEST_OBJS})
     target_link_libraries(${n} PRIVATE ${RAD_TEST_CORE} ${CMAKE_DL_LIBS})
-    target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr4d)
+    target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr4d_hy4flash)
     target_compile_options(${n} PRIVATE -ffp-contract=off)
     # relayout_parity_test also holds tools/opshapes.cpp's fallback table to these hooks' byte
     # totals, so it needs the table's source too.
@@ -232,15 +232,15 @@ foreach(t ${RAD_TESTS})
       target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/tools)
     endif()
     if(n STREQUAL relayout_iqr_test)
-      target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr4d/r4d_iqr_layout.cpp)
+      target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr4d_hy4flash/r4d_iqr_layout.cpp)
     endif()
     # r4d_fuse_test calls libr4d's `replaces` hooks: the chains a fused row publishes, which is
-    # what r4d_selftest and rad-kbench's fusion oracle declare and run (abi/rad_abi.h, RadFuseFn).
+    # what r4d_hy4flash_selftest and rad-kbench's fusion oracle declare and run (abi/rad_abi.h, RadFuseFn).
     # It also asks the row's `opd_shape` hook (r4d_shapes.cpp) for its operands, as rad-kbench draws
     # them, and holds the answers to what the kernel's own checks require.
     if(n STREQUAL r4d_fuse_test)
-      target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr4d/r4d_fuse.cpp
-                                  ${CMAKE_SOURCE_DIR}/libr4d/r4d_shapes.cpp)
+      target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr4d_hy4flash/r4d_fuse.cpp
+                                  ${CMAKE_SOURCE_DIR}/libr4d_hy4flash/r4d_shapes.cpp)
     endif()
   elseif(n IN_LIST RAD_TESTS_WITH_PACK)
     add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/arch/minimaxh3/rad_ref2va_pack.cpp)
@@ -302,9 +302,9 @@ foreach(t ${RAD_TESTS})
         ENVIRONMENT "${RAD_TEST_CARD_ENV}")
     endif()
   elseif(n STREQUAL "dspark_device_test")
-    if(RAD_HIP_FOUND AND TARGET libr4d)
-      add_dependencies(${n} libr4d)
-      add_test(NAME ${n} COMMAND ${n} ${RAD_PLUGIN_OUT}/kernels/libr4d.so)
+    if(RAD_HIP_FOUND AND TARGET libr4d_hy4flash)
+      add_dependencies(${n} libr4d_hy4flash)
+      add_test(NAME ${n} COMMAND ${n} ${RAD_PLUGIN_OUT}/kernels/libr4d_hy4flash.so)
       set_tests_properties(${n} PROPERTIES
         LABELS gpu
         SKIP_RETURN_CODE 77
@@ -358,10 +358,10 @@ endif()
 # plugin_test's libr4d cases run against the shipped RDNA4 library. Only a build whose GPU
 # targets name an RDNA4 card makes one; the define tells the test which kind of build it is in,
 # so a one-card build for another family skips those cases instead of failing strict mode.
-if(TARGET libr4d)
+if(TARGET libr4d_hy4flash)
   target_compile_definitions(plugin_test PRIVATE RAD_TEST_HAS_LIBR4D=1)
   target_compile_definitions(shipped_plugins_test PRIVATE RAD_TEST_HAS_LIBR4D=1)
-  add_dependencies(plugin_test libr4d)
+  add_dependencies(plugin_test libr4d_hy4flash)
 endif()
 
 # spechub_wiring_test dlopens the built spechub plugin and checks how its rows are classified: the
@@ -455,14 +455,14 @@ endif()
 
 # ================================================================== the device selftest
 #
-# r4d_selftest is the only check of libr4d's fusion claims: rows declaring a fused kernel
+# r4d_hy4flash_selftest is the only check of libr4d's fusion claims: rows declaring a fused kernel
 # byte-identical to the ops it replaces, verified by memcmp against the unfused kernels on the same
 # inputs. It needs a card and forks a child per row (about fifteen minutes on an R9700), so it is
 # labelled `slow`; the default `ctest` still runs it.
-if(RAD_HIP_FOUND AND TARGET r4d_selftest)
-  add_test(NAME r4d_selftest
-           COMMAND r4d_selftest ${RAD_PLUGIN_OUT}/kernels/libr4d.so)
-  set_tests_properties(r4d_selftest PROPERTIES
+if(RAD_HIP_FOUND AND TARGET r4d_hy4flash_selftest)
+  add_test(NAME r4d_hy4flash_selftest
+           COMMAND r4d_hy4flash_selftest ${RAD_PLUGIN_OUT}/kernels/libr4d_hy4flash.so)
+  set_tests_properties(r4d_hy4flash_selftest PROPERTIES
     LABELS "slow;gpu"
     TIMEOUT 2400
     ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home")
@@ -491,7 +491,7 @@ endif()
 # leaves out; a schema both declare must still agree, or the loader refuses the second library.
 if(TARGET halo_parity)
   add_test(NAME halo_parity
-           COMMAND halo_parity ${RAD_PLUGIN_OUT}/kernels/libr4d.so ${RAD_PLUGIN_OUT}/kernels/libhalo.so)
+           COMMAND halo_parity ${RAD_PLUGIN_OUT}/kernels/libr4d_hy4flash.so ${RAD_PLUGIN_OUT}/kernels/libhalo.so)
   set_tests_properties(halo_parity PROPERTIES LABELS "fast;parity" TIMEOUT 60)
 endif()
 
@@ -559,7 +559,7 @@ endif()
 # The ISA instruments' parsers, on fixtures in the script: no build tree, no card, no ROCm. The
 # wave counts at the 24-VGPR boundaries and the waterfall back-edge detection are the parts that
 # can be wrong without anything else noticing.
-add_test(NAME isa_tools COMMAND sh ${CMAKE_SOURCE_DIR}/libr4d/isa/selftest.sh)
+add_test(NAME isa_tools COMMAND sh ${CMAKE_SOURCE_DIR}/libr4d_hy4flash/isa/selftest.sh)
 set_tests_properties(isa_tools PROPERTIES TIMEOUT ${RAD_TEST_TIMEOUT})
 
 # ================================================================== libr4d's kernels, on the host
@@ -589,32 +589,22 @@ set_tests_properties(isa_tools PROPERTIES TIMEOUT ${RAD_TEST_TIMEOUT})
 # HIP compiler (ROCm's clang++) when there is one, else RAD_EMU_CLANG, the clang++ on PATH. A
 # sanitised build also takes that route, since the emulator's fiber switches would confuse the
 # sanitiser. With no clang at all the tests are not registered.
-set(R4D_DIR ${CMAKE_SOURCE_DIR}/libr4d)
+set(R4D_DIR ${CMAKE_SOURCE_DIR}/libr4d_hy4flash)
 set(R4D_EMU ${CMAKE_CURRENT_SOURCE_DIR}/r4d_emu)
-set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${R4D_DIR}/r4d_pair_argmax_f32.hip
-                ${R4D_DIR}/r4d_norm_join_bf16.hip ${R4D_DIR}/r4d_expert_scale_bf16.hip
-                ${R4D_DIR}/r4d_qsa_select_bf16.hip ${R4D_DIR}/r4d_lora_bf16.hip ${R4D_DIR}/r4d_glm.hip
-                ${R4D_DIR}/r4d_mhc.hip ${R4D_DIR}/r4d_kda.hip
-                ${R4D_DIR}/r4d_mla.hip ${R4D_DIR}/r4d_quant_act_fp8.hip
-                ${R4D_DIR}/r4d_mla_sink.hip
+set(R4D_EMU_HIP ${R4D_DIR}/r4d_qsa_select_bf16.hip ${R4D_DIR}/r4d_glm.hip
+                ${R4D_DIR}/r4d_quant_act_fp8.hip ${R4D_DIR}/r4d_mla_sink.hip
                 ${R4D_DIR}/r4d_kv_resolve.hip ${R4D_DIR}/r4d_dsa.hip
-                ${R4D_DIR}/r4d_keyed.hip ${R4D_DIR}/r4d_lili.hip
-                ${R4D_DIR}/r4d_vit_muse.hip ${R4D_DIR}/r4d_moe.hip)
-list(APPEND R4D_EMU_HIP ${R4D_DIR}/r4d_attn_kv_sink_h256.hip)
-list(APPEND R4D_EMU_HIP ${R4D_DIR}/r4d_ihc_bf16.hip ${R4D_DIR}/r4d_engram_bf16.hip
-                        ${R4D_DIR}/r4d_mla_kv_bf16.hip ${R4D_DIR}/r4d_dfly.hip
-                        ${R4D_DIR}/r4d_idx_pool_gated_f32.hip ${R4D_DIR}/r4d_qsa_work_bf16.hip
-                        ${R4D_DIR}/r4d_qsa_tail_store_bf16.hip
-                        ${R4D_DIR}/r4d_qsa_work_pool_tail_bf16.hip
-                        ${R4D_DIR}/r4d_model_bf16.hip ${R4D_DIR}/r4d_rowtopk_bf16.hip
-                        ${R4D_DIR}/r4d_idx_score_bf16.hip)
-set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc kda mla moefuse kvres
-                  dsa lili vit)
-list(APPEND R4D_EMU_TESTS attn_kv_sink hy4 mla_sink mla_kv idxpool qsafront row topk)
-# The sampler (test_sample.cpp): each case in both thread orders (emu_reverse_order) against a
-# serial host oracle, so a result that depends on the order threads reach an LDS atomic in fails.
-list(APPEND R4D_EMU_HIP ${R4D_DIR}/r4d_sample_chain_f32.hip ${R4D_DIR}/r4d_sample_stages_f32.hip)
-list(APPEND R4D_EMU_TESTS sample)
+                ${R4D_DIR}/r4d_keyed.hip ${R4D_DIR}/r4d_moe.hip
+                ${R4D_DIR}/r4d_attn_kv_sink_h256.hip
+                ${R4D_DIR}/r4d_ihc_bf16.hip ${R4D_DIR}/r4d_engram_bf16.hip
+                ${R4D_DIR}/r4d_mla_kv_bf16.hip ${R4D_DIR}/r4d_dfly.hip
+                ${R4D_DIR}/r4d_idx_pool_gated_f32.hip ${R4D_DIR}/r4d_qsa_work_bf16.hip
+                ${R4D_DIR}/r4d_qsa_tail_store_bf16.hip
+                ${R4D_DIR}/r4d_qsa_work_pool_tail_bf16.hip
+                ${R4D_DIR}/r4d_model_bf16.hip ${R4D_DIR}/r4d_rowtopk_bf16.hip
+                ${R4D_DIR}/r4d_idx_score_bf16.hip
+                ${R4D_DIR}/r4d_sample_chain_f32.hip ${R4D_DIR}/r4d_sample_stages_f32.hip)
+set(R4D_EMU_TESTS qsa moefuse kvres dsa attn_kv_sink hy4 mla_sink mla_kv idxpool qsafront row topk sample)
 set(R4D_EMU_BUILT OFF)
 if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
   # No fiber switch for this ISA.
@@ -652,13 +642,8 @@ else()
     set(objs "")
     foreach(src ${R4D_EMU_HIP} ${R4D_EMU}/ref_host.cpp ${R4D_EMU}/emu/emu.cpp
                 ${R4D_EMU}/emu/tune_defaults.cpp ${R4D_EMU}/model_stubs.cpp
-                ${R4D_EMU}/test_attn.cpp ${R4D_EMU}/test_pick.cpp ${R4D_EMU}/test_norm.cpp
-                ${R4D_EMU}/test_escale.cpp ${R4D_EMU}/test_qsa.cpp ${R4D_EMU}/test_lora.cpp
-                ${R4D_EMU}/test_f32.cpp ${R4D_EMU}/test_mhc.cpp
-                ${R4D_EMU}/test_kda.cpp ${R4D_EMU}/test_mla.cpp
-                ${R4D_EMU}/test_moefuse.cpp ${R4D_EMU}/test_kvres.cpp
-                ${R4D_EMU}/test_dsa.cpp ${R4D_EMU}/test_lili.cpp
-                ${R4D_EMU}/test_vit.cpp ${R4D_EMU}/test_attn_kv_sink.cpp
+                ${R4D_EMU}/test_qsa.cpp ${R4D_EMU}/test_moefuse.cpp ${R4D_EMU}/test_kvres.cpp
+                ${R4D_EMU}/test_dsa.cpp ${R4D_EMU}/test_attn_kv_sink.cpp
                 ${R4D_EMU}/test_hy4.cpp ${R4D_EMU}/test_mla_sink.cpp
                 ${R4D_EMU}/test_mla_kv.cpp ${R4D_EMU}/test_idxpool.cpp
                 ${R4D_EMU}/test_qsafront.cpp ${R4D_EMU}/test_row.cpp ${R4D_EMU}/test_topk.cpp
@@ -699,57 +684,15 @@ else()
   endif()
 endif()
 if(R4D_EMU_BUILT)
-  foreach(t pick norm escale qsa lora f32 mhc kda mla moefuse kvres dsa lili vit hy4 mla_sink
-            mla_kv idxpool qsafront row topk)
+  foreach(t qsa moefuse kvres dsa attn_kv_sink hy4 mla_sink mla_kv idxpool qsafront row topk sample)
     add_test(NAME r4d_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
+    set_tests_properties(r4d_emu_${t} PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
   endforeach()
-  # Hy4-flash's non-absorbed prefill (attn_kv_sink_h256): about 4 s.
-  add_test(NAME r4d_emu_attn_kv_sink COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_attn_kv_sink)
-  set_tests_properties(r4d_emu_attn_kv_sink PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
-  # The attention cases take about 11 s, 7 of them in the two long prefills on the WMMA kernel,
-  # which three shards put in different entries.
-  foreach(k 0 1 2)
-    add_test(NAME r4d_emu_attn_shard${k}
-             COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_attn --shard ${k}/3)
-  endforeach()
-  set_tests_properties(r4d_emu_attn_shard0 r4d_emu_attn_shard1 r4d_emu_attn_shard2 r4d_emu_pick
-                       r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_mla r4d_emu_moefuse
-                       r4d_emu_dsa r4d_emu_lili
-                       PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
-  # The LoRA pair has a libref oracle, and the test holds the emulated kernels to it when it can
-  # load one -- expand bit for bit, shrink to its bound. kda_update is held to libref's within
-  # rounding, and that test needs it.
-  # r4d_emu_mla_kv: the kv_b projections on WMMA against libref, their law and the fused gate.
-  # r4d_emu_idxpool: the compressed indexer's gated pool against libref, byte for byte, with the
-  # dead-page early-out's fixtures.
-  set_tests_properties(r4d_emu_mla_kv PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
-  add_test(NAME r4d_emu_sample COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_sample)
-  set_tests_properties(r4d_emu_sample PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
-  set_tests_properties(r4d_emu_idxpool PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
-  # r4d_emu_qsafront: the fused key side against the three ops it replaces (qsa_work ->
-  # idx_pool_gated -> qsa_tail_store), byte for byte, with the tail's alias bound on both sides of
-  # its edge. No libref: the three ops are the oracle.
-  set_tests_properties(r4d_emu_qsafront PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
-  # r4d_emu_row: mla_row_norm_rope_store's fused norm / rope / kv_store against the chain the three
-  # ops make, byte for byte, over plain and imrope rotary, both gain dtypes, padding slots, a
-  # chained call and a rotary wider than a block.
-  set_tests_properties(r4d_emu_row PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
-  # r4d_emu_topk: row_topk's one- and two-launch forms and cast_row_topk against the cast then
-  # row_topk, byte for byte, and the cast's rounding over every f32 pattern.
-  set_tests_properties(r4d_emu_topk PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
-  # r4d_emu_mla_sink: about 165 s, because every form runs at both key-buffer counts (`kb` 2 and 1)
-  # and the stable law and the byte rules on top. Five times the shared budget, derived from it so a
-  # Debug or sanitised build scales too.
   math(EXPR RAD_TIMEOUT_MLA_SINK "${RAD_TEST_TIMEOUT} * 5")
   set_tests_properties(r4d_emu_mla_sink PROPERTIES LABELS "r4d_emu"
                        TIMEOUT ${RAD_TIMEOUT_MLA_SINK})
-  set_tests_properties(r4d_emu_lora r4d_emu_kda r4d_emu_hy4 r4d_emu_mla_kv r4d_emu_idxpool PROPERTIES
+  set_tests_properties(r4d_emu_hy4 r4d_emu_mla_kv r4d_emu_idxpool PROPERTIES
                        ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home")
-  # A seeded random sweep, mostly prefill shapes on the WMMA kernel, which the emulator runs at
-  # about 2 s a case: `slow`. `r4d_emu_attn sweep 200` is a longer run by hand, a superset of it.
-  add_test(NAME r4d_emu_attn_sweep COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_attn sweep 40)
-  set_tests_properties(r4d_emu_attn_sweep PROPERTIES LABELS "r4d_emu;slow" TIMEOUT 900)
-  # QSA selection at serving sizes, seeded: about 15 s.
   add_test(NAME r4d_emu_qsa_sweep COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_qsa sweep 100)
   set_tests_properties(r4d_emu_qsa_sweep PROPERTIES LABELS "r4d_emu;slow" TIMEOUT 900)
 endif()
@@ -760,14 +703,14 @@ endif()
 #
 # docs/OPS.md is the authoritative op table, so this test checks it against what the plugins dump
 # (dropped optional operands, a missing `:inout`, parameters moved into `params`, undeclared
-# parameters). Cheap, so in the fast tier. libr4d.so is added when built; the script reports
+# parameters). Cheap, so in the fast tier. libr4d_hy4flash.so is added when built; the script reports
 # "  SKIP " rather than passing when a plugin will not dump.
 set(RAD_OPSDOC_PLUGINS ${RAD_PLUGIN_OUT}/kernels/libref.so)
 if(TARGET spechub)
   list(APPEND RAD_OPSDOC_PLUGINS ${RAD_PLUGIN_OUT}/kernels/spechub.so)
 endif()
-if(RAD_HIP_FOUND AND TARGET libr4d)
-  list(APPEND RAD_OPSDOC_PLUGINS ${RAD_PLUGIN_OUT}/kernels/libr4d.so)
+if(RAD_HIP_FOUND AND TARGET libr4d_hy4flash)
+  list(APPEND RAD_OPSDOC_PLUGINS ${RAD_PLUGIN_OUT}/kernels/libr4d_hy4flash.so)
 endif()
 add_test(NAME ops_doc
          COMMAND ${CMAKE_SOURCE_DIR}/tools/ops_doc_check.sh
@@ -834,7 +777,7 @@ endif()
 # depth sweep's cases differ in their operand shapes and all run. OpenMP waits passively: the host
 # libraries' teams would otherwise spin between launches and starve what ctest -j runs beside them.
 set(RAD_KBENCH_LABELS "kbench")
-if(RAD_HIP_FOUND AND TARGET libr4d)
+if(RAD_HIP_FOUND AND TARGET libr4d_hy4flash)
   set(RAD_KBENCH_LABELS "kbench;gpu")
 endif()
 set(RAD_KBENCH_ROWS ${CMAKE_SOURCE_DIR}/data/kbench_rows)
@@ -908,7 +851,7 @@ foreach(t ${RAD_ALL_TESTS})
     set_property(TEST ${t} APPEND PROPERTY RESOURCE_LOCK card)
   endif()
 endforeach()
-foreach(cost IN ITEMS kbench_ref:500 r4d_selftest:350 r4d_emu_attn_sweep:80 kbench:20
+foreach(cost IN ITEMS kbench_ref:500 r4d_hy4flash_selftest:350 r4d_emu_attn_sweep:80 kbench:20
                       kbench_moe:15 engine_e2e_test:12 r4d_emu_attn_shard0:5 r4d_emu_attn_shard2:5)
   string(REPLACE ":" ";" cost ${cost})
   list(GET cost 0 t)
@@ -922,7 +865,7 @@ endforeach()
 if(TARGET nemotron35_device_test)
   set_target_properties(nemotron35_device_test PROPERTIES ENABLE_EXPORTS ON)
   add_dependencies(nemotron35_device_test libref)
-  if(TARGET libr4d)
+  if(TARGET libr4d_hy4flash)
     add_dependencies(nemotron35_device_test libr4d)
     add_test(NAME nemotron35_device_test_card COMMAND nemotron35_device_test)
     set_tests_properties(nemotron35_device_test_card PROPERTIES LABELS "gpu" RUN_SERIAL TRUE
@@ -933,7 +876,7 @@ endif()
 # Large BF16 GEMMs require real device memory; ordinary host entries skip them.
 if(TARGET r4d_bf16_capacity_test)
   set_target_properties(r4d_bf16_capacity_test PROPERTIES ENABLE_EXPORTS ON)
-  if(TARGET libr4d)
+  if(TARGET libr4d_hy4flash)
     add_dependencies(r4d_bf16_capacity_test libr4d)
     add_test(NAME r4d_bf16_capacity_test_card COMMAND r4d_bf16_capacity_test)
     set_tests_properties(r4d_bf16_capacity_test_card PROPERTIES LABELS "gpu" RUN_SERIAL TRUE

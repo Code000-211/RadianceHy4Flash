@@ -15,7 +15,7 @@
 #include <hip/hip_runtime.h>
 
 #include "spechub.h"
-#include "../../libr4d/r4d_emit.h"
+#include "../../libr4d_hy4flash/r4d_emit.h"
 
 namespace {
 

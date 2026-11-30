@@ -215,10 +215,10 @@ TEST(libr4ds_rows_that_chain_acquire_for_themselves) {
     SKIP("this build makes no libr4d");
 #endif
     Registry r;
-    const int st = r.load_dir(dir_of("kernels"), { "libr4d", "libref" });
-    if (!r.plugin("libr4d")) {
+    const int st = r.load_dir(dir_of("kernels"), { "libr4d_hy4flash", "libref" });
+    if (!r.plugin("libr4d_hy4flash")) {
         (void)st;
-        ARTIFACT_MISSING("libr4d under " + dir_of("kernels"));
+        ARTIFACT_MISSING("libr4d_hy4flash under " + dir_of("kernels"));
     }
     int chained = 0;
     for (const KernelRow& k : r.rows()) {

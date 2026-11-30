@@ -15,7 +15,7 @@
 #include "rad_abi_layout.h"
 
 #ifdef RAD_SPECHUB_WITH_DEVICE
-#include "../../libr4d/r4d_emit.h"   /* only for the three globals it declares */
+#include "../../libr4d_hy4flash/r4d_emit.h"   /* only for the three globals it declares */
 
 /* r4d_emit.h's dispatch recorder, defined here because plugins load RTLD_LOCAL and cannot
  * resolve libr4d's copy. Nothing in this plugin sets the log, so the recorder stays inert. */

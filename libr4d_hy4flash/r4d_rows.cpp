@@ -6921,38 +6921,6 @@ static const RadTunable tAttnKvSink[] = {
 };
 
 static const RadKernelInfo kKernels[] = {
-{ "gemm_bf16_pixtral_patch", "gemm_nt", "gemm", "RGB 14x14 patch projection with ordered f32 dots",
-  "K=588, M<=INT_MAX, N<=INT_MAX, pitched bf16 rows", "bf16",
-  RAD_DOMAIN_DEVICE, 10, ROW(cPixtralPatch), NOTUNE,
-  nullptr, nullptr, r4d_rad_pixtral_patch },
-{ "gemm_bf16_muse_patch", "gemm_nt", "gemm", "Muse Glimmer RGB 14x14x2 patch projection",
-  "K=1176, M<=INT_MAX, N<=INT_MAX, pitched bf16 rows", "bf16",
-  RAD_DOMAIN_DEVICE, 10, ROW(cMusePatch), NOTUNE,
-  nullptr, nullptr, r4d_rad_pixtral_patch },
-{ "position_scale_bf16", "position_scale", "attn", "Ministral rounded query scale", "pitched active rows, nonnegative i32 positions", "bf16",
-  RAD_DOMAIN_DEVICE, 50, ROW(cNemotron), NOTUNE,
-  nullptr, nullptr, r4d_rad_position_scale, r4d_nemotron_scratch },
-{ "pixtral_merge_bf16", "pixtral_merge", "vision", "Channel-major complete raster-grid merger", "merge 2, pitched active rows", "bf16",
-  RAD_DOMAIN_DEVICE, 50, ROW(cNemotronMerge), NOTUNE,
-  nullptr, nullptr, r4d_rad_pixtral_merge, r4d_nemotron_scratch },
-{ "ministral_rope_h64_bf16", "ministral_rope", "attn", "Ministral rotary with separately rounded products", "head_dim 64, pitched active rows", "bf16",
-  RAD_DOMAIN_DEVICE, 50, ROW(cNemotronRope64), NOTUNE,
-  r4d_ministral_init, r4d_rotary_fini, r4d_rad_ministral_rope, r4d_nemotron_scratch },
-{ "ministral_rope_h128_bf16", "ministral_rope", "attn", "Ministral rotary with separately rounded products", "head_dim 128, pitched active rows", "bf16",
-  RAD_DOMAIN_DEVICE, 50, ROW(cNemotronRope128), NOTUNE,
-  r4d_ministral_init, r4d_rotary_fini, r4d_rad_ministral_rope, r4d_nemotron_scratch },
-{ "pixtral_rope_h64_bf16", "pixtral_rope", "attn", "Pixtral axial rotary with BF16 product seams", "head_dim 64, pitched active rows", "bf16",
-  RAD_DOMAIN_DEVICE, 50, ROW(cNemotronRope64), NOTUNE,
-  r4d_pixtral_init, r4d_rotary_fini, r4d_rad_pixtral_rope, r4d_nemotron_scratch },
-{ "pixtral_rope_h128_bf16", "pixtral_rope", "attn", "Pixtral axial rotary with BF16 product seams", "head_dim 128, pitched active rows", "bf16",
-  RAD_DOMAIN_DEVICE, 50, ROW(cNemotronRope128), NOTUNE,
-  r4d_pixtral_init, r4d_rotary_fini, r4d_rad_pixtral_rope, r4d_nemotron_scratch },
-{ "embed_attn_h64_bf16", "embed_attn", "attn", "Three-pass BF16 eager whole-segment attention", "head_dim 64, pitched active rows", "bf16",
-  RAD_DOMAIN_DEVICE, 50, ROW(cNemotronAttn64), NOTUNE,
-  nullptr, nullptr, r4d_rad_embed_attn, r4d_nemotron_scratch },
-{ "embed_attn_h128_bf16", "embed_attn", "attn", "Three-pass BF16 eager whole-segment attention", "head_dim 128, pitched active rows", "bf16",
-  RAD_DOMAIN_DEVICE, 50, ROW(cNemotronAttn128), NOTUNE,
-  nullptr, nullptr, r4d_rad_embed_attn, r4d_nemotron_scratch },
 
 /* ---------------------------------- the small model ops (r4d_model_bf16.hip) ----------------
  *
@@ -6971,18 +6939,6 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_embed_lookup, nullptr, r4d_rad_layout_embed_bf16, nullptr,
   r4d_shape_embed_lookup },
 
-{ "embed_lookup_iqr", "embed_lookup", "vocab",
-  "embedding gather over an IQR table kept at its codes' width: a workgroup a token and 128 "
-  "columns, each thread a value decoded from its codes, the 128-wide Hadamard of a rotated table "
-  "undone in LDS",
-  "n_embd a multiple of 128; a negative or out-of-range id writes a zero row",
-  "i32 tokens, an IQR table (r4d_iqr.h: uB codes under a table or a zero, or a 4096-state "
-  "trellis, rotated or not), bf16 output; each value the form's int8 times its row's scale, the "
-  "rotation undone in f32 and rounded once, as the table widened to bf16 would hold it",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cBf16Row), NOTUNE,
-  nullptr, nullptr, r4d_rad_embed_lookup_iqr, nullptr, r4d_rad_layout_iqr_embed,
-  r4d_rad_relayout_iqr_embed, r4d_shape_embed_lookup },
 
 { "embed_lookup_q_bf16", "embed_lookup_q", "vocab",
   "quantised embedding gather, four entries a thread",
@@ -6993,53 +6949,11 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_embed_lookup_q, nullptr, r4d_rad_layout_embed_q, nullptr,
   r4d_shape_embed_lookup_q },
 
-{ "ple_gate_bf16", "ple_gate", "norm",
-  "PLE's dot-product gate, one workgroup a (row, stream) pair",
-  "n up to 4096 -- every reduction is over one stream's n and lives in a workgroup",
-  "bf16 activations, F32 norm gains",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cPleGate), NOTUNE,
-  nullptr, nullptr, r4d_rad_ple_gate },
 
-{ "ple_conv_bf16", "ple_conv", "norm",
-  "PLE's dilated depthwise conv, silu and residual add; one thread a channel",
-  "width up to 5 and dilation up to 4 -- (width-1)*dilation is a register window",
-  "bf16 activations, weights and conv state; i32 cu, slots, has_init and num_accepted",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cPleConv), NOTUNE,
-  nullptr, nullptr, r4d_rad_ple_conv },
 
-{ "ple_conv_bias_bf16", "ple_conv_bias", "norm",
-  "ple_conv with a per-channel bias inside the silu (Mamba-2's conv1d); one thread a channel",
-  "width up to 5 and dilation up to 4 -- (width-1)*dilation is a register window",
-  "bf16 activations, weights, bias and conv state; i32 cu, slots, has_init and num_accepted",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cPleConv), NOTUNE,
-  nullptr, nullptr, r4d_rad_ple_conv_bias },
 
-{ "causal_conv1d_bf16", "causal_conv1d", "conv",
-  "depthwise causal conv with no activation (ple_conv's kernel); one thread a channel",
-  "width 2 to 8, undilated",
-  "bf16 activations, weights and conv state; i32 cu, slots, has_init and num_accepted",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cCausalConv), NOTUNE,
-  nullptr, nullptr, r4d_rad_causal_conv1d },
 
-{ "ngram_ids_i32", "ngram_ids", "vocab",
-  "PLE's hashed n-gram row ids, one thread a token",
-  "any heads and n-gram size up to 8; heads must divide into ngram-1 equal blocks",
-  "i32 tokens and state, i64 multipliers and per-head vocab sizes and offsets",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cNgramIds), NOTUNE,
-  nullptr, nullptr, r4d_rad_ngram_ids },
 
-{ "ngram_hint_i32", "ngram_hint", "vocab",
-  "the n-gram row ids of each sequence's newest token on a draft pass, one thread a sequence",
-  "any heads and n-gram size up to 8; heads must divide into ngram-1 equal blocks",
-  "i32 tokens, positions, tail and ids, i64 multipliers and per-head vocab sizes and offsets",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cNgramIds), NOTUNE,
-  nullptr, nullptr, r4d_rad_ngram_hint },
 
 { "gather_rows_bf16", "gather_rows", "elem",
   "y[i, :] = x[idx[i], :], one workgroup a row",
@@ -7145,13 +7059,6 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_act_mul, nullptr, nullptr, nullptr,
   r4d_shape_binary },
 
-{ "seg_mean_bf16_sum", "seg_mean_bf16_sum", "elem",
-  "native BF16 sum/division mean pooling over whole nonempty segments",
-  "M and segment count fit int32; pitched BF16 rows and int32 cumulative lengths",
-  "f32 sum, BF16 sum rounding, BF16 quotient",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cBf16Row), NOTUNE,
-  nullptr, nullptr, r4d_rad_seg_mean_bf16_sum, r4d_nemotron_scratch },
 
 { "seg_mean_bf16", "seg_mean", "elem",
   "mean pooling: one row a cu_seqlens segment",
@@ -7381,25 +7288,7 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_grid_embed_sf, nullptr, nullptr, nullptr,
   r4d_shape_grid_embed },
 
-{ "grid_embed_pad_bf16", "grid_embed_pad", "elem",
-  "the position grid resampled half-pixel bilinear with zero-padded off-table taps and added in "
-  "(Muse's)",
-  "any n and side; coord [4, M] dense; one workgroup a row",
-  "bf16 x, bf16 or f32 table, i32 coord, f32 taps",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGridEmbed), NOTUNE,
-  nullptr, nullptr, r4d_rad_grid_embed_pad, nullptr, nullptr, nullptr,
-  r4d_shape_grid_embed_pad },
 
-{ "window_order_i32", "window_order", "elem",
-  "the window-attention permutation of one pass from its coordinate planes: idx, its inverse, "
-  "the swapped one-offset rope positions and the cumulative window boundaries",
-  "M in [1, P); one workgroup the pass",
-  "i32 coord [4, P] and cu [S+1]; i32 idx, inv, pos [2, P] and cuw [P+1]",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cWindowOrder), NOTUNE,
-  nullptr, nullptr, r4d_rad_window_order, nullptr, nullptr, nullptr,
-  r4d_shape_window_order },
 
 { "gemm_bf16_nt_bias_tiled", "gemm_nt_bias", "gemm",
   "biased GEMM C = res + act(A @ W^T + bias) over 64-deep K tiles, the K tail staged as zeros, "
@@ -7413,36 +7302,6 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_gemm_nt_bias, nullptr, nullptr, nullptr,
   r4d_shape_gemm_nt_bias },
 
-{ "gemm_f32_nt_bias", "gemm_nt_bias", "gemm",
-  "biased f32 GEMM C = res + act(A @ W^T + bias): a register-blocked FMA tile of 128 rows by 128, "
-  "96, 64 or 32 columns over LDS-staged 16-deep K slabs, the activation and residual in the store",
-  "any M, N and K; A and C at their own row pitches; `res` may be the output itself",
-  "f32 A / W, f32 or bf16 bias, f32 accumulate, C f32 or bf16 with res in C's dtype (each epilogue "
-  "step rounded to C's dtype)",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGemmBiasF32), NOTUNE,
-  nullptr, nullptr, r4d_rad_gemm_f32_nt_bias, nullptr, nullptr, nullptr,
-   r4d_shape_gemm_nt_bias },
-{ "gemm_f32_nt", "gemm_nt", "gemm",
-  "unbiased f32 GEMM on the shared FMA tile", "pitched A and Y, contiguous W", "f32",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cF32Row), NOTUNE,
-  nullptr, nullptr, r4d_rad_gemm_f32_nt, nullptr, nullptr, nullptr, r4d_shape_gemm_nt },
-{ "layernorm_f32", "layernorm", "norm",
-  "two-pass f32 layer norm", "n <= 4096, pitched rows", "f32 rows, gain and bias",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cEncoderNorm), NOTUNE,
-  nullptr, nullptr, r4d_rad_encoder_layernorm, nullptr, nullptr, nullptr, r4d_shape_layernorm },
-{ "gelu_f32", "gelu", "elem",
-  "exact erf GELU", "pitched rows", "f32",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cF32Row), NOTUNE,
-  nullptr, nullptr, r4d_rad_encoder_gelu, nullptr, nullptr, nullptr, r4d_shape_unary },
-{ "attn_dense_h64_f32", "attn_dense", "attn",
-  "f32 causal encoder attention without a global score plane", "M <= 512, head_dim 64, gqa 1", "f32",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cEncoderAttn), NOTUNE,
-  nullptr, nullptr, r4d_rad_encoder_attn },
 
 { "add_bf16", "add", "elem",
   "elementwise sum, with the one row-broadcast form; `div` divides the rounded sum",
@@ -7554,44 +7413,6 @@ static const RadKernelInfo kKernels[] = {
    nullptr, nullptr, r4d_rad_scale, nullptr, nullptr, nullptr,
    r4d_shape_scale },
 
-{ "mla_attn_rows_bf16", "mla_attn", "attn", "row-tiled WMMA latent attention, one key load for 64 heads",
-  "latent_dim=512, heads=64, block_size=4",
-  "bf16 operands; FP32 probabilities via high/low BF16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY + 2, ROW(cMlaRows), NOTUNE,
-  nullptr, nullptr, r4d_rad_mla_attn_rows, r4d_rad_mla_attn_matrix_scratch, nullptr, nullptr,
-  r4d_shape_mla_attn },
-{ "mla_attn_matrix_bf16", "mla_attn", "attn", "head-tiled WMMA latent attention with FP32 softmax",
-  "latent_dim=512, heads a multiple of 8 (heads%16==8 pairs two requests a tile), block_size=4",
-  "bf16 operands; FP32 probabilities via high/low BF16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY + 1, ROW(cMlaMatrix), NOTUNE,
-  nullptr, nullptr, r4d_rad_mla_attn_matrix, r4d_rad_mla_attn_matrix_scratch, nullptr, nullptr,
-  r4d_shape_mla_attn },
-{ "mla_attn_bf16", "mla_attn", "attn", "absorbed MLA with a shared latent cache and split history",
-  "latent_dim=512, heads<=64, block_size=4", "bf16 Q/cache/output, f32 softmax and partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMlaAttn), NOTUNE,
-  nullptr, nullptr, r4d_rad_mla_attn, r4d_rad_mla_attn_scratch, nullptr, nullptr,
-  r4d_shape_mla_attn },
-{ "mla_attn_rows_fp8kv", "mla_attn", "attn",
-  "mla_attn_rows_bf16 over an E4M3 latent cache, each key decoded exactly to bf16 at the load",
-  "latent_dim=512, heads=64, block_size=4",
-  "bf16 Q/output, fp8-e4m3 cache at descale 1; FP32 probabilities via high/low BF16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY + 5, ROW(cMlaRowsFp8), NOTUNE,
-  nullptr, nullptr, r4d_rad_mla_attn_rows_fp8kv, r4d_rad_mla_attn_matrix_scratch, nullptr,
-  nullptr, r4d_shape_mla_attn },
-{ "mla_attn_matrix_fp8kv", "mla_attn", "attn",
-  "mla_attn_matrix_bf16 over an E4M3 latent cache, each key decoded exactly to bf16 at the load",
-  "latent_dim=512, heads a multiple of 8 (heads%16==8 pairs two requests a tile), block_size=4",
-  "bf16 Q/output, fp8-e4m3 cache at descale 1; FP32 probabilities via high/low BF16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY + 4, ROW(cMlaMatrixFp8), NOTUNE,
-  nullptr, nullptr, r4d_rad_mla_attn_matrix_fp8kv, r4d_rad_mla_attn_matrix_scratch, nullptr,
-  nullptr, r4d_shape_mla_attn },
-{ "mla_attn_fp8kv", "mla_attn", "attn",
-  "mla_attn_bf16 over an E4M3 latent cache, each key decoded exactly at the load",
-  "latent_dim=512, heads<=64, block_size=4",
-  "bf16 Q/output, fp8-e4m3 cache at descale 1, f32 softmax and partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY + 3, ROW(cMlaAttnFp8), NOTUNE,
-  nullptr, nullptr, r4d_rad_mla_attn_fp8kv, r4d_rad_mla_attn_scratch, nullptr, nullptr,
-  r4d_shape_mla_attn },
 { "dsa_score_fp8", "dsa_score", "attn", "32-head FP8 WMMA index scoring over paged keys",
   "n=128, heads=32; ragged sequences and pitched tensors", "E4M3 codes, f32 scales and gates",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDsaScore), NOTUNE,
@@ -7612,13 +7433,6 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDsaScoreI816), NOTUNE,
   nullptr, nullptr, r4d_rad_dsa_score, nullptr, nullptr, nullptr,
   r4d_shape_dsa_score },
-{ "mla_attn_paged_bf16", "mla_attn_paged", "attn",
-  "dense causal latent attention with a rotary part, a wave a (row, head), split history",
-  "latent_dim=512, rope_dim=64, heads<=64, block_size<=256; one page table a sequence",
-  "bf16 Q/rotary/cache/gate/output, f32 softmax and partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMlaAttnPaged), NOTUNE,
-  nullptr, nullptr, r4d_rad_mla_attn_paged, r4d_rad_mla_attn_paged_scratch, nullptr, nullptr,
-  r4d_shape_mla_attn_paged },
 { "mla_attn_paged_sink_bf16", "mla_attn_paged_sink", "attn",
   "absorbed latent attention with a window and a sink: a workgroup a row and 16, 32 or 64 heads, "
   "WMMA scores over latent and rotary columns, the stable law (64-token slots from the row's first "
@@ -7638,11 +7452,6 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMlaAttnSelSink), ROW(tMlaSink), nullptr,
   nullptr, nullptr, r4d_rad_mla_attn_sel_sink, r4d_rad_mla_attn_sel_sink_scratch, nullptr,
   nullptr, r4d_shape_mla_attn_sel_sink },
-{ "mla_project_bf16", "mla_project", "attn", "per-head absorbed MLA projections",
-  "head_dim 128 or 256, latent_dim=512; pitched tensors", "bf16 input, weights and output; fp32 arithmetic",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMlaProject), NOTUNE,
-  nullptr, nullptr, r4d_rad_mla_project, nullptr, nullptr, nullptr,
-  r4d_shape_mla_project },
 { "dsa_query_fp8", "dsa_query", "attn", "normalized index queries in wave-local registers",
   "n=128; flattened heads and pitched rows", "bf16 input, E4M3 codes and power-of-two f32 scale",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDsaQuery), NOTUNE,
@@ -7820,20 +7629,6 @@ static const RadKernelInfo kKernels[] = {
   r4d_rad_layout_i8_logits, r4d_rad_relayout_i8_logits,
   nullptr, r4d_rad_unrelayout_i8_logits },
 
-{ "logits_gemm_vocab_iqr", "logits_gemm_vocab", "vocab",
-  "the vocabulary-weighted IQR head in one launch over every class: each block decodes its "
-  "class's computed-trellis codes (the class's width) into int8 fragments through LDS and runs "
-  "two int8 WMMA passes against the rotated activation's sixteen bits (hi and lo planes); up to 32 "
-  "tokens into a staging plane in row order gathered through vrow, above that at each row's id",
-  "any M (64 tokens a pass); n_embd a multiple of 256; each class a multiple of 256 rows",
-  "bf16 x, rotated by fwht128 and quantised to 16 bits a (token, 128) in the call's scratch; "
-  "classes of tcq_code=mad codes (2 to 7 bits, runs of 256 rows) under one f32 scale a row; F32 "
-  "LOGITS OUT, int32 block sums folded in fp32",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_LOGITS_FP8,
-  ROW(cLogitsVocab), NOTUNE,
-  nullptr, nullptr, r4d_rad_logits_gemm_vocab, r4d_rad_logits_gemm_vocab_scratch,
-  r4d_rad_layout_iqr_vocab, r4d_rad_relayout_iqr_vocab,
-  nullptr, r4d_rad_unrelayout_iqr_vocab },
 
 { "logits_gemm_iqr", "logits_gemm", "vocab",
   "logits_gemm_i8 over an IQR head kept at its codes' width: each lane's sixteen codes read at "
@@ -8003,396 +7798,57 @@ static const RadKernelInfo kKernels[] = {
 
 /* ---------------------------------------------------------------------------------- attention */
 
-{ "attn_prefill_h256_gqa6_i8", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 256, 6 queries per kv head, paged block 16, varlen",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillI8), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h256_i8, r4d_rad_attn_prefill_h256_i8_scratch,
-  nullptr, nullptr,
-  nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
 
 
 
 
-{ "attn_prefill_h256_gqa6_bf16kv", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 256, 6 queries per kv head, paged block 16, varlen",
-  "bf16 query, bf16 kv cache, bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h256_bf16, r4d_rad_attn_prefill_h256_scratch,
-  nullptr, nullptr,
-  r4d_shape_attn_paged, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
 
 
 
 
-{ "attn_decode_h256_gqa6_i8", "attn_paged", "attn",
-  "paged causal attention, split-KV (decode / speculative verify)",
-  "head_dim 256, 6 queries per kv head, paged block 16, q_len*gqa <= 64",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeI8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h256_i8, r4d_rad_attn_decode_h256_i8_scratch,
-  nullptr, nullptr,
-  nullptr },
-
-{ "attn_decode_h256_gqa6_bf16kv", "attn_paged", "attn",
-  "paged causal attention, split-KV (decode / speculative verify)",
-  "head_dim 256, 6 queries per kv head, paged block 16, q_len*gqa <= 64",
-  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeBf16), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h256_bf16, r4d_rad_attn_decode_h256_scratch,
-  nullptr, nullptr,
-  r4d_shape_attn_paged },
 
 
-{ "attn_decode_h128_gqa4_i8", "attn_paged", "attn",
-  "paged causal attention with a sliding window, split-KV (decode / draft block)",
-  "head_dim 128, 4 queries per kv head, paged block 16, q_len*gqa <= 64, "
-  "window taken from the launch argument (0 = full attention)",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH128I8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h128_i8, r4d_rad_attn_decode_h128_i8_scratch,
-  nullptr, nullptr,
-  nullptr },
 
-{ "attn_decode_h128_gqa4_bf16kv", "attn_paged", "attn",
-  "paged causal attention with a sliding window, split-KV (decode / draft block)",
-  "head_dim 128, 4 queries per kv head, paged block 16, q_len*gqa <= 64, "
-  "window taken from the launch argument (0 = full attention)",
-  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH128Bf16), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h128_bf16, r4d_rad_attn_decode_h128_scratch,
-  nullptr, nullptr,
-  r4d_shape_attn_paged },
 
-{ "attn_prefill_h256_gqa2_i8", "attn_paged", "attn",
-  "paged causal attention with a sliding window, query-tiled (prefill / chunked prefill)",
-  "head_dim 256, 2 queries per kv head, paged block 16, varlen, "
-  "window taken from the launch argument (0 = full attention)",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH256Gqa2I8), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h256_gqa2_i8, r4d_rad_attn_prefill_h256_gqa2_i8_scratch,
-  nullptr, nullptr,
-  nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
 
-{ "attn_prefill_h256_gqa2_bf16kv", "attn_paged", "attn",
-  "paged causal attention with a sliding window, query-tiled (prefill / chunked prefill)",
-  "head_dim 256, 2 queries per kv head, paged block 16, varlen, "
-  "window taken from the launch argument (0 = full attention)",
-  "bf16 query, bf16 kv cache, bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH256Gqa2Bf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h256_gqa2_bf16, r4d_rad_attn_prefill_h256_gqa2_scratch,
-  nullptr, nullptr,
-  r4d_shape_attn_paged, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
 
-{ "attn_decode_h256_gqa2_i8", "attn_paged", "attn",
-  "paged causal attention with a sliding window, split-KV (decode / verify)",
-  "head_dim 256, 2 queries per kv head, paged block 16, q_len*gqa <= 64, "
-  "window taken from the launch argument (0 = full attention)",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH256Gqa2I8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h256_gqa2_i8, r4d_rad_attn_decode_h256_gqa2_i8_scratch,
-  nullptr, nullptr,
-  nullptr },
 
-{ "attn_decode_h256_gqa2_bf16kv", "attn_paged", "attn",
-  "paged causal attention with a sliding window, split-KV (decode / verify)",
-  "head_dim 256, 2 queries per kv head, paged block 16, q_len*gqa <= 64, "
-  "window taken from the launch argument (0 = full attention)",
-  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH256Gqa2Bf16), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h256_gqa2_bf16, r4d_rad_attn_decode_h256_gqa2_scratch,
-  nullptr, nullptr,
-  r4d_shape_attn_paged },
 
-{ "attn_prefill_h128_gqa2w_i8", "attn_paged", "attn",
-  "paged causal attention with a sliding window, query-tiled (prefill / chunked prefill)",
-  "head_dim 128, 2 queries per kv head, paged block 16, varlen, window >= 1 from the launch argument",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH128Gqa2wI8), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa2w_i8, nullptr, nullptr, nullptr,
-  nullptr },
 
-{ "attn_prefill_h128_gqa2w_bf16kv", "attn_paged", "attn",
-  "paged causal attention with a sliding window, query-tiled (prefill / chunked prefill)",
-  "head_dim 128, 2 queries per kv head, paged block 16, varlen, window >= 1 from the launch argument",
-  "bf16 query, bf16 kv cache, bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH128Gqa2wBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa2w_bf16, nullptr, nullptr, nullptr,
-  r4d_shape_attn_paged },
 
-{ "attn_decode_h128_gqa2w_i8", "attn_paged", "attn",
-  "paged causal attention with a sliding window, split-KV (decode / verify)",
-  "head_dim 128, 2 queries per kv head, paged block 16, q_len*gqa <= 64, window >= 1 from the "
-  "launch argument",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH128Gqa2wI8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h128_gqa2w_i8, r4d_rad_attn_decode_h128_gqa2w_i8_scratch,
-  nullptr, nullptr,
-  nullptr },
 
-{ "attn_decode_h128_gqa2w_bf16kv", "attn_paged", "attn",
-  "paged causal attention with a sliding window, split-KV (decode / verify)",
-  "head_dim 128, 2 queries per kv head, paged block 16, q_len*gqa <= 64, window >= 1 from the "
-  "launch argument",
-  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH128Gqa2wBf16), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h128_gqa2w_bf16, r4d_rad_attn_decode_h128_gqa2w_scratch,
-  nullptr, nullptr,
-  r4d_shape_attn_paged },
+
 /* The same decode under attn_paged_qrow, reading q at its own row pitch: Gemma 4 31B's sliding
  * layers read q in the fused q|k|v row. It outranks the windowed qrow rows (R4D_PRIO_ONLY) in its
  * band, as attn_paged's does, since it takes 0.26-0.71 of their time there; above q_len 32 the
  * windowed kernel serves the op alone. No opd_shape, as for every qrow row: libref has none. */
-{ "attn_qrow_decode_h256_gqa2_i8", "attn_paged_qrow", "attn",
-  "paged attention reading q at its own row pitch, sliding window, split-KV (decode / verify)",
-  "head_dim 256, 2 queries per kv head, paged block 16, q_len*gqa <= 64, "
-  "window taken from the launch argument (0 = full attention)",
-  "bf16 query (any row pitch, a multiple of 4), i8 kv cache (int8 K and V, one f16 scale each per token and head), "
-  "bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH256Gqa2I8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_qrow_decode_h256_gqa2_i8,
-  r4d_rad_attn_qrow_decode_h256_gqa2_i8_scratch,
-  nullptr, nullptr, nullptr },
 
-{ "attn_qrow_decode_h256_gqa2_bf16kv", "attn_paged_qrow", "attn",
-  "paged attention reading q at its own row pitch, sliding window, split-KV (decode / verify)",
-  "head_dim 256, 2 queries per kv head, paged block 16, q_len*gqa <= 64, "
-  "window taken from the launch argument (0 = full attention)",
-  "bf16 query (any row pitch, a multiple of 4), bf16 kv cache, bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH256Gqa2Bf16), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_qrow_decode_h256_gqa2_bf16,
-  r4d_rad_attn_qrow_decode_h256_gqa2_scratch,
-  nullptr, nullptr, nullptr },
 
 /* The same under attn_paged_qrow_tree: a tree verify's mask (O_TREE instances), causal only. */
-{ "attn_qrow_tree_decode_h256_gqa2_i8", "attn_paged_qrow_tree", "attn",
-  "paged attention over a tree verify, q at its own row pitch, sliding window, split-KV",
-  "head_dim 256, 2 queries per kv head, paged block 16, q_len*gqa <= 64, causal",
-  "bf16 query (any row pitch, a multiple of 4), i8 kv cache (int8 K and V, one f16 scale each per token and head), "
-  "i32 parents, bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnTreeDecodeH256Gqa2I8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_qrow_tree_decode_h256_gqa2_i8,
-  r4d_rad_attn_qrow_decode_h256_gqa2_i8_scratch,
-  nullptr, nullptr, nullptr },
 
-{ "attn_qrow_tree_decode_h256_gqa2_bf16kv", "attn_paged_qrow_tree", "attn",
-  "paged attention over a tree verify, q at its own row pitch, sliding window, split-KV",
-  "head_dim 256, 2 queries per kv head, paged block 16, q_len*gqa <= 64, causal",
-  "bf16 query (any row pitch, a multiple of 4), bf16 kv cache, i32 parents, bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnTreeDecodeH256Gqa2Bf16), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_qrow_tree_decode_h256_gqa2_bf16,
-  r4d_rad_attn_qrow_decode_h256_gqa2_scratch,
-  nullptr, nullptr, nullptr },
 
 /* Head_dim 128 at gqa 8 under attn_paged_qrow (cAttnQrowH128G8I8 says why). */
-{ "attn_qrow_h128_gqa8_i8", "attn_paged_qrow", "attn",
-  "paged attention, any window, causal or not, split-KV (draft block); q at any row pitch",
-  "head_dim 128, 8 queries per kv head as two groups of 4 a kv head, paged block 16, q_len <= 16",
-  "bf16 query (any row pitch, a multiple of 4), i8 kv cache (int8 K and V, one f16 scale each per token and head), "
-  "bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnQrowH128G8I8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_qrow_h128_gqa8_i8, r4d_rad_attn_qrow_h128_gqa8_i8_scratch,
-  nullptr, nullptr, nullptr },
-
-{ "attn_qrow_h128_gqa8_bf16kv", "attn_paged_qrow", "attn",
-  "paged attention, any window, causal or not, split-KV (draft block); q at any row pitch",
-  "head_dim 128, 8 queries per kv head as two groups of 4 a kv head, paged block 16, q_len <= 16",
-  "bf16 query (any row pitch, a multiple of 4), bf16 kv cache, bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnQrowH128G8Bf16), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_qrow_h128_gqa8_bf16, r4d_rad_attn_qrow_h128_gqa8_scratch,
-  nullptr, nullptr, nullptr },
-
-{ "attn_prefill_h128_gqa1_i8", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 128, 1 query per kv head (plain MHA), paged block 16, varlen",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH128G1I8), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa1_i8, nullptr, nullptr, nullptr,
-  nullptr },
-
-{ "attn_prefill_h128_gqa1_bf16kv", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 128, 1 query per kv head (plain MHA), paged block 16, varlen",
-  "bf16 query, bf16 kv cache, bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH128G1Bf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa1_bf16, nullptr, nullptr, nullptr,
-  r4d_shape_attn_paged },
-
-{ "attn_decode_h128_gqa1_i8", "attn_paged", "attn",
-  "paged attention, causal or not, split-KV (decode / speculative verify)",
-  "head_dim 128, 1 query per kv head (plain MHA), paged block 16, q_len <= 64, no window",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH128G1I8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h128_gqa1_i8, r4d_rad_attn_decode_h128_gqa1_i8_scratch,
-  nullptr, nullptr,
-  nullptr },
-
-{ "attn_decode_h128_gqa1_bf16kv", "attn_paged", "attn",
-  "paged attention, causal or not, split-KV (decode / speculative verify)",
-  "head_dim 128, 1 query per kv head (plain MHA), paged block 16, q_len <= 64, no window",
-  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH128G1Bf16), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h128_gqa1_bf16, r4d_rad_attn_decode_h128_gqa1_scratch,
-  nullptr, nullptr,
-  r4d_shape_attn_paged },
 
 
-{ "attn_prefill_h256_gqa8_bf16kv", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 256, 8 queries per kv head, paged block 16, varlen",
-  "bf16 query, bf16 kv cache, bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH256G8Bf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h256_gqa8_bf16, r4d_rad_attn_prefill_h256_gqa8_scratch,
-  nullptr, nullptr,
-  r4d_shape_attn_paged, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
 
 
-{ "attn_decode_h256_gqa8_bf16kv", "attn_paged", "attn",
-  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
-  "head_dim 256, 8 queries per kv head, paged block 16, q_len*gqa <= 64, no window",
-  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH256G8Bf16), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h256_gqa8_bf16, r4d_rad_attn_decode_h256_gqa8_scratch,
-  nullptr, nullptr,
-  r4d_shape_attn_paged },
 
-{ "attn_prefill_h256_gqa4_i8", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 256, 4 queries per kv head, paged block 16, varlen",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH256G4I8), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h256_gqa4_i8, r4d_rad_attn_prefill_h256_gqa4_i8_scratch,
-  nullptr, nullptr,
-  nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
 
-{ "attn_prefill_h256_gqa4_bf16kv", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 256, 4 queries per kv head, paged block 16, varlen",
-  "bf16 query, bf16 kv cache, bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH256G4Bf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h256_gqa4_bf16, r4d_rad_attn_prefill_h256_gqa4_scratch,
-  nullptr, nullptr,
-  r4d_shape_attn_paged, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
 
-{ "attn_decode_h256_gqa4_i8", "attn_paged", "attn",
-  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
-  "head_dim 256, 4 queries per kv head, paged block 16, q_len*gqa <= 64, no window",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH256G4I8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h256_gqa4_i8, r4d_rad_attn_decode_h256_gqa4_i8_scratch,
-  nullptr, nullptr,
-  nullptr },
 
-{ "attn_decode_h256_gqa4_bf16kv", "attn_paged", "attn",
-  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
-  "head_dim 256, 4 queries per kv head, paged block 16, q_len*gqa <= 64, no window",
-  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH256G4Bf16), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h256_gqa4_bf16, r4d_rad_attn_decode_h256_gqa4_scratch,
-  nullptr, nullptr,
-  r4d_shape_attn_paged },
 
-{ "attn_prefill_h64_gqa4_i8", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 64, 4 queries per kv head, paged block 16, varlen",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH64G4I8), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h64_gqa4_i8, nullptr, nullptr, nullptr,
-  nullptr },
 
-{ "attn_prefill_h64_gqa4_bf16kv", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 64, 4 queries per kv head, paged block 16, varlen",
-  "bf16 query, bf16 kv cache, bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH64G4Bf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h64_gqa4_bf16, nullptr, nullptr, nullptr,
-  r4d_shape_attn_paged },
+
+
+
+
+
 
 /* The windowed kernels (r4d_attn_paged_window.hip), under attn_paged and, with the same launches
  * and constraints, under attn_paged_qrow. The qrow rows have no opd_shape: libref has no row for
  * that op, and tests/r4d_emu's attention cases already take q as a pitched slice. */
-#define R4D_WIN_ROW(HD, G, KVN, KVS, C, KVDOC)                                                    \
-{ "attn_window_h" #HD "_gqa" #G "_" #KVN, "attn_paged", "attn",                                   \
-  "paged attention, any window, causal or not; split-KV with a merge where tiles are few",        \
-  "head_dim " #HD ", " #G " queries per kv head, paged block 16, any q_len, varlen",              \
-  "bf16 query, " KVDOC " kv cache, bf16 out, f32 partials",                                        \
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_WINDOW,                                                         \
-  ROW(C), NOTUNE,                                                                                  \
-  nullptr, nullptr, r4d_rad_attn_window_h##HD##_gqa##G##_##KVS,                                   \
-  r4d_rad_attn_window_h##HD##_scratch,                                                             \
-  nullptr, nullptr,                                                                                \
-  r4d_shape_attn_paged },                                                                          \
-{ "attn_qrow_h" #HD "_gqa" #G "_" #KVN, "attn_paged_qrow", "attn",                                \
-  "paged attention reading q at its own row pitch, any window, causal or not",                    \
-  "head_dim " #HD ", " #G " queries per kv head, paged block 16, any q_len, varlen",              \
-  "bf16 query (any row pitch), " KVDOC " kv cache, bf16 out, f32 partials",                        \
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,                                                                \
-  ROW(C), NOTUNE,                                                                                  \
-  nullptr, nullptr, r4d_rad_attn_window_h##HD##_gqa##G##_##KVS,                                   \
-  r4d_rad_attn_window_h##HD##_scratch,                                                             \
-  nullptr, nullptr, nullptr },
-#define R4D_WIN_PAIR(HD, GQ)                                                                       \
-    R4D_WIN_ROW(HD, GQ, bf16kv, bf16, cWinH##HD##G##GQ##Bf16, "bf16")                              \
-    R4D_WIN_ROW(HD, GQ, i8kv, i8, cWinH##HD##G##GQ##I8, "int8 (an f16 scale of K and of V per token and head)")
-R4D_WIN_PAIR(128, 1) R4D_WIN_PAIR(128, 4)
-R4D_WIN_PAIR(128, 16)   /* Muse Glimmer's 32/2-head sliding layers */
-R4D_WIN_PAIR(256, 1) R4D_WIN_PAIR(256, 2) R4D_WIN_PAIR(256, 4) R4D_WIN_PAIR(256, 8)
-R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512, 8)
-R4D_WIN_PAIR(512, 16)
-#undef R4D_WIN_PAIR
-#undef R4D_WIN_ROW
 /* attn_paged_sink: the windowed kernels with the sink folded in (LiLiCorr's drafter, h128 at gqa 16
  * to TP 2, gqa 8 at TP 4). */
-#define R4D_WINSINK_ROW(HD, G, KVN, KVS, C, KVDOC)                                                \
-{ "attn_window_sink_h" #HD "_gqa" #G "_" #KVN, "attn_paged_sink", "attn",                         \
-  "paged attention with a sink logit a head, any window, causal or not; split-KV with a merge",   \
-  "head_dim " #HD ", " #G " queries per kv head, paged block 16, any q_len, varlen",              \
-  "bf16 query, " KVDOC " kv cache, f32 sinks, bf16 out, f32 partials",                             \
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,                                                                \
-  ROW(C), NOTUNE,                                                                                  \
-  nullptr, nullptr, r4d_rad_attn_window_sink_h##HD##_gqa##G##_##KVS,                              \
-  r4d_rad_attn_window_h##HD##_scratch,                                                             \
-  nullptr, nullptr,                                                                                \
-  r4d_shape_attn_paged_sink },
-R4D_WINSINK_ROW(128, 8, bf16kv, bf16, cWinH128G8Bf16, "bf16")
-R4D_WINSINK_ROW(128, 8, i8kv, i8, cWinH128G8I8, "int8 (an f16 scale of K and of V per token and head)")
-R4D_WINSINK_ROW(128, 16, bf16kv, bf16, cWinH128G16Bf16, "bf16")
-R4D_WINSINK_ROW(128, 16, i8kv, i8, cWinH128G16I8, "int8 (an f16 scale of K and of V per token and head)")
-#undef R4D_WINSINK_ROW
 
 /* attn_kv_sink: Hy4-flash's non-absorbed prefill over kv_b-expanded keys and values
  * (r4d_attn_kv_sink_h256.hip). head_dim 256 for keys and values alike, any window, any heads up to
@@ -8408,456 +7864,69 @@ R4D_WINSINK_ROW(128, 16, i8kv, i8, cWinH128G16I8, "int8 (an f16 scale of K and o
 /* DSpark's shared-anchor mask is intentionally a distinct op/kernel family, not an accepted
  * `window` variation of attn_paged's per-query visibility. Its base/upper key bounds are tied to
  * the sequence's first query row. */
-#define R4D_ANCHOR_ROW(HD, G, KVN, KVS, C, KVDOC)                                                 \
-{ "attn_anchor_window_h" #HD "_gqa" #G "_" #KVN, "attn_paged_anchor_window", "attn",          \
-  "paged attention with the first query row as the shared sliding-window anchor",                \
-  "head_dim " #HD ", " #G " queries per kv head, paged block 16, any q_len, varlen",           \
-  "bf16 query, " KVDOC " kv cache, bf16 out, f32 partials",                                      \
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_WINDOW,                                                         \
-  ROW(C), NOTUNE,                                                                                  \
-  nullptr, nullptr, r4d_rad_attn_anchor_window_h##HD##_gqa##G##_##KVS,                            \
-  r4d_rad_attn_window_h##HD##_scratch, nullptr, nullptr, r4d_shape_attn_paged },
-#define R4D_ANCHOR_PAIR(HD, GQ)                                                                   \
-    R4D_ANCHOR_ROW(HD, GQ, bf16kv, bf16kv, cAnchorH##HD##G##GQ##Bf16, "bf16")                     \
-    R4D_ANCHOR_ROW(HD, GQ, i8kv, i8kv, cAnchorH##HD##G##GQ##I8, "int8 (an f16 scale of K and of V per token and head)")
-R4D_ANCHOR_PAIR(128, 1)
-R4D_ANCHOR_PAIR(256, 1) R4D_ANCHOR_PAIR(256, 2) R4D_ANCHOR_PAIR(256, 4) R4D_ANCHOR_PAIR(256, 8)
-R4D_ANCHOR_PAIR(512, 1) R4D_ANCHOR_PAIR(512, 2) R4D_ANCHOR_PAIR(512, 4) R4D_ANCHOR_PAIR(512, 8)
-#undef R4D_ANCHOR_PAIR
-#undef R4D_ANCHOR_ROW
 /* ...and the same kernels under attn_paged_ahead and attn_paged_qrow_ahead, where the window
  * bounds the keys behind only. */
-#define R4D_WIN_AHEAD_ROW(HD, G, KVN, KVS, C, KVDOC)                                              \
-{ "attn_ahead_h" #HD "_gqa" #G "_" #KVN, "attn_paged_ahead", "attn",                              \
-  "paged attention, non-causal, a window over the keys behind only",                             \
-  "head_dim " #HD ", " #G " queries per kv head, paged block 16, any q_len, varlen",              \
-  "bf16 query, " KVDOC " kv cache, bf16 out, f32 partials",                                        \
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,                                                                \
-  ROW(C), NOTUNE,                                                                                  \
-  nullptr, nullptr, r4d_rad_attn_window_ahead_h##HD##_gqa##G##_##KVS,                             \
-  r4d_rad_attn_window_h##HD##_scratch,                                                             \
-  nullptr, nullptr, nullptr },                                                                     \
-{ "attn_qrow_ahead_h" #HD "_gqa" #G "_" #KVN, "attn_paged_qrow_ahead", "attn",                    \
-  "paged attention reading q at its own row pitch, non-causal, a window over the keys behind only", \
-  "head_dim " #HD ", " #G " queries per kv head, paged block 16, any q_len, varlen",              \
-  "bf16 query (any row pitch), " KVDOC " kv cache, bf16 out, f32 partials",                        \
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,                                                                \
-  ROW(C), NOTUNE,                                                                                  \
-  nullptr, nullptr, r4d_rad_attn_window_ahead_h##HD##_gqa##G##_##KVS,                             \
-  r4d_rad_attn_window_h##HD##_scratch,                                                             \
-  nullptr, nullptr, nullptr },
-#define R4D_WIN_AHEAD_PAIR(HD, GQ)                                                                 \
-    R4D_WIN_AHEAD_ROW(HD, GQ, bf16kv, bf16, cWinAheadH##HD##G##GQ##Bf16, "bf16")                   \
-    R4D_WIN_AHEAD_ROW(HD, GQ, i8kv, i8, cWinAheadH##HD##G##GQ##I8, "int8 (an f16 scale of K and of V per token and head)")
-R4D_WIN_AHEAD_PAIR(256, 1) R4D_WIN_AHEAD_PAIR(256, 2) R4D_WIN_AHEAD_PAIR(256, 4)
-R4D_WIN_AHEAD_PAIR(256, 8)
-#undef R4D_WIN_AHEAD_PAIR
-#undef R4D_WIN_AHEAD_ROW
 
 /* ...and under attn_paged_qrow_tree, the scalar kernel with a tree verify's mask (the launch
  * refuses a non-causal one and never takes the WMMA kernel). */
-#define R4D_WIN_TREE_ROW(HD, G, KVN, KVS, C, KVDOC)                                               \
-{ "attn_qrow_tree_h" #HD "_gqa" #G "_" #KVN, "attn_paged_qrow_tree", "attn",                      \
-  "paged attention over a tree verify, q at its own row pitch, any window, causal",               \
-  "head_dim " #HD ", " #G " queries per kv head, paged block 16, any q_len, varlen",              \
-  "bf16 query (any row pitch), " KVDOC " kv cache, i32 parents, bf16 out, f32 partials",          \
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,                                                                \
-  ROW(C), NOTUNE,                                                                                  \
-  nullptr, nullptr, r4d_rad_attn_window_tree_h##HD##_gqa##G##_##KVS,                              \
-  r4d_rad_attn_window_h##HD##_scratch,                                                             \
-  nullptr, nullptr, nullptr },
-#define R4D_WIN_TREE_PAIR(HD, GQ)                                                                  \
-    R4D_WIN_TREE_ROW(HD, GQ, bf16kv, bf16, cWinH##HD##G##GQ##Bf16, "bf16")                         \
-    R4D_WIN_TREE_ROW(HD, GQ, i8kv, i8, cWinH##HD##G##GQ##I8, "int8 (an f16 scale of K and of V per token and head)")
-R4D_WIN_TREE_PAIR(256, 1) R4D_WIN_TREE_PAIR(256, 2) R4D_WIN_TREE_PAIR(256, 4)
-R4D_WIN_TREE_PAIR(256, 8) R4D_WIN_TREE_PAIR(512, 1) R4D_WIN_TREE_PAIR(512, 2)
-R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
-#undef R4D_WIN_TREE_PAIR
-#undef R4D_WIN_TREE_ROW
 
 
-{ "attn_prefill_h256_gqa12_bf16kv", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 256, 12 queries per kv head, paged block 4, varlen",
-  "bf16 query, bf16 kv cache, bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH256G12Bf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h256_gqa12_bf16, r4d_rad_attn_prefill_h256_gqa12_scratch,
-  nullptr, nullptr,
-  r4d_shape_attn_paged, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
 
-{ "attn_decode_h256_gqa12_bf16kv", "attn_paged", "attn",
-  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
-  "head_dim 256, 12 queries per kv head, paged block 4, q_len*gqa <= 64, no window",
-  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH256G12Bf16), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h256_gqa12_bf16, r4d_rad_attn_decode_h256_gqa12_scratch,
-  nullptr, nullptr,
-  r4d_shape_attn_paged },
 
 /* The bf16 cache's decode with gate_quant_fp8 in the merge, as the fp8 cache's row above. */
-{ "attn_decode_gq_h256_gqa12_bf16kv", "attn_paged_gate_quant", "attn",
-  "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
-  "attn_decode_h256_gqa12_bf16kv's geometry; gate_quant_fp8 over the merged (token, head) rows: "
-  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
-  "bf16 query, bf16 kv cache, bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeGqH256G12Bf16), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_gq_h256_gqa12_bf16, r4d_rad_attn_decode_h256_gqa12_scratch,
-  nullptr, nullptr,
-  r4d_shape_attn_paged_gate_quant, nullptr, r4d_fuse_attn_paged_gate_quant },
 
 /* attn_decode_gq_h256_gqa12_bf16kv's dispatch with gate_had_quant_i8g as the merge's epilogue. */
-{ "attn_decode_ghq_h256_gqa12_bf16kv", "attn_paged_gate_had_quant", "attn",
-  "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
-  "attn_decode_gq_h256_gqa12_bf16kv's geometry; gate_had_quant_i8g over the merged (token, head) rows: "
-  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
-  "bf16 query, bf16 kv cache, bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeGqH256G12Bf16), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_ghq_h256_gqa12_bf16, r4d_rad_attn_decode_h256_gqa12_scratch,
-  nullptr, nullptr,
-  nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant },
 
 /* The TP4 leg of Flash-Next's sparse attention: the gqa12 rows' kernels at the ratio a four-rank
  * world hands a rank (see cAttnPrefillH256G6Bs4Bf16). `gqa` is per rank, so world 2 resolves only
  * the gqa12 rows and world 4 only these. */
 
-{ "attn_prefill_h256_gqa6_bs4_bf16kv", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 256, 6 queries per kv head, paged block 4, varlen",
-  "bf16 query, bf16 kv cache, bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH256G6Bs4Bf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h256_gqa6_bf16, r4d_rad_attn_prefill_h256_gqa6_scratch,
-  nullptr, nullptr,
-  r4d_shape_attn_paged, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
 
 
-{ "attn_decode_h256_gqa6_bs4_bf16kv", "attn_paged", "attn",
-  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
-  "head_dim 256, 6 queries per kv head, paged block 4, q_len*gqa <= 64, no window",
-  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH256G6Bs4Bf16), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h256_gqa6_bf16, r4d_rad_attn_decode_h256_gqa6_scratch,
-  nullptr, nullptr,
-  r4d_shape_attn_paged },
 
 /* The TP4 leg's sparse decode with the gate and quantiser in the merge, as the gqa12 pair above. */
 
 
-{ "attn_decode_gq_h256_gqa6_bs4_bf16kv", "attn_paged_gate_quant", "attn",
-  "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
-  "attn_decode_h256_gqa6_bs4_bf16kv's geometry; gate_quant_fp8 over the merged (token, head) rows: "
-  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
-  "bf16 query, bf16 kv cache, bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeGqH256G6Bs4Bf16), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_gq_h256_gqa6_bf16, r4d_rad_attn_decode_h256_gqa6_scratch,
-  nullptr, nullptr,
-  r4d_shape_attn_paged_gate_quant, nullptr, r4d_fuse_attn_paged_gate_quant },
 
 /* attn_decode_gq_h256_gqa6_bs4_bf16kv's dispatch with gate_had_quant_i8g as the merge's epilogue. */
-{ "attn_decode_ghq_h256_gqa6_bs4_bf16kv", "attn_paged_gate_had_quant", "attn",
-  "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
-  "attn_decode_gq_h256_gqa6_bs4_bf16kv's geometry; gate_had_quant_i8g over the merged (token, head) rows: "
-  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
-  "bf16 query, bf16 kv cache, bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeGqH256G6Bs4Bf16), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_ghq_h256_gqa6_bf16, r4d_rad_attn_decode_h256_gqa6_scratch,
-  nullptr, nullptr,
-  nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant },
 
 /* The int8 cache on Flash-Next's QSA layers (gqa12 at one and two ranks, gqa6 with 4-token pages
  * at four) and at gqa 8: a token's row is 516 bytes (abi/rad_builder.h). */
-{ "attn_prefill_h256_gqa12_i8", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 256, 12 queries per kv head, paged block 4, varlen",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH256G12I8), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h256_gqa12_i8, r4d_rad_attn_prefill_h256_gqa12_i8_scratch,
-  nullptr, nullptr,
-  nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
 
-{ "attn_decode_h256_gqa12_i8", "attn_paged", "attn",
-  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
-  "head_dim 256, 12 queries per kv head, paged block 4, q_len*gqa <= 64, no window",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH256G12I8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h256_gqa12_i8, r4d_rad_attn_decode_h256_gqa12_i8_scratch,
-  nullptr, nullptr,
-  nullptr },
 
-{ "attn_decode_gq_h256_gqa12_i8", "attn_paged_gate_quant", "attn",
-  "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
-  "attn_decode_h256_gqa12_i8's geometry; gate_quant_fp8 over the merged (token, head) rows: "
-  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeGqH256G12I8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_gq_h256_gqa12_i8, r4d_rad_attn_decode_h256_gqa12_i8_scratch,
-  nullptr, nullptr,
-  nullptr, nullptr, r4d_fuse_attn_paged_gate_quant },
 
 /* attn_decode_gq_h256_gqa12_i8's dispatch with gate_had_quant_i8g as the merge's epilogue. */
-{ "attn_decode_ghq_h256_gqa12_i8", "attn_paged_gate_had_quant", "attn",
-  "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
-  "attn_decode_gq_h256_gqa12_i8's geometry; gate_had_quant_i8g over the merged (token, head) rows: "
-  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeGqH256G12I8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_ghq_h256_gqa12_i8, r4d_rad_attn_decode_h256_gqa12_i8_scratch,
-  nullptr, nullptr,
-  nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant },
 
-{ "attn_prefill_h256_gqa6_bs4_i8", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 256, 6 queries per kv head, paged block 4, varlen",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH256G6Bs4I8), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h256_gqa6_i8, r4d_rad_attn_prefill_h256_gqa6_i8_scratch,
-  nullptr, nullptr,
-  nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
 
-{ "attn_decode_h256_gqa6_bs4_i8", "attn_paged", "attn",
-  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
-  "head_dim 256, 6 queries per kv head, paged block 4, q_len*gqa <= 64, no window",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH256G6Bs4I8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h256_gqa6_i8, r4d_rad_attn_decode_h256_gqa6_i8_scratch,
-  nullptr, nullptr,
-  nullptr },
 
-{ "attn_decode_gq_h256_gqa6_bs4_i8", "attn_paged_gate_quant", "attn",
-  "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
-  "attn_decode_h256_gqa6_bs4_i8's geometry; gate_quant_fp8 over the merged (token, head) rows: "
-  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeGqH256G6Bs4I8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_gq_h256_gqa6_i8, r4d_rad_attn_decode_h256_gqa6_i8_scratch,
-  nullptr, nullptr,
-  nullptr, nullptr, r4d_fuse_attn_paged_gate_quant },
 
 /* attn_decode_gq_h256_gqa6_bs4_i8's dispatch with gate_had_quant_i8g as the merge's epilogue. */
-{ "attn_decode_ghq_h256_gqa6_bs4_i8", "attn_paged_gate_had_quant", "attn",
-  "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
-  "attn_decode_gq_h256_gqa6_bs4_i8's geometry; gate_had_quant_i8g over the merged (token, head) rows: "
-  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeGqH256G6Bs4I8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_ghq_h256_gqa6_i8, r4d_rad_attn_decode_h256_gqa6_i8_scratch,
-  nullptr, nullptr,
-  nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant },
 
-{ "attn_prefill_h256_gqa8_i8", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 256, 8 queries per kv head, paged block 16, varlen",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH256G8I8), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h256_gqa8_i8, r4d_rad_attn_prefill_h256_gqa8_i8_scratch,
-  nullptr, nullptr,
-  nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
 
-{ "attn_decode_h256_gqa8_i8", "attn_paged", "attn",
-  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
-  "head_dim 256, 8 queries per kv head, paged block 16, q_len*gqa <= 64, no window",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH256G8I8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h256_gqa8_i8, r4d_rad_attn_decode_h256_gqa8_i8_scratch,
-  nullptr, nullptr,
-  nullptr },
 
-{ "attn_decode_gq_h256_gqa8_i8", "attn_paged_gate_quant", "attn",
-  "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
-  "attn_decode_h256_gqa8_i8's geometry; gate_quant_fp8 over the merged (token, head) rows: "
-  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeGqH256G8I8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_gq_h256_gqa8_i8, r4d_rad_attn_decode_h256_gqa8_i8_scratch,
-  nullptr, nullptr,
-  nullptr, nullptr, r4d_fuse_attn_paged_gate_quant },
 
 /* attn_decode_gq_h256_gqa8_i8's dispatch with gate_had_quant_i8g as the merge's epilogue. */
-{ "attn_decode_ghq_h256_gqa8_i8", "attn_paged_gate_had_quant", "attn",
-  "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
-  "attn_decode_gq_h256_gqa8_i8's geometry; gate_had_quant_i8g over the merged (token, head) rows: "
-  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeGqH256G8I8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_ghq_h256_gqa8_i8, r4d_rad_attn_decode_h256_gqa8_i8_scratch,
-  nullptr, nullptr,
-  nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant },
 
 
-{ "attn_prefill_h128_gqa8_bf16kv", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 128, 8 queries per kv head, paged block 16, varlen",
-  "bf16 query, bf16 kv cache, bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH128G8Bf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa8_bf16, nullptr, nullptr, nullptr,
-  r4d_shape_attn_paged },
 
 
-{ "attn_decode_h128_gqa8_bf16kv", "attn_paged", "attn",
-  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
-  "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 64, no window",
-  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH128G8Bf16), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h128_gqa8_bf16, r4d_rad_attn_decode_h128_gqa8_scratch,
-  nullptr, nullptr,
-  r4d_shape_attn_paged },
 
-{ "attn_prefill_h128_gqa8_i8", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 128, 8 queries per kv head, paged block 16, varlen",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH128G8I8), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa8_i8, nullptr, nullptr, nullptr,
-  nullptr },
 
-{ "attn_decode_h128_gqa8_i8", "attn_paged", "attn",
-  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
-  "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 64, no window",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH128G8I8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h128_gqa8_i8, r4d_rad_attn_decode_h128_gqa8_i8_scratch,
-  nullptr, nullptr,
-  nullptr },
 
 /* Seven queries per kv head at head_dim 128, from r4d_attn_paged_h128_gqa7.hip: Nanbeige4.3-33B,
  * 56 query heads over 8, the same ratio at one or two ranks. 48 query positions a prefill block
  * (21 warps), and a decode workgroup of 63 rows -- nine query positions. */
-{ "attn_prefill_h128_gqa7_i8", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 128, 7 queries per kv head, paged block 16, varlen",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH128G7I8), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa7_i8, nullptr, nullptr, nullptr,
-  nullptr },
 
-{ "attn_prefill_h128_gqa7_bf16kv", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 128, 7 queries per kv head, paged block 16, varlen",
-  "bf16 query, bf16 kv cache, bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH128G7Bf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa7_bf16, nullptr, nullptr, nullptr,
-  r4d_shape_attn_paged },
 
-{ "attn_decode_h128_gqa7_i8", "attn_paged", "attn",
-  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
-  "head_dim 128, 7 queries per kv head, paged block 16, q_len*gqa <= 63, no window",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH128G7I8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h128_gqa7_i8, r4d_rad_attn_decode_h128_gqa7_i8_scratch,
-  nullptr, nullptr,
-  nullptr },
 
-{ "attn_decode_h128_gqa7_bf16kv", "attn_paged", "attn",
-  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
-  "head_dim 128, 7 queries per kv head, paged block 16, q_len*gqa <= 63, no window",
-  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH128G7Bf16), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h128_gqa7_bf16, r4d_rad_attn_decode_h128_gqa7_scratch,
-  nullptr, nullptr,
-  r4d_shape_attn_paged },
 
-{ "attn_prefill_h128_gqa2_i8", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 128, 2 queries per kv head, paged block 16, varlen",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH128G2I8), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa2_i8, nullptr, nullptr, nullptr,
-  nullptr },
 
-{ "attn_prefill_h128_gqa2_bf16kv", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 128, 2 queries per kv head, paged block 16, varlen",
-  "bf16 query, bf16 kv cache, bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH128G2Bf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa2_bf16, nullptr, nullptr, nullptr,
-  r4d_shape_attn_paged },
 
-{ "attn_decode_h128_gqa2_i8", "attn_paged", "attn",
-  "paged attention, causal or not, split-KV (decode / speculative verify)",
-  "head_dim 128, 2 queries per kv head, paged block 16, q_len*gqa <= 64, no window",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH128G2I8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h128_gqa2_i8, r4d_rad_attn_decode_h128_gqa2_i8_scratch,
-  nullptr, nullptr,
-  nullptr },
 
-{ "attn_decode_h128_gqa2_bf16kv", "attn_paged", "attn",
-  "paged attention, causal or not, split-KV (decode / speculative verify)",
-  "head_dim 128, 2 queries per kv head, paged block 16, q_len*gqa <= 64, no window",
-  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH128G2Bf16), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h128_gqa2_bf16, r4d_rad_attn_decode_h128_gqa2_scratch,
-  nullptr, nullptr,
-  r4d_shape_attn_paged },
 
-{ "attn_prefill_h128_gqa16_i8", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 128, 16 queries per kv head, paged block 16, varlen",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH128G16I8), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa16_i8, nullptr, nullptr, nullptr,
-  nullptr },
 
-{ "attn_prefill_h128_gqa16_bf16kv", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 128, 16 queries per kv head, paged block 16, varlen",
-  "bf16 query, bf16 kv cache, bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH128G16Bf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa16_bf16, nullptr, nullptr, nullptr,
-  r4d_shape_attn_paged },
 
-{ "attn_decode_h128_gqa16_i8", "attn_paged", "attn",
-  "paged attention, causal or not, split-KV (decode / speculative verify)",
-  "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 128, no window",
-  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH128G16I8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h128_gqa16_i8, r4d_rad_attn_decode_h128_gqa16_i8_scratch,
-  nullptr, nullptr,
-  nullptr },
 
-{ "attn_decode_h128_gqa16_bf16kv", "attn_paged", "attn",
-  "paged attention, causal or not, split-KV (decode / speculative verify)",
-  "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 128, no window",
-  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH128G16Bf16), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h128_gqa16_bf16, r4d_rad_attn_decode_h128_gqa16_scratch,
-  nullptr, nullptr,
-  r4d_shape_attn_paged },
 
 { "attn_vit_h72_bf16", "attn_dense", "attn",
   "dense non-causal vision-encoder attention, varlen over images / windows",
@@ -8868,15 +7937,6 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   ROW(cAttnVit), NOTUNE,
   nullptr, nullptr, r4d_rad_attn_vit },
 
-{ "sam_attn_bf16", "sam_attn", "attn",
-  "Unlimited-OCR's SAM tower attention: windowed tiles with a decomposed relative-position term",
-  "head_dim 64; any grid, window and segment count (a segment is one grid_h*grid_w); q/k/v/out at "
-  "their own row pitch (column slices of one fused projection); rel_pos tables of any row count "
-  ">= 1 (a table that is not 2*tile-1 rows is linear-resampled on read)",
-  "bf16 query / key / value / out and rel_pos tables, i32 cu_seqlens, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cSamAttn), NOTUNE,
-  nullptr, nullptr, r4d_rad_sam_attn },
 
 { "attn_dense_h64_bf16", "attn_dense", "attn",
   "dense varlen attention over cu_seqlens: bidirectional with an optional two-sided window or "
@@ -8975,114 +8035,18 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   nullptr, nullptr, r4d_rad_attn_dense },
 
 /* -------------------------------------------------------------------------- gated delta net */
-{ "gdn_chunk_scan_k128_v128_c64_bf16", "gdn_chunk_scan", "gdn",
-  "gated delta net chunked scan: WY recompute, state recurrence and output in one kernel",
-  "head_k 128, head_v 128, chunk 64, varlen, state resident in WMMA accumulators",
-  "bf16 q/k/v/A, fp32 gate/beta, bf16 out; the state cache is f32 or f16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGdnChunkScan), NOTUNE,
-  nullptr, nullptr, r4d_rad_gdn_chunk_scan },
 
 /* Unvalidated: the DPP row_xmask exchanges in this translation unit (r4d_common.h r4d_xor_lane,
  * used by the conv) are compile-verified only, not measured or correctness-gated. */
-{ "gdn_conv_prep_w4_h128_bf16", "gdn_conv_prep", "gdn",
-  "gdn prefill preamble: causal conv + qkv split + qk l2norm + gating + per-chunk cumsum "
-  "[UNVALIDATED: DPP row_xmask rewrite never correctness-gated]",
-  "conv width 4, head_k/head_v 128, chunk 64, varlen, conv state read and rewritten in place",
-  "bf16 x / conv state / q,k,v out, bf16 or f32 weights, fp32 a,b and gate/beta out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGdnConvPrep), NOTUNE,
-  nullptr, nullptr, r4d_rad_gdn_conv_prep },
 
 /* Unvalidated, as gdn_conv_prep above (same translation unit and exchanges). */
-{ "gdn_conv_update_w4_h128_bf16", "gdn_conv_update", "gdn",
-  "gdn decode conv: rolling speculative window over the conv state cache, writes q/k/v "
-  "[UNVALIDATED: DPP row_xmask rewrite never correctness-gated]",
-  "conv width 4, head_k/head_v 128, state cache width-1 + num_spec, read at accepted offset",
-  "bf16 x / conv state / q,k,v out, bf16 or f32 weights",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGdnConvUpdate), NOTUNE,
-  nullptr, nullptr, r4d_rad_gdn_conv_update },
 
-{ "gdn_kkt_solve_k128_c64_bf16", "gdn_kkt_solve", "gdn",
-  "gdn chunk preamble: A = (I + strict_lower(diag(beta) K K^T e^dg))^-1, gram never in HBM",
-  "head_k 128, chunk 64, varlen; one gram per k head, applied to every v head of the group",
-  "bf16 k and A out, fp32 beta / gate / gram / inverse",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGdnKktSolve), NOTUNE,
-  nullptr, nullptr, r4d_rad_gdn_kkt_solve },
 
 /* Unvalidated: the DPP row_xmask exchanges here replace 408 ds_bpermute, several inside the token
  * loop on the dependency chain, and are not measured or correctness-gated. */
-{ "gdn_recurrent_update_k128_v128_bf16_fp32state", "gdn_recurrent_update", "gdn",
-  "gdn decode recurrent update: gating, qk l2norm, delta-rule state update, gated rms norm and "
-  "output [UNVALIDATED: DPP row_xmask rewrite never correctness-gated]",
-  "head_k 128, head_v 128, paged state, one state written per candidate token",
-  "bf16 q/k/v and out, fp32 a,b; the state cache is f32 or f16 and the operand says which",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGdnRecurrentUpdate), NOTUNE,
-  nullptr, nullptr, r4d_rad_gdn_recurrent_update },
 
-{ "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update", "gdn",
-  "gdn decode: the recurrent update with gdn_conv_update folded into its prologue -- each "
-  "workgroup convolves its key head's q and k and its value head's v into LDS, and the last "
-  "workgroup of a key head to arrive rewrites that head's conv state",
-  "head_k/head_v 128, conv width 4, a sequence's window at most 8 tokens, the fused row norm",
-  "bf16 x / conv state / a,b / out, bf16 or f32 conv weights; the state cache is f32 or f16. "
-  "Byte-identical to gdn_conv_update followed by gdn_recurrent_update",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGdnConvRecurrentUpdate), NOTUNE,
-  nullptr, nullptr, r4d_rad_gdn_conv_recurrent_update, nullptr, nullptr, nullptr, nullptr,
-  nullptr, r4d_fuse_gdn_conv_recurrent_update },
 
-{ "gdn_conv_recurrent_update_had_k128_v128_bf16", "gdn_conv_recurrent_update_had", "gdn",
-  "gdn_conv_recurrent_update_k128_v128_bf16 with had_quant_act_i8g's pass in its epilogue: the "
-  "workgroup's (token, head) row of `o`, one 128-wide group, rotated in one wave and quantised to "
-  "int8, saving that quantiser's launch per layer",
-  "as gdn_conv_recurrent_update_k128_v128_bf16; int8 codes; group 128, or 256 (IQ8R: the second "
-  "workgroup of a pair of value heads to arrive quantises both heads' rows under one scale)",
-  "as gdn_conv_recurrent_update_k128_v128_bf16, the codes had_quant_act_i8g's over `o`. "
-  "Byte-identical to that row followed by had_quant_act_i8g (r4d_selftest's gdn conv fold)",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGdnConvRecurrentUpdate), NOTUNE,
-  nullptr, nullptr, r4d_rad_gdn_conv_recurrent_update_had },
 
-{ "kda_update_k128_v128_bf16", "kda_update", "gdn", "per-channel KDA recurrence and candidate rollback",
-  "heads 1..65535, K=V=128, prefill and verify", "bf16 activations, f32 gates and state",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cKdaUpdate), NOTUNE,
-  nullptr, nullptr, r4d_rad_kda_update, nullptr, nullptr, nullptr,
-  r4d_shape_kda_update },
-{ "ssd_update_n128_bf16", "ssd_update", "gdn", "Mamba-2 recurrence and candidate states",
-  "heads 1..65535, d_state 128, head_dim a multiple of 16 up to 256, prefill and verify",
-  "bf16 activations, f32 A_log, dt_bias, D and state",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cSsdUpdate), NOTUNE,
-  nullptr, nullptr, r4d_rad_ssd_update, nullptr, nullptr, nullptr,
-  r4d_shape_ssd_update },
-{ "mhc_pre_bf16", "mhc_pre", "norm", "manifold residual gates and Sinkhorn mixing",
-  "M 1..65535, n 1..16384, hc 2..8, iterations 1..256", "bf16 activation, f32 weights and coefficients",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMhcPre), NOTUNE,
-  nullptr, nullptr, r4d_rad_mhc_pre, nullptr, nullptr, nullptr,
-  r4d_shape_mhc_pre },
-{ "mhc_pre_partial_bf16", "mhc_pre_partial", "norm", "mHC projection partials of a chunk range",
-  "n 4096, hc 4, chunk 2048 (GLM)", "bf16 activation, f32 weights and partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMhcPrePartial), NOTUNE,
-  nullptr, nullptr, r4d_rad_mhc_pre_partial, nullptr, nullptr, nullptr,
-  r4d_shape_mhc_pre_partial },
-{ "mhc_pre_finish_bf16", "mhc_pre_finish", "norm", "mHC gates and Sinkhorn mixing from gathered partials",
-  "n 4096, hc 4, chunk 2048 (GLM), iterations 1..256", "bf16 activation, f32 partials and coefficients",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMhcPreFinish), NOTUNE,
-  nullptr, nullptr, r4d_rad_mhc_pre_finish, nullptr, nullptr, nullptr,
-  r4d_shape_mhc_pre_finish },
-{ "mhc_post_bf16", "mhc_post", "norm", "source-to-destination manifold residual update",
-  "M 1..65535, n 1..16384, hc 2..8", "bf16 activation, f32 coefficients",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMhcPlain), NOTUNE,
-  nullptr, nullptr, r4d_rad_mhc_post, nullptr, nullptr, nullptr,
-  r4d_shape_mhc_post },
-{ "mhc_contract_bf16", "mhc_contract", "norm", "mean over manifold residual streams",
-  "M 1..65535, n 1..16384, hc 2..8", "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMhcPlain), NOTUNE,
-  nullptr, nullptr, r4d_rad_mhc_contract, nullptr, nullptr, nullptr,
-  r4d_shape_mhc_contract },
 
 /* ---------------------------------------------------------------- Hy4-flash's small ops --------
  * r4d_ihc_bf16.hip, r4d_mla_kv_bf16.hip, r4d_engram_bf16.hip (kernels/ihc.md, engram.md). */
@@ -9272,14 +8236,6 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   r4d_rad_layout_hc_e4m3, r4d_rad_relayout_hc_e4m3,
   r4d_shape_hc_read, r4d_rad_unrelayout_hc_e4m3 },
 
-{ "gdn_gated_rmsnorm_h128_bf16", "gdn_gated_rmsnorm", "gdn",
-  "gated rms norm over a row: out = rms(x) . w . act(z), for the prefill path only",
-  "128 channels per row, one wave per row; silu or sigmoid gate",
-  "bf16 x / z / out, fp32 weight",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGdnGatedRmsNorm), NOTUNE,
-  nullptr, nullptr, r4d_rad_gdn_gated_rmsnorm, nullptr, nullptr, nullptr,
-  r4d_shape_gdn_gated_rmsnorm },
 
 /* ---------------------------------------------------------------------------- all-reduce ----
  * The two-shot rows outrank the one-shots (see the all-reduce constraints above). */
@@ -9533,84 +8489,12 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   nullptr, nullptr, r4d_rad_gemm_bf16_tiled, nullptr, nullptr, nullptr,
   r4d_shape_gemm_nt },
 
-{ "gemm_w4a16_nt_m64", "gemm_nt_q", "gemm",
-  "skinny GEMM with a 4-bit weight, 16x16x16 WMMA, split-K reduced in LDS",
-  "M <= 64; N a multiple of 16; K divisible by SK*128; weight pre-permuted into fragment order",
-  "f16 A, 4-bit W with an f16 scale and integer zero per 128 K, bf16 C, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_SKINNY,
-  ROW(cGemmNtW4), ROW(tGemmSkinny), r4d_tune_valid_gemm,
-  nullptr, nullptr, r4d_rad_gemm_w4a16_m64, nullptr, r4d_rad_layout_w4, r4d_rad_relayout_w4,
-  nullptr, r4d_rad_unrelayout_w4 },
 
-{ "gemm_w5a16_nt_m64", "gemm_nt_q", "gemm",
-  "skinny GEMM with a 5-bit asymmetric weight (ParoQuant int5), 16x16x16 f16 WMMA, split-K reduced "
-  "in LDS; rows past 64 in chunks of 64, a partitioned weight (pb1/pb2) one launch a part",
-  "N a multiple of 16; K divisible by SK*128; weight pre-permuted into fragment order, a nibble "
-  "plane then a fifth-bit plane",
-  "f16 A (parts side by side), 5-bit W with an f16 scale and integer zero per 128 K, bf16 C, fp32 "
-  "accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_SKINNY,
-  ROW(cGemmNtW5), ROW(tGemmSkinny), r4d_tune_valid_gemm,
-  nullptr, nullptr, r4d_rad_gemm_w5a16_m64, nullptr, r4d_rad_layout_w5, r4d_rad_relayout_w5,
-  nullptr, r4d_rad_unrelayout_w5 },
 
-{ "gemm_w4a16_asym_nt_m64", "gemm_nt_q", "gemm",
-  "skinny GEMM with a 4-bit ASYMMETRIC weight (z-lab's ParoQuant int4), the 5-bit row's kernel with "
-  "no fifth-bit plane; rows past 64 in chunks of 64, a partitioned weight (pb1/pb2) one launch a part",
-  "N a multiple of 16; K divisible by SK*128; weight pre-permuted into fragment order, unsigned nibbles",
-  "f16 or bf16 A (parts side by side; bf16 is narrowed on load as cast_bf16_f16 does), 4-bit W "
-  "with an f16 scale and integer zero per 128 K, bf16 C, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_SKINNY,
-  ROW(cGemmNtW4Asym), ROW(tGemmSkinny), r4d_tune_valid_gemm,
-  nullptr, nullptr, r4d_rad_gemm_w4a16asym_m64, nullptr, r4d_rad_layout_w4, r4d_rad_relayout_w4,
-  nullptr, r4d_rad_unrelayout_w4 },
 
-{ "gemm_w4a8i8_tiled", "gemm_nt_q", "gemm",
-  "the 4-bit ASYMMETRIC weight x int8 activation GEMM for prefill row counts (z-lab's ParoQuant int4): "
-  "int8 WMMA over (code - zero), the weight and activation scales folded per 128 of K",
-  "N a multiple of 16; K a multiple of 128; the activation scale per (row, 128 of K); weight in the "
-  "f16 kernel's fragment order; a partitioned weight (pb1/pb2) one launch a part",
-  "I8 A (parts side by side) with an f32 scale per (row, part, 128), 4-bit W with an f16 scale and "
-  "integer zero per 128 K, bf16 C, int32 accumulate per 128 of K",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_SKINNY,
-  ROW(cGemmNtW4A8I8), ROW(tGemmWpa8i8), nullptr,
-  nullptr, nullptr, r4d_rad_gemm_w4a8i8_tiled, r4d_rad_gemm_mxfp4a8_tiled_scratch,
-  r4d_rad_layout_w4, r4d_rad_relayout_w4, nullptr, r4d_rad_unrelayout_w4 },
 
-{ "gemm_w5a8i8_tiled", "gemm_nt_q", "gemm",
-  "the 5-bit ASYMMETRIC weight x int8 activation GEMM for prefill row counts (ParoQuant int5): int8 "
-  "WMMA over (code - zero), the weight and activation scales folded per 128 of K",
-  "N a multiple of 16; K a multiple of 128; the activation scale per (row, 128 of K); weight in the "
-  "int5 kernel's two planes (nibbles, then fifth bits); a partitioned weight (pb1/pb2) one launch a part",
-  "I8 A (parts side by side) with an f32 scale per (row, part, 128), 5-bit W with an f16 scale and "
-  "integer zero per 128 K, bf16 C, int32 accumulate per 128 of K",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_SKINNY,
-  ROW(cGemmNtW5A8I8), ROW(tGemmWpa8i8), nullptr,
-  nullptr, nullptr, r4d_rad_gemm_w5a8i8_tiled, r4d_rad_gemm_mxfp4a8_tiled_scratch,
-  r4d_rad_layout_w5, r4d_rad_relayout_w5, nullptr, r4d_rad_unrelayout_w5 },
 
-{ "gemm_w8a16_nt_m64", "gemm_nt_q", "gemm",
-  "skinny GEMM with an 8-bit weight, 16x16x16 WMMA, split-K reduced in LDS",
-  "M <= 64; N a multiple of 16; K divisible by SK*128; weight pre-permuted into fragment order, "
-  "one packed block per 32 K",
-  "f16 A, 8-bit W with an f16 scale and integer zero per 128 K, bf16 C, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_SKINNY,
-  ROW(cGemmNtW8), ROW(tGemmSkinny), r4d_tune_valid_gemm,
-  nullptr, nullptr, r4d_rad_gemm_w8a16_m64, nullptr, r4d_rad_layout_w8a16,
-  r4d_rad_relayout_w8a16 },
 
-{ "gemm_w4a8_nt_m64", "gemm_nt_q", "gemm",
-  "skinny GEMM with a 4-bit weight and an 8-bit activation, 16x16x16 int8 WMMA, split-K reduced "
-  "in LDS. dtype w4a8_asym takes the asymmetric grid, which reads the nibble UNSIGNED and needs "
-  "the a_sum operand",
-  "M <= 64; N a multiple of 16; K divisible by SK*128; weight pre-permuted into fragment order "
-  "and SHARED byte for byte with gemm_w4a16_nt_m64; activation byte-shuffled inside each k step",
-  "int8 A with an f32 per-row scale, 4-bit W with an f16 scale per 128 K, bf16 C, int32 "
-  "accumulate per group",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_SKINNY,
-  ROW(cGemmNtW4A8), ROW(tGemmSkinny), r4d_tune_valid_gemm,
-  nullptr, nullptr, r4d_rad_gemm_w4a8_m64, nullptr, r4d_rad_layout_w4, r4d_rad_relayout_w4,
-  nullptr, r4d_rad_unrelayout_w4 },
 
 /* ------------------------------------------------------------------------ block-scaled fp8
  *
@@ -9783,102 +8667,13 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   nullptr, r4d_rad_unrelayout_iqr },
 
 /* Band read off the entry point's own rejection tests, not a kernel-side row. */
-{ "gemm_w8a8_nt_m64", "gemm_nt_q", "gemm",
-  "skinny GEMM with an 8-bit weight and an 8-bit activation: the promoted linears of the INT4 "
-  "target (every down_proj, the attention o_proj) and lm_head",
-  "M <= 64; N a multiple of 16; K divisible by SK*128; same fragment order as the 4-bit kernel at "
-  "twice the radix; f16-ONLY scale plane, no zero point",
-  "int8 A with an f32 per-row scale, int8 W with an f16 scale per 128 K, bf16 C",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_SKINNY,
-  ROW(cGemmNtW8A8), ROW(tGemmSkinny), r4d_tune_valid_gemm,
-  nullptr, nullptr, r4d_rad_gemm_w8a8_m64, nullptr, r4d_rad_layout_w8a8, r4d_rad_relayout_w8a8 },
 
-{ "gemm_w2a8_nt", "gemm_nt_q", "gemm",
-  "skinny GEMM with a 2-bit weight and an 8-bit activation -- the DFlash2 draft head",
-  "N a multiple of 16; K divisible by SK*128; weight pre-permuted into fragment order, one packed "
-  "block per 128 K; activation and its group sums from quant_act_i8's asum form",
-  "int8 A with an f32 per-row scale, UNSIGNED 2-bit W with an f16 scale and integer zero per "
-  "128 K, bf16 C, int32 accumulate per group",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_SKINNY,
-  ROW(cGemmNtW2A8), ROW(tGemmSkinny), r4d_tune_valid_gemm,
-  nullptr, nullptr, r4d_rad_gemm_w2a8, nullptr, r4d_rad_layout_w2a8, r4d_rad_relayout_w2a8 },
 
-{ "gemm_mxfp4a8_nt_m64", "gemm_nt_q", "gemm",
-  "skinny GEMM with an OCP-MXFP4 weight and an fp8 activation, 16x16x16 fp8 WMMA",
-  "M <= 64; N a multiple of 16; K divisible by SK*32; weight pre-permuted into fragment order "
-  "(32 lanes x uint32 per n-tile/k-step), one E8M0 exponent per 32 K in [K/32][N] order, plus a "
-  "per-row reference exponent",
-  "e4m3 A with an f32 per-row scale, e2m1 W with an E8M0 scale per 32 K folded into the element "
-  "against a per-row reference, bf16 C, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_SKINNY,
-  ROW(cGemmNtMxfp4A8), ROW(tGemmSkinny), r4d_tune_valid_gemm,
-  nullptr, nullptr, r4d_rad_gemm_mxfp4a8_m64, nullptr, r4d_rad_layout_mxfp4,
-  r4d_rad_relayout_mxfp4 },
 
-{ "gemm_mxfp4a8_gemv", "gemm_nt_q", "gemm",
-  "the OCP-MXFP4 GEMM for ONE TO EIGHT rows: the weight streamed straight to registers and folded "
-  "to e4m3 there, no LDS staging; WMMA when K is a multiple of 128, v_dot4 otherwise, chosen from "
-  "K alone so a row's bits do not depend on M",
-  "M <= 8; N a multiple of 16; K a multiple of 64; the skinny kernel's fragment-order weight, "
-  "[K/32][N] E8M0 exponents and per-row reference exponent",
-  "e4m3 A with an f32 scale per row or per (row, 128), e2m1 W with an E8M0 scale per 32 K folded "
-  "into the element against a per-row reference, bf16 C, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_MXGEMV,
-  ROW(cGemmMxfp4A8Gemv), NOTUNE,
-  nullptr, nullptr, r4d_rad_gemm_mxfp4a8_gemv, nullptr,
-  r4d_rad_layout_mxfp4, r4d_rad_relayout_mxfp4 },
 
-{ "gemm_mxfp4a8_gemv_wide", "gemm_nt_q", "gemm",
-  "the gemv row's WMMA form at 9 to 64 rows: up to four 16-row tiles a wave over each weight word, "
-  "so the weight streams once from DRAM to registers whatever the row count; no LDS staging",
-  "9 <= M <= 64; K a multiple of 128; N a multiple of 16; the skinny kernel's fragment-order "
-  "weight, [K/32][N] E8M0 exponents and per-row reference exponent",
-  "e4m3 A with an f32 scale per row or per (row, 128), e2m1 W with an E8M0 scale per 32 K folded "
-  "into the element against a per-row reference, bf16 C, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_MXGEMV,
-  ROW(cGemmMxfp4A8GemvWide), NOTUNE,
-  nullptr, nullptr, r4d_rad_gemm_mxfp4a8_gemv, nullptr,
-  r4d_rad_layout_mxfp4, r4d_rad_relayout_mxfp4 },
 
-{ "gemm_mxfp4a8_decode", "gemm_nt_q", "gemm",
-  "the OCP-MXFP4 GEMM for the DECODE band: split-K across workgroups with a fused last-arriver "
-  "reduction, the weight unpacked through LDS, streaming weight loads",
-  "M <= 128; N a multiple of 16; K a multiple of 64; the skinny kernel's fragment-order weight, "
-  "[K/32][N] E8M0 exponents and per-row reference exponent; the split partial in the op's scratch",
-  "e4m3 A with an f32 scale per row or per (row, 128), e2m1 W with an E8M0 scale per 32 K folded "
-  "into the element against a per-row reference, bf16 C, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_MXDEC,
-  ROW(cGemmMxfp4A8Decode), ROW(tGemmMxfp4Decode), nullptr,
-  nullptr, nullptr, r4d_rad_gemm_mxfp4a8_decode, r4d_rad_gemm_mxfp4a8_decode_scratch,
-  r4d_rad_layout_mxfp4, r4d_rad_relayout_mxfp4 },
 
-{ "gemm_mxfp4a8_decode_shortk", "gemm_nt_q", "gemm",
-  "the decode row's kernel at 33 to 64 rows of a wide, short weight (N >= 8192, K <= 2560), where "
-  "its split-K beats gemv_wide, whose blocks there spend more on the cross-wave reduction than on "
-  "the WMMAs",
-  "33 <= M <= 64; 8192 <= N <= 36864, a multiple of 16; K <= 2560, a multiple of 64; the skinny "
-  "kernel's fragment-order weight, [K/32][N] E8M0 exponents and per-row reference exponent; the "
-  "split partial in the op's scratch",
-  "e4m3 A with an f32 scale per row or per (row, 128), e2m1 W with an E8M0 scale per 32 K folded "
-  "into the element against a per-row reference, bf16 C, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_MXDEC_SHORTK,
-  ROW(cGemmMxfp4A8DecodeShortK), ROW(tGemmMxfp4Decode), nullptr,
-  nullptr, nullptr, r4d_rad_gemm_mxfp4a8_decode, r4d_rad_gemm_mxfp4a8_decode_scratch,
-  r4d_rad_layout_mxfp4, r4d_rad_relayout_mxfp4 },
 
-{ "gemm_mxfp4a8_tiled", "gemm_nt_q", "gemm",
-  "the OCP-MXFP4 GEMM tiled for PREFILL row counts: the activation re-tiled into fragment order in "
-  "the op's scratch, its fragments read straight into registers, the weight unpacked once per K "
-  "slab into LDS for a 256-row block",
-  "any M; N a multiple of 16; K a multiple of 64; the skinny kernel's fragment-order weight, "
-  "[K/32][N] E8M0 exponents and per-row reference exponent; the re-tiled activation in the op's "
-  "scratch",
-  "e4m3 A with an f32 scale per row or per (row, 128), e2m1 W with an E8M0 scale per 32 K folded "
-  "into the element against a per-row reference, bf16 C, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_TILED,
-  ROW(cGemmMxfp4A8Tiled), ROW(tGemmMxfp4Tiled), nullptr,
-  nullptr, nullptr, r4d_rad_gemm_mxfp4a8_tiled, r4d_rad_gemm_mxfp4a8_tiled_scratch,
-  r4d_rad_layout_mxfp4, r4d_rad_relayout_mxfp4 },
 
 /* M2XFP4: the mxfp4a8 rows at the paper's weight-side Sg-EM (arXiv 2601.19213 §4.4.2) -- per 32 K
  * one more byte of weight, four two-bit subgroup multipliers, folded into the same e4m3 staging
@@ -9888,47 +8683,11 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
  * covers the whole M <= 128 band, the tiled one prefill. */
 
 /* Band read off the entry point's own rejection tests. */
-{ "gemm_w4a8_prefill", "gemm_nt_q", "gemm",
-  "the 4-bit GEMM for PREFILL row counts, where the matrix pipe rather than the weight stream is "
-  "the constraint: the activation is stored half-major in LDS so one ds_load_b128 fetches two k "
-  "steps, and the group fold is plain v_fmac_f32 so the VOPD packer can pair it",
-  "any M; N a multiple of the variant's BN (256 at the default); K a multiple of the scale group",
-  "int8 A with an f32 per-row scale, signed 4-bit W with an f16 scale per 128 K, bf16 C",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_PREFILL,
-  ROW(cGemmW4A8Prefill), ROW(tGemmPrefill), nullptr,
-  nullptr, nullptr, r4d_rad_gemm_w4a8_prefill, nullptr, r4d_rad_layout_w4, r4d_rad_relayout_w4,
-  nullptr, r4d_rad_unrelayout_w4 },
 
 /* Band read off the entry point's own rejection tests. */
-{ "gemm_w4a8_tiled", "gemm_nt_q", "gemm",
-  "the 4-bit GEMM tiled for large M, where the skinny kernel gives a block 64 rows and so re-reads "
-  "the weight M/64 times. dtype w4a8_asym takes the asymmetric grid and needs a_sum",
-  "any M; N a multiple of 256; K a multiple of the scale group; same packed weight and same "
-  "pre-shuffled activation as the skinny kernel",
-  "int8 A with an f32 per-row scale, 4-bit W with an f16 scale per 128 K, bf16 C",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_TILED,
-  ROW(cGemmW4A8Tiled), ROW(tGemmTiled), nullptr,
-  nullptr, nullptr, r4d_rad_gemm_w4a8_tiled, nullptr, r4d_rad_layout_w4, r4d_rad_relayout_w4,
-  nullptr, r4d_rad_unrelayout_w4 },
 
 /* Band read off the entry point's own rejection tests. */
-{ "gemm_w8a8_tiled", "gemm_nt_q", "gemm",
-  "the 8-bit GEMM tiled for large M; inherits the 4-bit kernel's unpack-at-staging path, whose LDS "
-  "buffer already holds bytes",
-  "any M; N a multiple of 256; K a multiple of the scale group",
-  "int8 A with an f32 per-row scale, int8 W with an f16 scale per 128 K, bf16 C",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_TILED,
-  ROW(cGemmW8A8Tiled), ROW(tGemmTiled), nullptr,
-  nullptr, nullptr, r4d_rad_gemm_w8a8_tiled, nullptr, r4d_rad_layout_w8a8, r4d_rad_relayout_w8a8 },
 
-{ "dequant_w4_bf16", "dequant_w4", "gemm",
-  "the packed 4-bit weight back to row-major bf16, undoing the WMMA fragment order",
-  "N a multiple of 16, K a multiple of 64; group must divide K; one thread per packed dword",
-  "4-bit in with an f16 scale and a zero in the dword's high half, bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cDequantW4Bf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_dequant_w4, nullptr, nullptr, nullptr,
-  r4d_shape_dequant_w4 },
 
 { "scale_rows_bf16", "scale_rows", "elem",
   "one scalar a row, optionally through a sigmoid, broadcast across the row",
@@ -10078,32 +8837,7 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   r4d_rad_layout_moe_i8_mod4, nullptr,
   r4d_shape_moe_gemm_i8_mod4 },
 
-{ "moe_gemm_iqr", "moe_gemm_q", "moe",
-  "moe_gemm_q over experts stored as IQR weights, each at its codes' width in VRAM: a block serves "
-  "one run of up to sixteen sorted rows against a group of the expert's 16-row tiles, a wave "
-  "decoding each 128-K unit of its tile into int8 fragments through its own LDS just before the "
-  "unit's WMMA steps against the run's activation rows; the (tile, run) grid inside the decode "
-  "band, the run map in the op's scratch above it",
-  "N a multiple of 16 a part and of the trellis's run, K a multiple of 128, group 128, at most "
-  "512 experts; a computed trellis (tcq_code=mad) of two to six bits under one f32 scale a row",
-  "i8 activation with an f32 scale per (row, 128 or 256 of K), each expert an IQR weight (codes, "
-  "the code's constants) and its scales (f32 a row, f32 a 128-K block), /fwht128 against "
-  "had_quant_act_i8g's activation; bf16 out, the product within f32 rounding",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cMoeGemmIqr), ROW(tMoeIqrMap), nullptr,
-  nullptr, nullptr, r4d_rad_moe_gemm_iqr, r4d_rad_moe_gemm_iqr_scratch,
-  r4d_rad_layout_moe_iqr, r4d_rad_relayout_moe_iqr, nullptr, r4d_rad_unrelayout_moe_iqr },
 
-{ "moe_gemm_iqr_mod4", "moe_gemm_q_mod4", "moe",
-  "moe_gemm_iqr over four classes of experts by number mod 4: the same kernel, each run reading "
-  "its class's table",
-  "as moe_gemm_iqr, every class",
-  "as moe_gemm_iqr",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cMoeGemmIqr), ROW(tMoeIqrMap), nullptr,
-  nullptr, nullptr, r4d_rad_moe_gemm_iqr_mod4, r4d_rad_moe_gemm_iqr_scratch,
-  r4d_rad_layout_moe_iqr_mod4, r4d_rad_relayout_moe_iqr_mod4, nullptr,
-  r4d_rad_unrelayout_moe_iqr_mod4 },
 
 { "moe_gemm_w4a8i8", "moe_gemm_q", "moe",
   "moe_gemm_w4a8 against an INT8 activation: the same stored planes, the nibbles expanded to int8 "
@@ -10457,29 +9191,9 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
 /* The indexer's score. One workgroup per query, one wave per block: a lane owns n/32 consecutive
  * dims of the query heads and the block key, so a head's dot product is one wave reduction and the
  * block key is read once for all heads (the head loop is inside the block loop). */
-{ "qsa_score_bf16", "qsa_score", "attn",
-  "the QSA indexer's block score: relu per (block, head), summed over heads, over 1/sqrt(n)",
-  "n a multiple of 32 up to 256, at most 8 heads, any block count and any M",
-  "bf16 queries and block keys, an i32 page-id table, f32 scores; a negative table entry scores "
-  "-inf and not zero",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cQsaScore), NOTUNE,
-  nullptr, nullptr, r4d_rad_qsa_score, nullptr, nullptr, nullptr,
-  r4d_shape_qsa_score },
 
 /* The only query-independent piece of QSA, hence a kernel of its own: a block key is fixed once
  * its tokens exist, so it is built when the last arrives and read by every later query. */
-{ "qsa_block_key_bf16", "qsa_block_key", "attn",
-  "the QSA indexer's compressed key: mean of `ratio` raw keys, RMS-normed, rotated at the "
-  "block's first position",
-  "n a multiple of 32 up to 256 (a block reduction over one LDS row), an even rotary width no "
-  "wider than the head, any `ratio` and any `M`",
-  "bf16 keys in with an f32 gain; bf16 out, one row a BLOCK. The mean is rounded to bf16 before "
-  "the norm, which is the reference's order and not the convenient one",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cQsaBlockKey), NOTUNE,
-  nullptr, nullptr, r4d_rad_qsa_block_key, nullptr, nullptr, nullptr,
-  r4d_shape_qsa_block_key },
 
 /* GPTQ's calibration half, the only op here no forward pass issues. It runs under a calibration
  * flag beside the quantiser whose output it characterises, and the 4-bit expert packer reads the
@@ -10678,15 +9392,6 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   nullptr, nullptr, r4d_rad_sample_chain, nullptr, nullptr, nullptr,
   r4d_shape_sample_chain },
 
-{ "quant_act_i8", "quant_act_i8", "quant",
-  "per-row symmetric int8 quantisation of a bf16 activation, written in the byte order the r4d "
-  "GEMMs' A fragment reads; a third output selects the form that also emits the per-group row sums",
-  "K a multiple of 16; one workgroup per row",
-  "bf16 in, int8 out with an f32 per-row scale",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cQuantActI8), NOTUNE,
-  nullptr, nullptr, r4d_rad_quant_act_i8, nullptr, nullptr, nullptr,
-  r4d_shape_quant_act_i8 },
 
 { "rmsnorm_quant_i8", "rmsnorm_quant_i8", "quant",
   "RMS norm and quant_act_i8's quantiser in one pass over the row; optionally the residual "
@@ -10712,65 +9417,15 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   ROW(cRmsNormQuantI8g), ROW(tRmsQ8), nullptr,
   nullptr, nullptr, r4d_rad_rmsnorm_quant_i8g },
 
-{ "qkv_norm_rope_bf16", "qkv_norm_rope", "attn",
-  "per-head RMS norms of separate q and k projections, the weightless norm of v (or of the raw k), "
-  "and the rotary of q and k, in place, in one dispatch",
-  "head_dim 256 or 512; neox, `rotary` or `head` ladder, one position component, no YaRN; one "
-  "workgroup a (token, head), a thread a channel",
-  "bf16 q/k/v and gains (or f32 gains), i32 positions; byte-identical to rmsnorm_p + rmsnorm x2 + "
-  "rope x2, each norm taken by its standalone kernel's partition",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cQkvNormRope), NOTUNE,
-  nullptr, nullptr, r4d_rad_qkv_norm_rope, nullptr, nullptr, nullptr, r4d_shape_qkv_norm_rope },
 
-{ "qkv_norm_rope_h128_bf16", "qkv_norm_rope", "attn",
-  "per-head RMS norms of separate q and k projections, the weightless norm of v unless v_norm is 0, "
-  "and the rotary of q and k, in place, in one dispatch",
-  "head_dim 128; neox, `rotary` or `head` ladder, one position component, no YaRN; one workgroup a "
-  "(token, head), a thread a channel",
-  "bf16 q/k/v and gains (or f32 gains), i32 positions; byte-identical to [rmsnorm_p +] rmsnorm x2 + "
-  "rope x2, each norm taken by its standalone kernel's partition",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cQkvNormRopeH128), NOTUNE,
-  nullptr, nullptr, r4d_rad_qkv_norm_rope },
 
 /* The prologue and the cache store in one launch: a k (or v) head's block ends holding its token's
  * finished head, so it writes it into the cache too, converted as kv_store converts it. Saves the
  * store's launch a layer, which at decode is most of its cost. */
-{ "qkv_norm_rope_kv_store_i8", "qkv_norm_rope_kv_store", "attn",
-  "qkv_norm_rope, and kv_store into an int8 paged cache from the same launch",
-  "qkv_norm_rope's shapes at head_dim 128, 256 or 512; cache exactly [n_blocks, n_head_kv, "
-  "block_size, 2*head_dim+4], one slot a row; a negative or out-of-range slot stores nothing",
-  "bf16 q/k/v and gains (or f32 gains), i32 positions and slots, int8 K and V with one f16 scale "
-  "each per token and head; byte-identical to qkv_norm_rope + kv_store_i8",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cQkvNormRopeKvI8), NOTUNE,
-  nullptr, nullptr, r4d_rad_qkv_norm_rope_kv_store, nullptr, nullptr, nullptr,
-  nullptr },
 
 /* The same into a bf16 cache: the store is the values kv_store_bf16 copies. */
-{ "qkv_norm_rope_kv_store_bf16", "qkv_norm_rope_kv_store", "attn",
-  "qkv_norm_rope, and kv_store into a bf16 paged cache from the same launch",
-  "qkv_norm_rope's shapes; cache exactly [n_blocks, n_head_kv, block_size, 2*head_dim], one slot "
-  "a row; a negative or out-of-range slot stores nothing",
-  "bf16 q/k/v, gains, cache; i32 positions and slots; byte-identical to qkv_norm_rope + "
-  "kv_store_bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cQkvNormRopeKvBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_qkv_norm_rope_kv_store, nullptr, nullptr, nullptr,
-  r4d_shape_qkv_norm_rope_kv_store, nullptr, r4d_fuse_qkv_norm_rope_kv_store },
 
 /* HYV3's 128-channel heads use the same instantiated body and BF16 cache store. */
-{ "qkv_norm_rope_kv_store_h128_bf16", "qkv_norm_rope_kv_store", "attn",
-  "per-head q/k RMS norms, NeoX rotary and BF16 paged KV store in one dispatch",
-  "head_dim 128; separate bf16 q/k/v, v_norm 0 or 1, one position component, no YaRN; "
-  "cache [n_blocks, n_head_kv, block_size, 256]",
-  "bf16 activations and cache, bf16 or f32 gains, i32 positions and slots; byte-identical to "
-  "qkv_norm_rope + kv_store_bf16, with each norm rounded before rotary",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cQkvNormRopeKvH128Bf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_qkv_norm_rope_kv_store, nullptr, nullptr, nullptr,
-  r4d_shape_qkv_norm_rope_kv_store, nullptr, r4d_fuse_qkv_norm_rope_kv_store },
 
 { "add_rmsnorm_bf16", "add_rmsnorm", "norm",
   "x += a, then the root-mean-square norm of the x written, one workgroup a row as rmsnorm_bf16",
@@ -10781,13 +9436,6 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   nullptr, nullptr, r4d_rad_add_rmsnorm, nullptr, nullptr, nullptr,
   r4d_shape_add_rmsnorm, nullptr, r4d_fuse_add_rmsnorm },
 
-{ "kv_len_trim", "kv_len_trim", "misc",
-  "a batch's per-sequence context lengths less a runtime trim, one workgroup",
-  "at most 64 sequences; the trim is the extent of `tail`",
-  "int32 in, int32 out, clamped at zero",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cKvLenTrim), NOTUNE,
-  nullptr, nullptr, r4d_rad_kv_len_trim, nullptr, nullptr, nullptr, nullptr, nullptr },
 
 /* Reads its weight's stored bytes, whatever form the weight's GEMM gave them (RAD_LAYOUT_ANY). */
 { "prefetch", "prefetch", "misc",
@@ -10799,23 +9447,7 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   ROW(cPrefetch), ROW(tPrefetch), nullptr,
   nullptr, nullptr, r4d_rad_prefetch, nullptr, r4d_rad_layout_any, nullptr, nullptr, nullptr },
 
-{ "gelu_mul_quant_i8", "gelu_mul_quant_i8", "quant",
-  "gelu(gate) * up, the tanh form, and quant_act_i8's quantiser in one pass over the row",
-  "n a multiple of 16 and n*2 bytes within LDS; one workgroup per row",
-  "bf16 gate_up in, int8 out in the w4a8 GEMM's fragment order with an f32 per-row scale, optional "
-  "bf16 out; the codes taken over the bf16-rounded product",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGeluMulQuantI8), NOTUNE,
-  nullptr, nullptr, r4d_rad_gelu_mul_quant_i8 },
 
-{ "gelu_mul_quant_i8g", "gelu_mul_quant_i8g", "quant",
-  "gelu(gate) * up, the tanh form, and quant_act_i8g's quantiser in one pass over the row",
-  "n a multiple of 128 and n*2 bytes within LDS; one workgroup per row",
-  "bf16 gate_up in, int8 out row-major with an f32 scale per (row, 128 columns), optional bf16 "
-  "out; the codes taken over the bf16-rounded product",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGeluMulQuantI8g), NOTUNE,
-  nullptr, nullptr, r4d_rad_gelu_mul_quant_i8g },
 
 { "ar_rmsnorm_quant_i8", "ar_rmsnorm_quant_i8", "quant",
   "the two-rank exact all-reduce and the junction after it -- post-norm of the reduced sum, residual "
@@ -10859,28 +9491,7 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_quant_i8_4rank, nullptr, nullptr,
   nullptr, nullptr },
 
-{ "had_quant_act_i8", "had_quant_act_i8", "quant",
-  "block Hadamard along K then per-row symmetric int8 quantisation; the rotation is what makes "
-  "int8 activations usable at all: unrotated, the per-row absmax is set by a few outlier channels "
-  "and the rest of the row quantises to nearly nothing",
-  "K a multiple of 128; rotation width a power of two dividing the PER-RANK K, so 512 is the "
-  "largest that down_proj's 8704 admits; K*4 bytes must fit LDS; one workgroup per row",
-  "bf16 in, int8 out with an f32 per-row scale that also carries the 1/sqrt(had) normalisation",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cHadQuantActI8), NOTUNE,
-  nullptr, nullptr, r4d_rad_had_quant_act_i8, nullptr, nullptr, nullptr,
-  r4d_shape_had_quant_act_i8 },
 
-{ "rmsnorm_had_quant_i8", "rmsnorm_had_quant_i8", "quant",
-  "residual add, RMS norm, block Hadamard and per-row int8 quantisation in one pass over the row; "
-  "optionally also writes the UNROTATED bf16 norm output for consumers that stay bf16",
-  "K a multiple of 128; rotation width a power of two dividing the per-rank K; K*4 bytes must fit "
-  "LDS; one workgroup per row; residual and out_bf16 may be null",
-  "bf16 in, int8 out with an f32 per-row scale carrying 1/sqrt(had), optional bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cRmsNormHadQuantI8), NOTUNE,
-  nullptr, nullptr, r4d_rad_rmsnorm_had_quant_i8, nullptr, nullptr, nullptr,
-  r4d_shape_rmsnorm_had_quant_i8 },
 
 /* Unvalidated: the DPP row_xmask form of the fused all-reduce (the r4d_xor_lane exchanges in
  * r4d_ar_ln_had_quant_i8.hip) is compile-verified only, not measured or correctness-gated. */
@@ -11056,751 +9667,102 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   r4d_rad_ar_gather_hc_write_scratch, nullptr, nullptr,
   r4d_shape_ar_gather_hc_write, nullptr, r4d_fuse_ar_gather_hc_write },
 
-{ "qk_norm_rope_gate", "qk_norm_rope_gate", "attn",
-  "the gated-attention QKV preamble in one pass: split [q|gate] per head, QK RMS norm over the "
-  "head, partial NeoX RoPE and the gate copy",
-  "head_dim 64, 128 or 256; rotary_dim even and <= head_dim, with rotary_dim/2 a power-of-two "
-  "multiple of head_dim/32 so the RoPE pair is one shuffle; NeoX style; bf16; n_head may be 0, "
-  "which is the K-only form and serves an input with no gate interleaved",
-  "bf16 in and out; the norm output is rounded to bf16 before the rotation, as the unfused "
-  "reference does by storing it",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cQkNormRopeGate), NOTUNE,
-  nullptr, nullptr, r4d_rad_qk_norm_rope_gate, nullptr, nullptr, nullptr,
-  r4d_shape_qk_norm_rope_gate },
 
 /* The prologue and the streamed store in one launch: the mirror for every token, the ring only
  * where the block is resident. The pair's operands, plus the map and the mirror. */
-{ "qk_norm_rope_gate_kv_store_streamed_i8", "qk_norm_rope_gate_kv_store_streamed", "attn",
-  "qk_norm_rope_gate, and kv_store_streamed (host mirror always, resident ring slot too) from the "
-  "same launch",
-  "qk_norm_rope_gate's shapes; cache exactly [slots, kv_heads, block_size, 2*head_dim+4], mirror "
-  "[blocks, the same row pitch], one slot a row; a negative slot stores nothing",
-  "bf16 in and out, int8 mirror and ring (kv_store_i8's bytes), i32 slot mapping and residency map",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cQkNormRopeGateKvStreamedI8), NOTUNE,
-  nullptr, nullptr, r4d_rad_qk_norm_rope_gate_kv_store_streamed, nullptr, nullptr, nullptr,
-  nullptr },
 
 /* The same fold into a bf16 streamed group: the default `--kv-cache-dtype`, where both planes hold
  * the rotated k and v themselves, as kv_store_streamed_bf16 writes them. */
-{ "qk_norm_rope_gate_kv_store_streamed_bf16", "qk_norm_rope_gate_kv_store_streamed", "attn",
-  "qk_norm_rope_gate, and kv_store_streamed (host mirror always, resident ring slot too) from the "
-  "same launch",
-  "qk_norm_rope_gate's shapes; cache exactly [slots, kv_heads, block_size, 2*head_dim], mirror "
-  "[blocks, the same row pitch as bytes], one slot a row; a negative slot stores nothing",
-  "bf16 in and out, bf16 mirror and ring, i32 slot mapping and residency map",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cQkNormRopeGateKvStreamedBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_qk_norm_rope_gate_kv_store_streamed, nullptr, nullptr, nullptr,
-  r4d_shape_qk_norm_rope_gate_kv_store_streamed, nullptr,
-  r4d_fuse_qk_norm_rope_gate_kv_store_streamed },
 
 /* The prologue and the cache store in one launch: a k head's block already holds its token's
  * rotated k one element per lane. Into the int8 cache: K and V as int8 with one f16 scale each
  * per token and head. */
-{ "qk_norm_rope_gate_kv_store_i8", "qk_norm_rope_gate_kv_store", "attn",
-  "qk_norm_rope_gate, and kv_store into an int8 paged cache from the same launch",
-  "qk_norm_rope_gate's shapes; cache exactly [n_blocks, kv_heads, block_size, 2*head_dim+4], one "
-  "slot a row; a negative or out-of-range slot stores nothing",
-  "bf16 in and out, int8 K and V with f16 scales, i32 slot mapping; kv_store_i8's bytes",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cQkNormRopeGateKvI8), NOTUNE,
-  nullptr, nullptr, r4d_rad_qk_norm_rope_gate_kv_store, nullptr, nullptr, nullptr,
-  nullptr },
 
 /* The same fold into a bf16 cache: the store is the two values the pair's kv_store_bf16 copies. */
-{ "qk_norm_rope_gate_kv_store_bf16", "qk_norm_rope_gate_kv_store", "attn",
-  "qk_norm_rope_gate, and kv_store into a bf16 paged cache from the same launch",
-  "qk_norm_rope_gate's shapes; cache exactly [n_blocks, kv_heads, block_size, 2*head_dim] and "
-  "one slot a row; a negative or out-of-range slot stores nothing",
-  "bf16 in and out, bf16 cache, i32 slot mapping",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cQkNormRopeGateKvBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_qk_norm_rope_gate_kv_store, nullptr, nullptr, nullptr,
-  r4d_shape_qk_norm_rope_gate_kv_store, nullptr, r4d_fuse_qk_norm_rope_gate_kv_store },
 
-{ "rope_table_f32", "rope_table", "attn",
-  "the cos/sin plane the fused prologue reads, at each position's own row",
-  "rot even and >= 2; the table is [max_ctx, rot] and only the rows `positions` names are written, "
-  "so a row nothing addresses keeps whatever it held; a negative position writes nothing",
-  "f32 or bf16 table, i32 or i64 positions; the angles are rope_bf16's exactly",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cRopeTable), NOTUNE,
-  nullptr, nullptr, r4d_rad_rope_table, nullptr, nullptr, nullptr,
-  r4d_shape_rope_table },
 
-{ "gated_had_quant_i8", "gated_had_quant_i8", "quant",
-  "an elementwise gated product, block Hadamard and per-row int8 quantisation in one pass; mode 0 "
-  "is silu(a)*b for down_proj's input and mode 1 is sigmoid(a)*b for o_proj's",
-  "K a multiple of 128; rotation width a power of two dividing the per-rank K; K*4 bytes must fit "
-  "LDS; strides in elements, 0 means tight",
-  "bf16 in, int8 out with an f32 per-row scale carrying 1/sqrt(had)",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGatedHadQuantI8), NOTUNE,
-  nullptr, nullptr, r4d_rad_gated_had_quant_i8, nullptr, nullptr, nullptr,
-  r4d_shape_gated_had_quant_i8 },
 
-{ "gdn_gated_norm_had_quant_i8", "gdn_gated_norm_had_quant_i8", "quant",
-  "the GDN gated RMS norm over 128-wide heads, then a block Hadamard and per-row int8 "
-  "quantisation over the flattened row -- out_proj's input on a linear-attention layer",
-  "head 128; K a multiple of 128 and of the rotation width; the RMS is per HEAD while the rotation "
-  "and the int8 scale are per TOKEN, so the reduction is segmented over 128/VPL lanes",
-  "bf16 x and z, f32 norm weight, int8 out with an f32 per-row scale carrying 1/sqrt(had)",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGdnGatedNormHadQuantI8), NOTUNE,
-  nullptr, nullptr, r4d_rad_gdn_gated_norm_hq_i8, nullptr, nullptr, nullptr,
-  r4d_shape_gdn_gated_norm_had_quant_i8 },
 
-{ "dflash_conv_t2_g16_bf16", "dflash_conv", "dflash",
-  "DFlash2 grouped dynamic depthwise conv: coefficient add, both taps and the block-position mask "
-  "in one pass",
-  "taps 2, group_size 16, hidden_size divisible by group_size*8, block_size a power of two; delta "
-  "is a slice of the [T, 2, taps, NG] projection so its row pitch is 2*taps*NG; out must not alias x",
-  "bf16 x / delta / base / out, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cDflashConv), NOTUNE,
-  nullptr, nullptr, r4d_rad_dflash_conv, nullptr, nullptr, nullptr,
-  r4d_shape_dflash_conv },
 
-{ "dflash_markov_greedy_bf16", "dflash_markov_greedy", "dflash",
-  "Full-vocabulary DSpark Markov bias and serial greedy argmax; dependent positions each follow "
-  "a complete scan of the draft-head vocabulary",
-  "steps >= 1, rank a multiple of 32 and <= 512, 64 vocabulary ids per scratch tile",
-  "bf16 logits and codebooks, i32 anchor, f32/i32 tile winners, i32 tokens out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cDflashMarkov), NOTUNE,
-  nullptr, nullptr, r4d_rad_dflash_markov_greedy, nullptr, nullptr, nullptr,
-  r4d_shape_dflash_markov },
 
-{ "dflash_markov_greedy_f32", "dflash_markov_greedy_f32", "dflash",
-  "Full-vocabulary DSpark greedy walk with F32 base logits",
-  "steps >= 1, rank a multiple of 32 and <= 512, 64 vocabulary ids per scratch tile",
-  "f32 logits, bf16 codebooks, i32 anchor, f32/i32 tile winners, i32 tokens out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cDflashMarkov), NOTUNE,
-  nullptr, nullptr, r4d_rad_dflash_markov_greedy_f32, nullptr, nullptr, nullptr,
-  r4d_shape_dflash_markov_f32 },
 
-{ "dflash_select_bf16", "dflash_select", "dflash",
-  "DFlash2 candidate selector: the low-rank edge scores and the greedy walk over them, one "
-  "workgroup a sequence and no launch between steps",
-  "top_k <= 32 and rank a multiple of 32 and <= 512, both being LDS extents; cand/unary/hp are "
-  "read at row s*steps+l, so the three planes share one row numbering",
-  "i32 candidate ids, f32 unary logits, bf16 hp and both codebooks, i32 tokens out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cDflashSelect), NOTUNE,
-  nullptr, nullptr, r4d_rad_dflash_select, nullptr, nullptr, nullptr,
-  r4d_shape_dflash_select },
 
-{ "dflash_tree_bf16", "dflash_tree", "dflash",
-  "DFlash2's candidate lattice grown best-first into a tree (rad_drafter_tree): the selector's "
-  "edge scores for each taken node's children, one workgroup a sequence",
-  "top_k <= 32, rank a multiple of 32 and <= 512, steps and nodes <= 63: the frontier and the "
-  "node table are LDS extents",
-  "i32 candidate ids, f32 unary logits, bf16 hp and both codebooks, i32 tokens and parents out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cDflashTree), NOTUNE,
-  nullptr, nullptr, r4d_rad_dflash_tree, nullptr, nullptr, nullptr, nullptr },
 
 /* pair_argmax, the sandwich-norm joins and expert_scale. The joins and expert_scale have no
  * opd_shape: libref has no row for them, and tests/r4d_emu holds their source to the replaced chain
  * bit for bit on the host. pair_argmax is described as libref describes it. */
 /* LiLiCorr's correlator: a few microseconds of a draft step each (r4d_lili.hip). */
-{ "lili_cand_bf16", "lili_cand", "draft",
-  "LiLiCorr candidates: the ranks' logprob rows merged, five rank features through layernorm, "
-  "the up projection and silu, and the lattice rows' additive part",
-  "k <= 64, world <= 16; one workgroup a draft position",
-  "f32 stats, layernorm and up projection; bf16 activations, slot and rank tables; i32 cand",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cLiliCand), NOTUNE,
-  nullptr, nullptr, r4d_rad_lili_cand, nullptr, nullptr, nullptr,
-  r4d_shape_lili_cand },
-{ "lili_attn_bf16", "lili_attn", "draft",
-  "LiLiCorr lattice attention with learned slot biases, no mask",
-  "steps * k <= 64, head_dim <= 128; one workgroup a (sequence, head)",
-  "bf16 qkv and out, f32 biases",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cLiliAttn), NOTUNE,
-  nullptr, nullptr, r4d_rad_lili_attn, nullptr, nullptr, nullptr,
-  r4d_shape_lili_attn },
-{ "lili_factor_bf16", "lili_factor", "draft",
-  "LiLiCorr factor input [h | a | h * a]",
-  "any M and n; one workgroup a row",
-  "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cLiliFactor), NOTUNE,
-  nullptr, nullptr, r4d_rad_lili_factor, nullptr, nullptr, nullptr,
-  r4d_shape_lili_factor },
-{ "lili_walk_bf16", "lili_walk", "draft",
-  "LiLiCorr normalised edge scores and their greedy walk",
-  "k <= 64, steps * k * k <= 512; one workgroup a sequence",
-  "bf16 edges and anchor, i32 cand and tokens, f32 scores",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cLiliWalk), NOTUNE,
-  nullptr, nullptr, r4d_rad_lili_walk, nullptr, nullptr, nullptr,
-  r4d_shape_lili_walk },
 
-{ "pair_argmax_f32", "pair_argmax", "select",
-  "the top-1 of a row of (id, value) pairs, ties to the lower id, negative ids skipped",
-  "any M and n; one wave a row; the outputs one element a row at their own pitch",
-  "f32 pairs (int32 id bits, f32 value), i32 idx, f32 val",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cPairArgmax), NOTUNE,
-  nullptr, nullptr, r4d_rad_pair_argmax_f32, nullptr, nullptr, nullptr,
-  r4d_shape_pair_argmax },
 
-{ "norm_add_norm_bf16", "norm_add_norm", "norm",
-  "post-norm, residual add, next pre-norm: one block a row, rounding where the chain rounds",
-  "n <= 6144, any M, row pitches honoured",
-  "bf16 activations, f32 gains",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cNormJoin), NOTUNE,
-  nullptr, nullptr, r4d_rad_norm_add_norm_bf16 },
 
-{ "norm_add_norm_route_bf16", "norm_add_norm_route", "norm",
-  "norm_add_norm, and the routed arm's router input and fp8 expert input from the same norm",
-  "n <= 6144 in whole 128-column groups, any M, row pitches honoured",
-  "bf16 activations, f32 gains; E4M3 codes with an f32 scale a 128 columns",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cNormJoinRoute), NOTUNE,
-  nullptr, nullptr, r4d_rad_norm_add_norm_route_bf16 },
-{ "norm_add_norm_route_i8g_bf16", "norm_add_norm_route_i8g", "norm",
-  "norm_add_norm, and the routed arm's router input and rotated int8 expert input from the same "
-  "norm",
-  "n <= 6144 in whole 128-column groups, any M, row pitches honoured",
-  "bf16 activations, f32 gains; int8 codes in the 128-wide Hadamard domain with an f32 scale a "
-  "128 columns",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cNormJoinRoute), NOTUNE,
-  nullptr, nullptr, r4d_rad_norm_add_norm_route_i8g_bf16 },
 
-{ "join_add_scale_bf16", "join_add_scale", "norm",
-  "two arms' post-norms, sum, norm, residual add, layer scalar: one block a row",
-  "n <= 6144, any M, row pitches honoured",
-  "bf16 activations, f32 gains, bf16 scalar",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cNormJoin), NOTUNE,
-  nullptr, nullptr, r4d_rad_join_add_scale_bf16 },
 
-{ "expert_scale_bf16", "expert_scale", "moe",
-  "routing weight times its expert's scale, in place: one thread an element",
-  "any M, top_k <= 64, row pitches honoured",
-  "i32 ids, bf16 table and weights",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cExpertScale), NOTUNE,
-  nullptr, nullptr, r4d_rad_expert_scale_bf16 },
 
 /* Runtime LoRA, the scalar f32 rows (r4d_lora_bf16.hip). No opd_shape: libref describes both ops,
  * so rad-kbench draws the same operands for this row as for the oracle (`slot` in [0, S], S a base
  * row). Not concurrent (rad_kernel_concurrent below). Below the tiled rows, which serve every dtype
  * but f16/f32 activations (R4D_PRIO_LORA_TILED). */
-{ "lora_shrink_scalar", "lora_shrink", "gemm",
-  "t = x A[slot]^T per row, base rows untouched: one block a row, one wave a column, the k of a "
-  "lane in order and a fixed xor butterfly across the wave",
-  "any M and K, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of a, a_scale and t "
-  "honoured",
-  "bf16 / f16 / f32 a, or fp8_e4m3 / fp8_e5m2 / i8 a with its f32 scale stream; bf16 lora_a; "
-  "i32 slot; f32 t",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_LORA_SCALAR,
-  ROW(cLoraShrink), NOTUNE,
-  nullptr, nullptr, r4d_rad_lora_shrink },
-{ "lora_expand_scalar", "lora_expand", "gemm",
-  "y += scale * (t B[slot]^T) per row, base rows neither read nor written: one thread an "
-  "output, j in order",
-  "any M and N, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of t and y honoured",
-  "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_LORA_SCALAR,
-  ROW(cLoraExpand), NOTUNE,
-  nullptr, nullptr, r4d_rad_lora_expand },
 /* Runtime LoRA, the tiled rows. The grid is row tiles, a tile of base rows leaves on one ballot,
  * and a mixed tile runs one pass per distinct slot; shrink's summation order is fixed by K and R
  * (sh_plan), and expand computes the scalar row's bytes. The shrink split keeps its partials in the
  * op's scratch (the hook sizes it for the band) and its arrival counters in a block keyed on `t`. */
-{ "lora_shrink_wmma", "lora_shrink", "gemm",
-  "t = x A[slot]^T per row, base rows untouched: WMMA bf16 over 16-row x 16-j tiles, K in 32-wide "
-  "steps over 4 waves and a K split fixed by K and R, one pass a distinct slot of a tile",
-  "any M and K, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of a and t honoured, "
-  "16-byte loads where the rows are aligned",
-  "bf16 a; bf16 lora_a; i32 slot; f32 t",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_LORA_TILED,
-  ROW(cLoraShrinkWmma), NOTUNE,
-  nullptr, nullptr, r4d_rad_lora_shrink_wmma, r4d_rad_lora_shrink_wmma_scratch },
-{ "lora_shrink_wmma_q", "lora_shrink", "gemm",
-  "lora_shrink_wmma over fp8 / i8 codes: each code is exact in bf16, and each 32-wide step's "
-  "partial is scaled by its group's f32 scale",
-  "any M and K, a scale group that is a multiple of 32 (or one group across K), 1 <= R <= 65536, "
-  "1 <= S <= 2^20; strides of a, a_scale and t honoured",
-  "fp8_e4m3 / fp8_e5m2 / i8 a with its f32 scale stream; bf16 lora_a; i32 slot; f32 t",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_LORA_TILED,
-  ROW(cLoraShrinkWmmaQ), NOTUNE,
-  nullptr, nullptr, r4d_rad_lora_shrink_wmma, r4d_rad_lora_shrink_wmma_scratch },
-{ "lora_expand_tiled", "lora_expand", "gemm",
-  "y += scale * (t B[slot]^T) per row, base rows neither read nor written: 32-row x 128-column "
-  "tiles, B[slot]'s slab staged in LDS once a tile, the scalar row's j-ascending order an output",
-  "any M and N, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of t and y honoured",
-  "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_LORA_TILED,
-  ROW(cLoraExpand), NOTUNE,
-  nullptr, nullptr, r4d_rad_lora_expand_tiled },
 /* The generators' expand (lora_expand_mm): the same delta on the WMMA, for passes of many rows of
  * one adapter, where the exact row's scalar sum is most of the adapter's cost. */
-{ "lora_expand_mm_wmma", "lora_expand_mm", "gemm",
-  "y += scale * (bf16(t) B[slot]^T) per row, base rows neither read nor written: WMMA bf16 over "
-  "64-row x 64-column tiles, four waves of 2 x 2 16 x 16 tiles, one pass a distinct slot of a tile",
-  "any M and N, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of t and y honoured, "
-  "16-byte pool loads where B's rows are aligned",
-  "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_LORA_TILED,
-  ROW(cLoraExpand), NOTUNE,
-  nullptr, nullptr, r4d_rad_lora_expand_mm },
-{ "attn_prefix_self_h128_bf16", "attn_prefix_self", "attn",
-  "attention over a paged prefix and the pass's own rows, causal over the own rows or not",
-  "head_dim 128, 1/2/4/8 query heads a KV head, a flat grid over the sequences' query blocks; "
-  "the int8 Q.K form (k_i8 / k_scale) at 1 only; the fp8 P.V form (v_scale) at 1 without a "
-  "prefix",
-  "bf16 q/k/v/out and cache, bf16 operands, fp32 accumulate; or i8 Q.K codes, i32 accumulate; "
-  "or E4M3 V codes and P, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cAttnPrefixSelf), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefix_self },
 
-{ "attn_dense_h128_bf16", "attn_dense", "attn",
-  "dense varlen attention over cu_seqlens, causal or bidirectional",
-  "head_dim 128, 1/2/4/8 query heads a KV head",
-  "bf16 query / key / value / out, bf16 operands, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cAttnDenseH128), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_dense_h128 },
 
-{ "attn_cross_h128_bf16", "attn_cross", "attn",
-  "dense varlen attention with the keys bounded apart from the queries (cross attention)",
-  "head_dim 128, 1/2/4/8 query heads a KV head; attn_dense_h128's kernel",
-  "bf16 query / key / value / out, bf16 operands, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cAttnDenseH128), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_cross },
 
-{ "attn_cross_h64_bf16", "attn_cross", "attn",
-  "dense varlen attention with the keys bounded apart from the queries (cross attention)",
-  "head_dim 64, 1/2/4/8 query heads a KV head; attn_dense_h128's kernel at 64",
-  "bf16 query / key / value / out, bf16 operands, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cAttnCrossH64), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_cross },
 
-{ "attn_na3d_h64", "attn_na3d", "attn",
-  "3-D neighborhood attention: a thread a (query, head), the window's keys streamed through the "
-  "caches, libref's two passes",
-  "head_dim 64, any window, row pitches honoured", "bf16 or f32 q / k / v / out, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cAttnNa3d), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_na3d },
 
-{ "attn_dense_h384_bf16", "attn_dense", "attn",
-  "one 384-wide head over every row of a segment: an image encoder's mid-block attention",
-  "head_dim 384 split across eight waves, 16 queries a workgroup",
-  "bf16 query / key / value / out, bf16 operands, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cAttnDenseH384), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_dense_wide },
 
-{ "attn_dense_h512_bf16", "attn_dense", "attn",
-  "one 512-wide head over every row of a segment: an image encoder's mid-block attention",
-  "head_dim 512 split across eight waves, 16 queries a workgroup",
-  "bf16 query / key / value / out, bf16 operands, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cAttnDenseH512), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_dense_wide },
 
-{ "attn_dense_h768_bf16", "attn_dense", "attn",
-  "one 768-wide head over every row of a segment: an image encoder's mid-block attention",
-  "head_dim 768 split across eight waves, 16 queries a workgroup",
-  "bf16 query / key / value / out, bf16 operands, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cAttnDenseH768), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_dense_wide },
 
-{ "attn_dense_h1152_bf16", "attn_dense", "attn",
-  "one 1152-wide head over every row of a segment: an image decoder's mid-block attention",
-  "head_dim 1152 split across eight waves, 16 queries a workgroup",
-  "bf16 query / key / value / out, bf16 operands, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cAttnDenseH1152), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_dense_wide },
 
-{ "ln_mod_had_quant_i8g_bf16", "ln_mod_had_quant_i8g", "norm",
-  "gate_add, ln_mod and had_quant_act_i8g in one pass: a workgroup a row",
-  "any M, n a multiple of the group up to 8192, group 128 or 256",
-  "bf16 in, rotated int8 codes with f32 scales out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cLnModHq), NOTUNE,
-  nullptr, nullptr, r4d_rad_ln_mod_had_quant_i8g },
-{ "ln_mod_bf16", "ln_mod", "norm",
-  "gainless layer norm times (1 + a sequence's scale row): a workgroup a row",
-  "any M, row pitches honoured",
-  "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenRows8), NOTUNE,
-  nullptr, nullptr, r4d_rad_ln_mod },
 
-{ "table_add_bf16", "table_add", "elem",
-  "a shared modulation row plus each block's learned table row, every block in one launch",
-  "any M, row pitches honoured; n a multiple of 8",
-  "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenRows8), NOTUNE,
-  nullptr, nullptr, r4d_rad_table_add },
 
-{ "chan_stats_bf16", "chan_stats", "elem",
-  "a VAE latent through its per-channel statistics (running mean and variance, or mean and std)",
-  "any M, row pitches honoured; n a multiple of 8",
-  "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenRows8), NOTUNE,
-  nullptr, nullptr, r4d_rad_chan_stats },
 
-{ "chan_stats_f32", "chan_stats", "elem",
-  "a latent kept in f32 through its VAE's per-channel statistics",
-  "any M, row pitches honoured",
-  "f32 x and y, bf16 or f32 statistics, every step rounded to f32",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cF32Row), NOTUNE,
-  nullptr, nullptr, r4d_rad_chan_stats },
 
-{ "mix_rows_bf16", "mix_rows", "elem",
-  "a learned weighted sum of k consecutive rows (a Linear(k, 1) over a stacked axis)",
-  "any M, row pitches honoured; n a multiple of 8",
-  "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenRows8), NOTUNE,
-  nullptr, nullptr, r4d_rad_mix_rows },
 
-{ "gate_add_bf16", "gate_add", "elem",
-  "x += tanh(gate row) * y, the reference's three roundings; with `act` none the gate as it is",
-  "any M, row pitches honoured",
-  "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenRows8), NOTUNE,
-  nullptr, nullptr, r4d_rad_gate_add },
 
-{ "timestep_embed_bf16", "timestep_embed", "elem",
-  "sinusoidal timestep embedding, f32 angles",
-  "any M, row pitches honoured",
-  "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenTimestep), NOTUNE,
-  nullptr, nullptr, r4d_rad_timestep_embed },
 
-{ "timestep_embed_f32", "timestep_embed", "elem",
-  "sinusoidal timestep embedding into f32 rows (a timestep MLP kept in f32)",
-  "any M, row pitches honoured",
-  "f32 t and out, f32 angles",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenTimestepF32), NOTUNE,
-  nullptr, nullptr, r4d_rad_timestep_embed },
 
-{ "gather_rows2_bf16", "gather_rows2", "elem",
-  "rows from two sources by a signed index",
-  "any M, row pitches honoured",
-  "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenRows8), NOTUNE,
-  nullptr, nullptr, r4d_rad_gather_rows2 },
 
-{ "lane_gather_w32", "lane_gather", "elem",
-  "each entry's rows out of its lane",
-  "any M, row pitches honoured",
-  "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenLanes), NOTUNE,
-  nullptr, nullptr, r4d_rad_lane_gather },
 
-{ "lane_store_w32", "lane_store", "elem",
-  "one source's rows into several lanes",
-  "any M, row pitches honoured",
-  "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenLanes), NOTUNE,
-  nullptr, nullptr, r4d_rad_lane_store },
 
-{ "randn_lanes_bf16", "randn_lanes", "elem",
-  "a lane's rows from its seed's Philox normal stream",
-  "any M, row pitches honoured",
-  "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_randn_lanes },
 
-{ "randn_lanes_f32", "randn_lanes", "elem",
-  "a lane's rows from its seed's Philox normal stream, kept in f32 (a sampler's f32 latents)",
-  "any M, row pitches honoured",
-  "f32",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cF32Row), NOTUNE,
-  nullptr, nullptr, r4d_rad_randn_lanes },
 
-{ "flow_euler_bf16", "flow_euler", "elem",
-  "a flow-matching Euler step with guidance, preview and repaint",
-  "any M, row pitches honoured",
-  "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_flow_euler },
 
-{ "kd_input_bf16", "kd_input", "elem",
-  "a k-diffusion sampler's model input: a first step's noise into the f32 lane, c_in x out",
-  "any M, row pitches honoured; a thread an element of an entry",
-  "f32 lanes, bf16 y",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_kd_input },
 
-{ "kd_step_bf16", "kd_step", "elem",
-  "a k-diffusion sampler step with guidance and preview: Euler, Euler ancestral or DPM++ 2M",
-  "any M, row pitches honoured; a thread an element of an entry",
-  "bf16 model output, f32 lanes, history and preview, f32 arithmetic",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_kd_step },
 
-{ "chan_affine_bf16", "chan_affine", "elem",
-  "a per-channel affine from parameter lists; `round` 0 keeps the lists and arithmetic f32",
-  "any M, row pitches honoured",
-  "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenAffine), NOTUNE,
-  nullptr, nullptr, r4d_rad_chan_affine },
 
-{ "chan_affine_f32", "chan_affine", "elem",
-  "a per-channel affine from parameter lists over f32 rows (an f32 latent denormalised)",
-  "any M, row pitches honoured",
-  "f32",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenAffineF32), NOTUNE,
-  nullptr, nullptr, r4d_rad_chan_affine },
 
-{ "l2norm_chan_bf16", "l2norm_chan", "norm",
-  "unit-L2 channel norm, scaled, optional silu: a wave a pixel",
-  "any M, row pitches honoured",
-  "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenRows8), NOTUNE,
-  nullptr, nullptr, r4d_rad_l2norm_chan },
 
-{ "d2s_add_bf16", "d2s_add", "elem",
-  "an upsampling shortcut added in",
-  "any M, row pitches honoured",
-  "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_d2s_add },
 
-{ "s2d_avg_add_bf16", "s2d_avg_add", "elem",
-  "a downsampling shortcut added in",
-  "any M, row pitches honoured",
-  "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_s2d_avg_add },
 
-{ "to_rgba8_bf16", "to_rgba8", "elem",
-  "decoded pixels to bytes",
-  "any M, row pitches honoured",
-  "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_to_rgba8 },
 
-{ "gelu_tanh_bf16", "gelu_tanh", "elem",
-  "tanh gelu",
-  "any M, row pitches honoured",
-  "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenRows8), NOTUNE,
-  nullptr, nullptr, r4d_rad_gelu_tanh },
 
-{ "gelu_quick_bf16", "gelu_quick", "elem",
-  "CLIP's quick_gelu, libref's three roundings",
-  "any M and n, row pitches honoured",
-  "bf16 or f32 in and out (one dtype), f32 arithmetic",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGeluQuick), NOTUNE,
-  nullptr, nullptr, r4d_rad_gelu_quick },
 
-{ "scatter_add_rows_bf16", "scatter_add_rows", "elem",
-  "x[idx[i]] += v[i]",
-  "any M, row pitches honoured",
-  "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenRows8), NOTUNE,
-  nullptr, nullptr, r4d_rad_scatter_add_rows },
 
-{ "conv2d_nhwc_bf16", "conv2d_nhwc", "conv",
-  "an image convolution as an implicit GEMM over (tap, cin), the weight stored tap-major",
-  "128 pixels x 64 or 128 output channels a block, 64 K a stage; cin % 8 != 0 takes a direct kernel",
-  "bf16 image, weight and bias, fp32 accumulate, one rounding",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_conv2d_nhwc, nullptr, r4d_rad_layout_conv_tap, r4d_rad_relayout_conv_tap,
-  nullptr, r4d_rad_unrelayout_conv_tap },
 
-{ "im2col_nhwc_bf16", "im2col_nhwc", "elem",
-  "a convolution's receptive fields as GEMM rows in the weight's (cin, kh, kw) order: 32 output "
-  "pixels by 64 channels a block, the input rows staged in LDS, coalesced loads and stores",
-  "k <= 7, stride and up 1 or 2; x rows at their own pitch; y exactly Ho * Wo rows at its pitch",
-  "bf16 in and out, copied bit for bit",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_im2col_nhwc },
 
 /* -------------------------------------------------------------------------- audio generation */
-{ "conv1d_bf16", "conv1d", "conv",
-  "a 1-D convolution over sequences as an implicit GEMM over (tap, cin), the weight tap-major",
-  "128 rows x 64 or 128 output channels a block, 64 K a stage; cin % 8 != 0 or cout < 16 takes a "
-  "direct kernel",
-  "bf16 rows, weight, bias and residual, fp32 accumulate, one rounding; act none, tanh or clamp",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_conv1d, nullptr, r4d_rad_layout_conv1d_tap,
-  r4d_rad_relayout_conv1d_tap, nullptr, r4d_rad_unrelayout_conv1d_tap },
 
-{ "conv1d_f32", "conv1d", "conv",
-  "a 1-D convolution over sequences in f32 (a vocoder kept in f32): an implicit GEMM over "
-  "(tap, cin) on the f32 FMA tile, the weight tap-major",
-  "128 rows x 128, 64 or 32 output channels a block, 16 K a slab; fewer than 16 output channels "
-  "take a direct kernel; `res` may be the output itself",
-  "f32 rows, weight, bias and residual, f32 accumulate; act none, tanh or clamp",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cF32Row), NOTUNE,
-  nullptr, nullptr, r4d_rad_conv1d_f32, nullptr, r4d_rad_layout_conv1d_tap_f32,
-  r4d_rad_relayout_conv1d_tap_f32, nullptr, r4d_rad_unrelayout_conv1d_tap_f32 },
 
-{ "conv_t1d_bf16", "conv_t1d", "conv",
-  "a transposed 1-D convolution as one implicit GEMM a phase over its one or two taps, the "
-  "weight phase-major",
-  "128 input rows x 64 or 128 output channels a block, a grid slice a phase; cin % 8 == 0",
-  "bf16 rows, weight and bias, fp32 accumulate, one rounding",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_conv_t1d, nullptr, r4d_rad_layout_convt_phase,
-  r4d_rad_relayout_convt_phase, nullptr, r4d_rad_unrelayout_convt_phase },
 
-{ "conv_t1d_f32", "conv_t1d", "conv",
-  "a transposed 1-D convolution in f32 as one implicit GEMM a phase over ceil(k / stride) taps, "
-  "the weight phase-major with the taps past k zero",
-  "any k of at least a stride and any padding; 128 input rows x 128, 64 or 32 output channels a "
-  "block, a grid slice a phase",
-  "f32 rows, weight and bias, f32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cF32Row), NOTUNE,
-  nullptr, nullptr, r4d_rad_conv_t1d_f32, nullptr, r4d_rad_layout_convt_phase_f32,
-  r4d_rad_relayout_convt_phase_f32, nullptr, r4d_rad_unrelayout_convt_phase_f32 },
 
-{ "snake_bf16", "snake", "elem",
-  "the snake activation per channel", "any M, row pitches honoured", "bf16 rows, f32 alpha",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_snake },
 
-{ "cfg_topk_sample", "cfg_topk_sample", "sample",
-  "a guided top-k pick a lane: radix selects for the conditional and the guided thresholds, ties "
-  "to the lower index, inverse CDF over the kept entries",
-  "a workgroup a lane, k <= 256, rep 1 or 2", "f32 or bf16 logits, i32 picks",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cAudioAny), NOTUNE,
-  nullptr, nullptr, r4d_rad_cfg_topk_sample },
 
-{ "rvq_embed_bf16", "rvq_embed", "elem",
-  "a frame's embedding from its residual codes", "a workgroup a row", "bf16 tables and rows",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_rvq_embed },
 
-{ "vq_encode", "vq_encode", "elem",
-  "a residual quantiser's step: the nearest code by cosine", "a workgroup a row, dim <= 32",
-  "bf16 or f32 rows and weights, f32 arithmetic, the row rounded once",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cVqEncode), NOTUNE,
-   nullptr, nullptr, r4d_rad_vq_encode },
-{ "vq_euclidean_f32", "vq_euclidean", "elem",
-  "nearest Euclidean centroid", "one workgroup a row", "f32 rows and centroids, i32 codes",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cF32Row), NOTUNE,
-  nullptr, nullptr, r4d_rad_vq_euclidean, nullptr, nullptr, nullptr, r4d_shape_vq_euclidean },
-{ "elu_f32", "elu", "elem",
-  "ELU, alpha 1", "row pitches honoured", "f32 rows",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cF32Row), NOTUNE,
-  nullptr, nullptr, r4d_rad_elu, nullptr, nullptr, nullptr, r4d_shape_unary },
 
-{ "frame_mix_store_bf16", "frame_mix_store", "elem",
-  "a frame's conditioning row into its lane", "a workgroup a lane, L <= 16",
-  "bf16 planes and rows, f32 logits and scale",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_frame_mix_store },
 
-{ "end_status", "end_status", "elem",
-  "a frame's status from its first pick", "a thread a lane", "i32",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  nullptr, 0, NOTUNE,
-  nullptr, nullptr, r4d_rad_end_status },
 
-{ "ras_pick", "ras_pick", "elem",
-  "a repetition-aware choice between two draws a lane", "a thread a lane", "i32",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  nullptr, 0, NOTUNE,
-  nullptr, nullptr, r4d_rad_ras_pick },
 
-{ "frame_store", "frame_store", "elem",
-  "a frame's codes into its lane's history", "a thread a (lane, code); dst contiguous", "i32",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  nullptr, 0, NOTUNE,
-  nullptr, nullptr, r4d_rad_frame_store },
 
-{ "resample_nearest_bf16", "resample_nearest", "elem",
-  "rows resampled nearest-neighbour", "a workgroup an output row", "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_resample_nearest },
 
-{ "fourier_embed_bf16", "fourier_embed", "elem",
-  "random Fourier features of a time", "a workgroup a row", "f32 time and w, bf16 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_fourier_embed },
 
-{ "win_input_bf16", "win_input", "elem",
-  "a denoiser's input rows from the window states", "a workgroup a row", "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_win_input },
 
-{ "win_prep_bf16", "win_prep", "elem",
-  "a window step's noise and overlap binding", "a grid slice an entry", "bf16 states, f32 t",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_win_prep },
 
-{ "win_finish_bf16", "win_finish", "elem",
-  "a window's end and the overlap it hands on", "two kernels: the hand-on, then the join",
-  "bf16 states",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_win_finish },
 
-{ "chan_split_bf16", "chan_split", "elem",
-  "channel groups to sequences", "any M, row pitches honoured", "bf16",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenBf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_chan_split },
 
-{ "interleave2_bf16", "interleave2", "elem",
-  "two streams interleaved into stereo samples", "contiguous", "bf16 or f32 in, f32 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cAudioAny), NOTUNE,
-  nullptr, nullptr, r4d_rad_interleave2 },
 
 { "iota", "iota", "elem",
   "an arithmetic index sequence", "contiguous i32", "i32",
@@ -11814,27 +9776,8 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   nullptr, 0, NOTUNE,
   nullptr, nullptr, r4d_rad_sub_i32 },
 
-{ "cu_repeat", "cu_repeat", "elem",
-  "bounds of equal sequences from a device length", "contiguous i32", "i32",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  nullptr, 0, NOTUNE,
-  nullptr, nullptr, r4d_rad_cu_repeat },
 
-{ "int_affine", "int_affine", "elem",
-  "integers derived from device geometry: one wave, the lists by value", "up to 16 values",
-  "i32",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  nullptr, 0, NOTUNE,
-  nullptr, nullptr, r4d_rad_int_affine },
 
-{ "attn_dense_small_h256_bf16", "attn_dense", "attn",
-  "dense attention over short sequences, causal or not: a depth decoder's frame positions",
-  "head_dim 256, one query head a key head, sequences of at most 32 rows, a workgroup a (sequence, "
-  "head) with its keys and values in LDS",
-  "bf16 query / key / value / out, fp32 scores and accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cAttnDenseSmallH256), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_dense_small_h256 },
 
 { "quant_cols_fp8_bf16", "quant_cols_fp8", "quant",
   "E4M3 codes with one scale per column over every row: two passes, column maxima over 32 row "
@@ -11845,277 +9788,48 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   ROW(cQuantCols), NOTUNE,
   nullptr, nullptr, r4d_rad_quant_cols_fp8, r4d_rad_quant_cols_fp8_scratch },
 
-{ "vsa_select_h128_bf16", "vsa_select", "attn",
-  "video sparse attention's tile selection: f32 tile means of q, k (and v), f32 tile scores, the "
-  "top k video tiles of each video query tile ascending, and the coarse softmax over the tiles "
-  "times the v means",
-  "head_dim 128, 4 x 4 x 4 tiles, at most 3072 tiles; the k and v means of a group of heads in "
-  "scratch, eight (four above 1536 tiles) query tiles a workgroup",
-  "bf16 q / k / v / coarse, i32 segs / geom / sel; f32 means, scores and softmax",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cVsa), NOTUNE,
-  nullptr, nullptr, r4d_rad_vsa_select, r4d_rad_vsa_select_scratch },
 
-{ "attn_vsa_h128_bf16", "attn_vsa", "attn",
-  "block-sparse attention over the selected 64-row tiles, with the gated coarse term",
-  "head_dim 128, 4 x 4 x 4 tiles, a workgroup two query tiles of one head walking the merge of "
-  "their key tiles, each tile's rows computed from the geometry; the int8 Q.K form (k_i8 / "
-  "k_scale)",
-  "bf16 q / k / v / coarse / gate / out, i32 segs / geom / sel; bf16 operands, fp32 accumulate; "
-  "or i8 Q.K codes, i32 accumulate; or E4M3 V codes and P, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cVsa), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_vsa },
 
-{ "rms_mod_bf16", "rms_mod", "norm",
-  "gated residual and modulated RMS norm in one pass: a workgroup a row",
-  "n % 8 == 0, n <= 8192; s a column slice at its own pitch",
-  "bf16 rows, gain and table, fp32 sum of squares",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cRmsMod), NOTUNE,
-  nullptr, nullptr, r4d_rad_rms_mod },
 
-{ "rms_mod_quant_i8_bf16", "rms_mod_quant_i8", "norm",
-  "gated residual, modulated RMS norm and quant_act_i8g in one pass: a workgroup a row",
-  "n % 128 == 0, n <= 8192, group 128; s a column slice at its own pitch",
-  "bf16 rows, gain and table, int8 codes and f32 scales",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cRmsModQ), NOTUNE,
-  nullptr, nullptr, r4d_rad_rms_mod_quant_i8 },
 
-{ "rms_mod_had_quant_i8g_bf16", "rms_mod_had_quant_i8g", "norm",
-  "gated residual, modulated RMS norm and had_quant_act_i8g in one pass: a workgroup a row",
-  "n a multiple of the group up to 8192, group 128 or 256; s a column slice at its own pitch",
-  "bf16 rows, gain and table, rotated int8 codes and f32 scales",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cRmsModHq), NOTUNE,
-  nullptr, nullptr, r4d_rad_rms_mod_had_quant_i8g },
 
-{ "flow_x0_step_f32", "flow_x0_step", "elem",
-  "a sampler step toward the clean estimate", "any M, row pitches honoured",
-  "f32 state, f32 or bf16 velocity",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenF32), NOTUNE,
-  nullptr, nullptr, r4d_rad_flow_x0_step },
 
-{ "flow_res_multistep_f32", "flow_res_multistep", "elem",
-  "a second-order sampler step on the clean estimate", "any M, row pitches honoured",
-  "f32 state and estimate history, f32 or bf16 velocity",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenF32), NOTUNE,
-  nullptr, nullptr, r4d_rad_flow_res_multistep },
 
-{ "patch_unfold_f32", "patch_unfold", "elem",
-  "patch rows to denormalised voxel rows, the geometry read on the device",
-  "C <= 64, row pitches honoured", "f32",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cPatchUnfold), NOTUNE,
-  nullptr, nullptr, r4d_rad_patch_unfold },
 
-{ "vtile_gather", "vtile_gather", "elem",
-  "a video decoder's tiles out of the latent, the tile layout from the device geometry: a "
-  "workgroup a tile row",
-  "row pitches honoured", "bf16 or f32 rows and registers",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenAnyFloat), NOTUNE,
-  nullptr, nullptr, r4d_rad_vtile_gather },
 
-{ "vtile_stitch", "vtile_stitch", "elem",
-  "decoded tiles blended into frames and the chunk overlap: a thread a (pixel, colour) over the "
-  "chunk's frames",
-  "row pitches honoured", "bf16 or f32 tiles and overlap, u8 out",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  nullptr, 0, NOTUNE,
-  nullptr, nullptr, r4d_rad_vtile_stitch },
 
-{ "vtile_plan", "vtile_plan", "elem",
-  "the tiled encoder's per-tile geometry table: a thread a (tile, entry)",
-  "any M; the split reads geom on the device", "i32 table, i32 geom",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  nullptr, 0, NOTUNE,
-  nullptr, nullptr, r4d_rad_vtile_plan },
 
-{ "vtile_crop", "vtile_crop", "elem",
-  "a frame's pixel plane cut into the encode tiles: a thread a tile pixel row",
-  "row pitches honoured", "f32 or bf16 plane and tiles",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  nullptr, 0, NOTUNE,
-  nullptr, nullptr, r4d_rad_vtile_crop },
 
-{ "vtile_join", "vtile_join", "elem",
-  "the encode tiles' moments blended into the latent canvas: a thread a canvas row",
-  "row pitches honoured", "f32 or bf16 moments and canvas",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  nullptr, 0, NOTUNE,
-  nullptr, nullptr, r4d_rad_vtile_join },
 
-{ "grid_pos3", "grid_pos3", "elem",
-  "a video decoder's rotary positions over its tiles", "a [3, M] view at its own pitch", "f32",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  nullptr, 0, NOTUNE,
-  nullptr, nullptr, r4d_rad_grid_pos3 },
 
-{ "snake_aa_f32", "snake_aa", "elem",
-  "the alias-free SnakeBeta: a thread an output, its activations recomputed per output",
-  "k <= 32, row pitches honoured", "f32 rows, filters, alpha and beta",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cSnakeAa), NOTUNE,
-  nullptr, nullptr, r4d_rad_snake_aa },
 
 /* ------------------------------------------------------------------- a video latent upscaler */
-{ "conv3d_ndhwc_bf16", "conv3d_ndhwc", "conv",
-  "a 3 x 3 x 3 video convolution as an implicit GEMM over (tap, cin): the weight stored tap-major "
-  "and read into registers, the voxels' tap neighbours staged through LDS",
-  "128 voxels x 128 output channels a block, 64 K a stage; k = kt = 3, cin % 8 == 0 (a multiple "
-  "of 64 decodes the tap once per cin / 64 stages); row pitches honoured, res may alias y",
-  "bf16 voxels, weight and residual, bf16 or f32 bias, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cConv3d), NOTUNE,
-  nullptr, nullptr, r4d_rad_conv3d_ndhwc, nullptr, r4d_rad_layout_conv3d_tap,
-  r4d_rad_relayout_conv3d_tap, nullptr, r4d_rad_unrelayout_conv3d_tap },
 
-{ "group_norm", "group_norm", "norm",
-  "GroupNorm over all rows in three launches: per-part (count, mean, M2), their merge to mean and "
-  "rstd, then the affine, modulation and SiLU a thread an 8-, 4- or 2-channel chunk",
-  "n % 8 == 0 up to 8192, an even n / groups, groups <= 256, M n / groups < 2^31; row pitches "
-  "honoured, y may alias x",
-  "bf16 or f32 rows, bf16 or f32 gain, bias and modulation, f32 statistics",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGroupNorm), NOTUNE,
-  nullptr, nullptr, r4d_rad_group_norm },
 
-{ "tconv_dw_bf16", "tconv_dw", "conv",
-  "a depthwise convolution along the frames: a thread an 8-channel chunk of a frame position, the "
-  "5-frame window in registers over every frame",
-  "k = 5, n % 8 == 0, row pitches honoured", "bf16 voxels, weight and bias, fp32 accumulate",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cTconvDw), NOTUNE,
-  nullptr, nullptr, r4d_rad_tconv_dw },
 
-{ "resize_bilinear", "resize_bilinear", "elem",
-  "torch's per-frame bilinear resize at a size: a thread an 8-channel chunk of an output voxel",
-  "n % 8 == 0, any sizes, row pitches honoured", "bf16 or f32 voxels, f32 arithmetic",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cResizeBil), NOTUNE,
-  nullptr, nullptr, r4d_rad_resize_bilinear },
 
-{ "patch_fold_f32", "patch_fold", "elem",
-  "voxel rows folded to normalised patch rows, the geometry read on the device",
-  "C <= 64, row pitches honoured", "bf16 or f32 voxels, f32 patch rows",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cPatchFold), NOTUNE,
-  nullptr, nullptr, r4d_rad_patch_fold },
 
-{ "flow_renoise_f32", "flow_renoise", "elem",
-  "a clean latent re-noised to sigma from a fresh normal stream: a thread a value",
-  "any M and n, row pitches honoured", "f32 latent and sigma, u32 seed words",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenF32), NOTUNE,
-  nullptr, nullptr, r4d_rad_flow_renoise },
 
-{ "cond_aug_f32", "cond_aug", "elem",
-  "condition rows blended with fresh noise at the declared aug: a thread a value",
-  "any M and n, row pitches honoured", "f32 rows, u32 seed words",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenF32), NOTUNE,
-  nullptr, nullptr, r4d_rad_cond_aug },
 
-{ "rope_split", "rope_split", "elem",
-  "LTX-2's rotary: a workgroup a (head, 64 rows), the head's ladder in LDS, sincosf a pair",
-  "any M, row pitches honoured; head_dim / 2 dividing 256; up to four axes",
-  "bf16 or f32 x, f32 or i32 positions",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenAnyFloat), NOTUNE,
-  nullptr, nullptr, r4d_rad_rope_split },
 
-{ "head_gate", "head_gate", "elem",
-  "each head times 2 sigmoid of its logit: a thread a value",
-  "any M, row pitches honoured", "bf16 logits, bf16 or f32 x",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenAnyFloat), NOTUNE,
-  nullptr, nullptr, r4d_rad_head_gate },
 
-{ "ltx_guide", "ltx_guide", "elem",
-  "LTX-2's guided step: f64 deviation sums in up to 1024 parts, then the step in place",
-  "any M and n, row pitches honoured", "f32 latent, bf16 or f32 velocities",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenAnyFloat), NOTUNE,
-  nullptr, nullptr, r4d_rad_ltx_guide },
 
-{ "pixel_norm", "pixel_norm", "norm",
-  "an RMS norm as bf16 tensors compute it: a wave a row, its sum of squares a wave reduction",
-  "any M and n, row pitches honoured", "bf16 or f32 x and y",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenAnyFloat), NOTUNE,
-  nullptr, nullptr, r4d_rad_pixel_norm },
 
-{ "d2s3d", "d2s3d", "elem",
-  "depth to space over voxel rows: a thread a value, the volume off the device",
-  "any C and factors, row pitches honoured", "bf16 or f32 x and y, i32 geom",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenAnyFloat), NOTUNE,
-  nullptr, nullptr, r4d_rad_d2s3d },
 
-{ "s2d3d", "s2d3d", "elem",
-  "space to depth over voxel rows, copy or group mean, optionally added: a thread a value",
-  "any C and factors, row pitches honoured", "bf16 or f32 x and y, i32 geom",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenAnyFloat), NOTUNE,
-  nullptr, nullptr, r4d_rad_s2d3d },
 
-{ "pix_patch", "pix_patch", "elem",
-  "an image to patch rows: a thread a value",
-  "dense 2-D operands, row pitches honoured", "bf16 or f32 x and y",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenAnyFloat), NOTUNE,
-  nullptr, nullptr, r4d_rad_pix_patch },
 
-{ "vol_index", "vol_index", "elem",
-  "a volume's voxel coordinates: a thread a voxel", "i32, a dense [3, n]", "i32",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  nullptr, 0, NOTUNE,
-  nullptr, nullptr, r4d_rad_vol_index },
 
-{ "tile_grid", "tile_grid", "elem",
-  "a tiled decode's boxes off a device volume: a thread a row", "contiguous i32", "i32",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  nullptr, 0, NOTUNE,
-  nullptr, nullptr, r4d_rad_tile_grid },
 
-{ "tile_crop", "tile_crop", "elem",
-  "a tile's voxels out of a volume: a thread a value, the box read on the device",
-  "row pitches honoured", "bf16 or f32 x and y, i32 geom and box",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenAnyFloat), NOTUNE,
-  nullptr, nullptr, r4d_rad_tile_crop },
 
-{ "tile_stitch", "tile_stitch", "elem",
-  "decoded tiles blended to RGB bytes: a thread a byte, up to four tiles read",
-  "dense 2-D operands, row pitches honoured", "bf16 or f32 x, u8 y, i32 geom and first",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenAnyFloat), NOTUNE,
-  nullptr, nullptr, r4d_rad_tile_stitch },
 
-{ "stft_logmel", "stft_logmel", "elem",
-  "a causal log-mel spectrogram: a workgroup a (frame, channel), the frame in LDS",
-  "nfft up to 4096, row pitches honoured", "bf16 or f32 operands",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenAnyFloat), NOTUNE,
-  nullptr, nullptr, r4d_rad_stft_logmel },
 
-{ "bwe_up", "bwe_up", "elem",
-  "a sinc-resampled waveform plus a residual, clamped: a thread a value, the taps by value",
-  "ratio up to 9, row pitches honoured", "bf16 or f32 operands",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cGenAnyFloat), NOTUNE,
-  nullptr, nullptr, r4d_rad_bwe_up },
 };
 
 /* ================================================================================== the exports */
 
 static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
-    "libr4d",
+    "libr4d_hy4flash",
     "0.5.0",
     "the RDNA4 (gfx1201) kernel library: paged and dense attention, gated delta net, "
     "all-reduce over P2P or a host-memory mailbox, skinny and tiled quantised GEMM, and the "
