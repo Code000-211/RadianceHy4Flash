@@ -110,7 +110,8 @@ inline int exl3_act_same(const char* group, int layer, std::initializer_list<con
 inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, int64_t cols,
                                  int shard, RadWeightGroup grp, int n_parts, const int64_t* parts,
                                  Exl3DenseWeight* out, int world = 1,
-                                 int64_t span_lo = 0, int64_t span_hi = 0, int64_t span_total = 0) {
+                                 int64_t span_lo = 0, int64_t span_hi = 0, int64_t span_total = 0,
+                                 uint32_t access = RAD_ACCESS_PER_TOKEN) {
     if (!b || !name || !out || world < 1 || span_total < 0) return RAD_E_INVAL;
     const bool spanned = span_total > 0;
     if (spanned) {
@@ -205,7 +206,7 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
         dc.rank = 2;
         dc.shape[0] = rows / 16;
         dc.shape[1] = exl3i_row_words(cols, m);
-        dc.access = RAD_ACCESS_PER_TOKEN;
+        dc.access = access;
         dc.shard = shard;
         dc.group = grp;
         if (n_parts > 0 && parts) {
@@ -227,7 +228,7 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
         dsuh.rank = 2;
         dsuh.shape[0] = 1;
         dsuh.shape[1] = cols;
-        dsuh.access = RAD_ACCESS_PER_TOKEN;
+        dsuh.access = access;
         /* suh runs along K: a column-sharded weight's rank owns its K slice of it, a row-sharded one reads it whole */
         dsuh.shard = shard == RAD_SHARD_COL ? RAD_SHARD_COL : RAD_SHARD_NONE;
         dsuh.group = grp;
@@ -242,7 +243,7 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
         dsvh.rank = 2;
         dsvh.shape[0] = rows;
         dsvh.shape[1] = 1;
-        dsvh.access = RAD_ACCESS_PER_TOKEN;
+        dsvh.access = access;
         /* svh runs along N: split with the rows, whole when the weight is split by columns */
         dsvh.shard = shard == RAD_SHARD_ROW ? RAD_SHARD_ROW : RAD_SHARD_NONE;
         dsvh.group = grp;
@@ -262,7 +263,7 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
             dsuh1.rank = 2;
             dsuh1.shape[0] = 1;
             dsuh1.shape[1] = cols;
-            dsuh1.access = RAD_ACCESS_PER_TOKEN;
+            dsuh1.access = access;
             dsuh1.shard = shard == RAD_SHARD_COL ? RAD_SHARD_COL : RAD_SHARD_NONE;
             dsuh1.group = grp;
             if (!fmt_plane(wname, sizeof wname, "suh1")) return RAD_E_INVAL;
@@ -290,10 +291,10 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
         out->is_exl3 = false;
         if (n_parts > 0 && parts) {
             out->w_bf16 = rad::arch::decl_w_n(b, name, RAD_BF16, {rows, cols},
-                                              RAD_ACCESS_PER_TOKEN, shard, grp, 0, parts, n_parts);
+                                              access, shard, grp, 0, parts, n_parts);
         } else {
             out->w_bf16 = rad::arch::decl_w(b, name, RAD_BF16, {rows, cols},
-                                            RAD_ACCESS_PER_TOKEN, shard, grp);
+                                            access, shard, grp);
         }
         if (!out->w_bf16) return RAD_E_INVAL;
         if (spanned && world > 1) {
@@ -305,8 +306,9 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
 
 inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64_t cols,
                             int shard, RadWeightGroup grp, int n_parts, const int64_t* parts,
-                            Exl3DenseWeight* out, int world = 1) {
-    return decl_exl3_weight_span(b, name, rows, cols, shard, grp, n_parts, parts, out, world, 0, 0, 0);
+                            Exl3DenseWeight* out, int world = 1,
+                            uint32_t access = RAD_ACCESS_PER_TOKEN) {
+    return decl_exl3_weight_span(b, name, rows, cols, shard, grp, n_parts, parts, out, world, 0, 0, 0, access);
 }
 
 /* ---- AQ (exl3i_abi.h version 3): the producer writes its consumers' int8 planes.
@@ -376,25 +378,30 @@ struct Exl3Aq {
     double  eps = 0, wadd = 0;
 
     /* The plane consumer i's weight starts at (its aq_plane). */
-    static int plane_of(std::initializer_list<const Exl3DenseWeight*> ws, const Exl3DenseWeight* w) {
+    static int plane_of(const Exl3DenseWeight* const* ws, int n_ws, const Exl3DenseWeight* w) {
         int p = 0;
-        for (const Exl3DenseWeight* v : ws) {
+        for (int i = 0; i < n_ws; ++i) {
+            const Exl3DenseWeight* v = ws[i];
             if (v == w) return p;
             p += v->w_suh1 ? 2 : 1;
         }
         return -1;
     }
+    static int plane_of(std::initializer_list<const Exl3DenseWeight*> ws, const Exl3DenseWeight* w) {
+        return plane_of(ws.begin(), (int)ws.size(), w);
+    }
 
     /* Declares the site when every consumer is an AQ weight and the planes fit; else leaves op 0 (the caller declares
      * its consumers without aq). */
-    int declare(RadBuilder* b, int64_t max_tok, int64_t K, const char* pre, double eps, double wadd, uint32_t act_dtype,
-                std::initializer_list<const Exl3DenseWeight*> ws, Exl3AqBuf* ab, rad_buf x_buf, rad_buf x2_buf,
-                rad_weight gain, rad_buf h_buf) {
+    int declare_n(RadBuilder* b, int64_t max_tok, int64_t K, const char* pre, double eps, double wadd,
+                  uint32_t act_dtype, const Exl3DenseWeight* const* ws, int n_ws, Exl3AqBuf* ab,
+                  rad_buf x_buf, rad_buf x2_buf, rad_weight gain, rad_buf h_buf) {
         *this = Exl3Aq{};
         if (!exl3_aq_enabled() || !ab || act_dtype != RAD_BF16 || K % 128) return RAD_OK;
         if (!rad_op_declared(b, EXL3I_OP_ACTQ)) return RAD_OK;   /* an exl3i from before version 3 */
         int n = 0;
-        for (const Exl3DenseWeight* w : ws) {
+        for (int wi = 0; wi < n_ws; ++wi) {
+            const Exl3DenseWeight* w = ws[wi];
             if (!exl3_aq_weight(*w)) return RAD_OK;
             if (n + (w->w_suh1 ? 2 : 1) > EXL3I_AQ_MAX_PLANES) return RAD_OK;
             s[n++] = w->w_suh;
@@ -423,7 +430,7 @@ struct Exl3Aq {
         /* version 4: the decode band's rows in the mad GEMV's form, when every consumer is mad (a consumer of another
          * codebook at decode reads the producer's bf16 value, which the site would not write) */
         bool all_mad = true;
-        for (const Exl3DenseWeight* w : ws) all_mad = all_mad && w->codebook == EXL3I_CB_MAD;
+        for (int wi = 0; wi < n_ws; ++wi) all_mad = all_mad && ws[wi]->codebook == EXL3I_CB_MAD;
         if (all_mad && exl3_aq_xb_enabled()) {
             const int64_t mx = std::min<int64_t>(max_tok, EXL3I_AQ_XB_ISSUE_ROWS);
             RadParam px[] = { RAD_RANGE("M", 1, mx), RAD_INT("K", K), RAD_INT("planes", n), RAD_STR("pre", pre),
@@ -439,6 +446,13 @@ struct Exl3Aq {
             }
         }
         return RAD_OK;
+    }
+
+    int declare(RadBuilder* b, int64_t max_tok, int64_t K, const char* pre, double eps, double wadd, uint32_t act_dtype,
+                std::initializer_list<const Exl3DenseWeight*> ws, Exl3AqBuf* ab, rad_buf x_buf, rad_buf x2_buf,
+                rad_weight gain, rad_buf h_buf) {
+        return declare_n(b, max_tok, K, pre, eps, wadd, act_dtype, ws.begin(), (int)ws.size(), ab,
+                         x_buf, x2_buf, gain, h_buf);
     }
 
     /* Version 5, an rmsnorm site that is on: its forms (int8, and xb where op_xb is) with the residual add folded in --
@@ -582,6 +596,36 @@ inline void issue_exl3_proj(RadCtx* c, rad_op op, int64_t T,
         }
     } else {
         RAD_ISSUE_N(c, op, T, rad::arch::brows(in_act, T), RAD_W(wt.w_bf16), rad::arch::brows(out_act, T));
+    }
+}
+
+/* Row-sliced projection: rows [r0, r0 + n) of input into rows [y0, y0 + n) of output. When `aq` is non-null
+ * (produced by Exl3Aq::issue_rows(c, r0, n), which writes [0, n) of aq->aq and never uses aq_xb), reads
+ * aq->aq[0..n) and aq->x[r0..r0+n). */
+inline void issue_exl3_proj_rows(RadCtx* c, rad_op op, int64_t r0, int64_t y0, int64_t n,
+                                 int64_t N, int64_t K, const Exl3DenseWeight& wt,
+                                 rad_buf in_act, rad_buf out_act, const Exl3Aq* aq = nullptr) {
+    using rad::arch::brows;
+    using rad::arch::brow_slice;
+    if (wt.is_exl3 && aq) {
+        const int64_t xw = aq->x_width > 0 ? aq->x_width : K;
+        RAD_ISSUE_N(c, op, n, brow_slice(aq->x, r0, n, xw),
+                    RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh),
+                    wt.w_suh1 ? RAD_W(wt.w_suh1) : RAD_NONE,
+                    brow_slice(out_act, y0, n, N), brows(aq->aq, n));
+    } else if (wt.is_exl3) {
+        if (wt.w_suh1) {
+            RAD_ISSUE_N(c, op, n, brow_slice(in_act, r0, n, K),
+                        RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh), RAD_W(wt.w_suh1),
+                        brow_slice(out_act, y0, n, N));
+        } else {
+            RAD_ISSUE_N(c, op, n, brow_slice(in_act, r0, n, K),
+                        RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh), RAD_NONE,
+                        brow_slice(out_act, y0, n, N));
+        }
+    } else {
+        RAD_ISSUE_N(c, op, n, brow_slice(in_act, r0, n, K), RAD_W(wt.w_bf16),
+                    brow_slice(out_act, y0, n, N));
     }
 }
 

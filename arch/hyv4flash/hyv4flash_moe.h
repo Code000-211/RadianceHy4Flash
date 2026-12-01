@@ -40,12 +40,24 @@ struct GatedMlp {
      * it replaces. */
     rad_op  op_gated = 0;
     int64_t gated_rows = 0;
+    rad::exl3::Exl3Aq aq_down{};
+
+    int prepare_gate_up(RadBuilder* b, Names& nm, const Geom& g, const Shape& s, int l,
+                        const char* gu_name, const char* mp, int64_t ff_w) {
+        return gate_up.prepare(b, nm, g, gu_name, 2 * ff_w, s.n_embd, RAD_SHARD_ROW,
+                               grp_layer(l),
+                               { nm.ckpt("%s.gate_proj.weight", mp),
+                                 nm.ckpt("%s.up_proj.weight", mp) },
+                               0, { ff_w, ff_w });
+    }
     /* `feed`: gate_up reads the codes that linear wrote of the same input (Lin::feed). */
     int declare(RadBuilder* b, Names& nm, const Geom& g, const Shape& s, int l, const char* gu_name,
                 const char* dn_name, const char* mp, int64_t ff_w, rad_buf x, rad_buf y,
                 rad_buf gu_buf, rad_buf ff_buf, const Lin* feed = nullptr,
                 const ActFP8* in_codes = nullptr, rad_buf* ff_slot = nullptr,
-                const char* ff_name = "dense_ff") {
+                const char* ff_name = "dense_ff",
+                const rad::exl3::Exl3Aq* aq_in_site = nullptr, int aq_in_plane = 0,
+                rad::exl3::Exl3AqBuf* aq_down_buf = nullptr) {
         gu = gu_buf;
         ff = ActFP8{};
         ff.x = ff_buf;
@@ -54,14 +66,17 @@ struct GatedMlp {
         const auto grp = grp_layer(l);
         gate_up.feed = feed;
         gate_up.fed_codes = in_codes;   /* the junction's codes of x (G-3b), taken where the form matches */
-        RAD_ARCH_TRY(gate_up.declare(b, nm, g, gu_name, 2 * ff_w, s.n_embd, RAD_SHARD_ROW, grp,
-                                     { nm.ckpt("%s.gate_proj.weight", mp),
-                                       nm.ckpt("%s.up_proj.weight", mp) },
-                                     in, gu, 0, { ff_w, ff_w }));
+        RAD_ARCH_TRY(prepare_gate_up(b, nm, g, s, l, gu_name, mp, ff_w));
+        RAD_ARCH_TRY(gate_up.finish(b, nm, g, gu_name, 2 * ff_w, s.n_embd, RAD_SHARD_ROW, grp,
+                                    { nm.ckpt("%s.gate_proj.weight", mp),
+                                      nm.ckpt("%s.up_proj.weight", mp) },
+                                    in, gu, 0, { ff_w, ff_w }, 0, 0, aq_in_site, aq_in_plane));
         gate_up.fed_codes = nullptr;
         const char* dw = nm.f("%s.weight", dn_name);
         RAD_ARCH_TRY(map_linear(b, dw, { nm.ckpt("%s.down_proj.weight", mp) }));
         down.mapped = true;
+        RAD_ARCH_TRY(down.prepare(b, nm, g, dn_name, s.n_embd, ff_w, RAD_SHARD_COL, grp,
+                                  { nm.ckpt("%s.down_proj.weight", mp) }));
         const CodeForm fd = code_form(b, dw);
         gfuse = fused_quant_on() && fd.rot && ff_w % fd.g8 == 0 && calib_dir() == nullptr &&
                 rad_op_declared(b, "gated_had_quant_i8g");
@@ -97,6 +112,11 @@ struct GatedMlp {
             ff.x = *ff_slot;
         }
         if (!gfuse) RAD_ARCH_TRY(act.declare(b, g, gu, ff, ff_w, "silu"));
+        if (down.is_exl3_aq() && aq_down_buf) {
+            RAD_ARCH_TRY(aq_down.declare(b, g.max_tok, ff_w, "silu_mul", 0.0, 0.0, g.act_dtype,
+                                         { &down.exl3 }, aq_down_buf, gu, 0, 0,
+                                         calib_dir() ? ff.x : 0));
+        }
         /* The fold: gate_up, the gate and the codes of the product in one epilogue (the rule every
          * gated MLP shares, gated_fold_iqr_ok). Declared beside the pair, after `act`, so the codes
          * it writes exist; the gate write the codes alone (the fold has no bf16 product) and the
@@ -110,8 +130,9 @@ struct GatedMlp {
                                            gate_up.ws, { in_fold.q8, in_fold.s8 },
                                            { ff.q8, ff.s8 }, &gated_rows);
         down.fed_codes = gfuse ? &ff : nullptr;
-        RAD_ARCH_TRY(down.declare(b, nm, g, dn_name, s.n_embd, ff_w, RAD_SHARD_COL, grp,
-                                  { nm.ckpt("%s.down_proj.weight", mp) }, ff, y));
+        RAD_ARCH_TRY(down.finish(b, nm, g, dn_name, s.n_embd, ff_w, RAD_SHARD_COL, grp,
+                                 { nm.ckpt("%s.down_proj.weight", mp) }, ff, y, 0, {}, 0, 0,
+                                 aq_down.op ? &aq_down : nullptr, 0));
         down.fed_codes = nullptr;
         return RAD_OK;
     }
@@ -119,7 +140,10 @@ struct GatedMlp {
     bool folds(int64_t n) const { return op_gated && n > 0 && n <= gated_rows; }
     /* gate_up, the gate and its quantiser over rows [r0, r0 + n): the fold where it serves these
      * rows, the pair otherwise. */
-    void gate(RadCtx* c, const ActFP8& in, int64_t T, int64_t r0, int64_t n) const {
+    void gate(RadCtx* c, const ActFP8& in, int64_t T, int64_t r0, int64_t n,
+              const rad::exl3::Exl3Aq* aq_in_issued = nullptr,
+              const rad::exl3::Exl3Aq** aq_dn_out = nullptr) const {
+        if (aq_dn_out) *aq_dn_out = nullptr;
         if (folds(n)) {
             const ActFP8 a = gate_up.with_codes(in);
             gate_up.quantise(c, a, T, r0, n);   /* nothing when the codes are fed */
@@ -129,28 +153,39 @@ struct GatedMlp {
                         brow_slice(ff.s8, r0, n, down.K / ff.g8));
             return;
         }
-        gate_up.step(c, in, gu, T, r0, n);
-        act.step(c, gu, T, r0, n);
+        gate_up.step(c, in, gu, T, r0, n, -1, false, aq_in_issued);
+        const rad::exl3::Exl3Aq* aqd = (r0 == 0 && n == T) ? aq_down.issue(c, T)
+                                                           : aq_down.issue_rows(c, r0, n);
+        if (aq_dn_out) *aq_dn_out = aqd;
+        if (!aqd) act.step(c, gu, T, r0, n);
     }
-    void step(RadCtx* c, rad_buf x, rad_buf y, int64_t T) const {
+    void step(RadCtx* c, rad_buf x, rad_buf y, int64_t T,
+              const rad::exl3::Exl3Aq* aq_in_issued = nullptr) const {
         ActFP8 in{};
         in.x = x;
-        gate(c, in, T, 0, T);
-        down.step(c, ff, y, T);
+        const rad::exl3::Exl3Aq* aqd = nullptr;
+        gate(c, in, T, 0, T, aq_in_issued, &aqd);
+        down.step(c, ff, y, T, 0, 0, -1, false, aqd);
     }
     /* Stage `k` of step() (SharedSide issues them apart): 0 the fold where it serves the T rows,
      * gate_up otherwise; 1 the gate, nothing after the fold; 2 down. The three in turn issue what
      * step() issues, launch for launch. */
-    void stage(RadCtx* c, rad_buf x, rad_buf y, int64_t T, int k) const {
+    void stage(RadCtx* c, rad_buf x, rad_buf y, int64_t T, int k,
+               const rad::exl3::Exl3Aq* aq_in_issued = nullptr,
+               const rad::exl3::Exl3Aq** aq_dn_issued = nullptr) const {
         ActFP8 in{};
         in.x = x;
         if (k == 0) {
             if (folds(T)) gate(c, in, T, 0, T);
-            else gate_up.step(c, in, gu, T, 0, T);
+            else gate_up.step(c, in, gu, T, 0, T, -1, false, aq_in_issued);
         } else if (k == 1) {
-            if (!folds(T)) act.step(c, gu, T, 0, T);
+            if (!folds(T)) {
+                const rad::exl3::Exl3Aq* aqd = aq_down.issue(c, T);
+                if (aq_dn_issued) *aq_dn_issued = aqd;
+                if (!aqd) act.step(c, gu, T, 0, T);
+            }
         } else {
-            down.step(c, ff, y, T);
+            down.step(c, ff, y, T, 0, 0, -1, false, aq_dn_issued ? *aq_dn_issued : nullptr);
         }
     }
     /* Whether the arm writes only buffers of its own: neither linear quantises for itself, which
@@ -166,16 +201,18 @@ struct GatedMlp {
     int mark_concurrent(RadBuilder* b, rad_buf y) const {
         const rad_buf gq8 = gate_up.fed ? 0 : gate_up.q8, gs8 = gate_up.fed ? 0 : gate_up.s8;
         for (rad_buf v : { gu, y, ff.x, ff.q, ff.s, ff.q8, ff.s8, act.a.x, act.a.q, act.a.s,
-                           act.a.q8, act.a.s8, gq8, gs8 })
+                           act.a.q8, act.a.s8, gq8, gs8, aq_down.aq, aq_down.aq_xb })
             if (v) RAD_ARCH_TRY(rad_buf_concurrent(b, v));
         return RAD_OK;
     }
     /* Rows [r0, r0 + n): the pipelined prefill runs the arm a piece at a time. */
-    void step(RadCtx* c, rad_buf x, rad_buf y, int64_t T, int64_t r0, int64_t n) const {
+    void step(RadCtx* c, rad_buf x, rad_buf y, int64_t T, int64_t r0, int64_t n,
+              const rad::exl3::Exl3Aq* aq_in_issued = nullptr) const {
         ActFP8 in{};
         in.x = x;
-        gate(c, in, T, r0, n);
-        down.step(c, ff, y, T, r0, n);
+        const rad::exl3::Exl3Aq* aqd = nullptr;
+        gate(c, in, T, r0, n, aq_in_issued, &aqd);
+        down.step(c, ff, y, T, r0, n, -1, false, aqd);
     }
 };
 
@@ -196,8 +233,10 @@ struct SharedSide {
     rad_buf         x = 0, y = 0;
     int64_t         T = 0;
     int             next = 0;
+    const rad::exl3::Exl3Aq* aq_in = nullptr;
+    const rad::exl3::Exl3Aq* aq_dn = nullptr;
     void upto(int k) {
-        while (next <= k && next < 3) m->stage(c, x, y, T, next++);
+        while (next <= k && next < 3) m->stage(c, x, y, T, next++, aq_in, &aq_dn);
     }
     void flush() { upto(2); }
     static void at(void* u, int k) { ((SharedSide*)u)->upto(k); }
@@ -309,6 +348,7 @@ struct Ffn {
     rad_op op_post_norm = 0;
     Tap t_logits{}, t_ids{}, t_w{}, t_routed_in{}, t_experts_out{}, t_routed_out{}, t_shared{},
         t_out{};
+    rad::exl3::Exl3Aq aq_ffn_in{};
 
     /* The routed arm's format, read from layer l's first expert this rank maps before any buffer
      * is declared (Ffn::arm then picks the codes the arm reads). */
@@ -421,7 +461,9 @@ struct Ffn {
     int declare(RadBuilder* b, Names& nm, const Shape& s, const Geom& geom, int l, rad_buf x,
                 rad_buf y, const MoeWire& wire, rad_buf dense_gu, rad_buf* dense_ff,
                 rad_buf dense_out, MoeFP8::Src* src, const ActFP8* in_codes = nullptr,
-                rad_buf* shared_ff = nullptr) {
+                rad_buf* shared_ff = nullptr, rad::exl3::Exl3AqBuf* aq_trunk = nullptr,
+                rad::exl3::Exl3AqBuf* aq_shared_ff = nullptr, bool has_j_mid = false,
+                rad_buf tr_x = 0, rad_weight ffn_gain = 0) {
         g = geom;
         layer = l;
         n_embd = s.n_embd;
@@ -440,9 +482,18 @@ struct Ffn {
         const char* post_src = nullptr;
         if (!moe_layer) {
             mo = dense_out;
+            RAD_ARCH_TRY(mlp.prepare_gate_up(b, nm, g, s, l, nm.f("blk.%d.ffn_gate_up", l), mp,
+                                             s.n_ff_r));
+            if (!has_j_mid && mlp.gate_up.is_exl3_aq() && aq_trunk) {
+                const rad_buf h_buf = (taps_on() || calib_dir() != nullptr) ? xf : 0;
+                RAD_ARCH_TRY(aq_ffn_in.declare(b, T, s.n_embd, "rmsnorm", s.eps, 0.0, g.act_dtype,
+                                               { &mlp.gate_up.exl3 }, aq_trunk, tr_x, 0, ffn_gain,
+                                               h_buf));
+            }
             RAD_ARCH_TRY(mlp.declare(b, nm, g, s, l, nm.f("blk.%d.ffn_gate_up", l),
                                      nm.f("blk.%d.ffn_down", l), mp, s.n_ff_r, xf, mo, dense_gu,
-                                     dense_ff ? *dense_ff : 0, nullptr, nullptr, dense_ff));
+                                     dense_ff ? *dense_ff : 0, nullptr, nullptr, dense_ff,
+                                     "dense_ff", aq_ffn_in.op ? &aq_ffn_in : nullptr, 0, aq_trunk));
             sum = mo;
             post_src = nm.ckpt("%s.post_fc2_norm.weight", mp);
         } else {
@@ -450,13 +501,37 @@ struct Ffn {
             /* The checkpoint names the latent pair by direction in width: routed_expert_down_proj
              * narrows x into the latent in front of the experts, routed_expert_up_proj widens their
              * sum back. */
-            /* The latent's and the shared expert's gate_up read x: one quantiser (Lin::feed). */
+            /* The latent's and the shared expert's gate_up read x: one quantiser (Lin::feed / Exl3Aq). */
+            RAD_ARCH_TRY(lat_in.prepare(b, nm, g, nm.f("blk.%d.ffn_latent_in", l), s.latent,
+                                        s.n_embd, RAD_SHARD_NONE, grp,
+                                        { nm.ckpt("%s.routed_expert_down_proj.weight", mp) }));
+            RAD_ARCH_TRY(shared.prepare_gate_up(b, nm, g, s, l, nm.f("blk.%d.ffn_gate_up_shexp", l),
+                                                nm.ckpt("%s.shared_experts", mp), s.n_ff_shared_r));
+            std::vector<const rad::exl3::Exl3DenseWeight*> ws_in;
+            if (lat_in.is_exl3_aq()) ws_in.push_back(&lat_in.exl3);
+            if (shared.gate_up.is_exl3_aq()) ws_in.push_back(&shared.gate_up.exl3);
+            if (aq_trunk && ((!has_j_mid && !ws_in.empty()) || (has_j_mid && ws_in.size() >= 2))) {
+                /* When !has_j_mid, moe.router ALWAYS reads BF16 xf, so h_buf must be xf. */
+                RAD_ARCH_TRY(aq_ffn_in.declare_n(b, T, s.n_embd, has_j_mid ? "none" : "rmsnorm",
+                                                 has_j_mid ? 0.0 : s.eps, 0.0, g.act_dtype,
+                                                 ws_in.data(), (int)ws_in.size(), aq_trunk,
+                                                 has_j_mid ? xf : tr_x, 0,
+                                                 has_j_mid ? 0 : ffn_gain, has_j_mid ? 0 : xf));
+            }
+            auto ffn_site = [&](const Lin& ln) -> const rad::exl3::Exl3Aq* {
+                return (aq_ffn_in.op && ln.is_exl3_aq()) ? &aq_ffn_in : nullptr;
+            };
+            auto ffn_plane = [&](const Lin& ln) -> int {
+                const int p = rad::exl3::Exl3Aq::plane_of(ws_in.data(), (int)ws_in.size(), &ln.exl3);
+                return p >= 0 ? p : 0;
+            };
             lat_in.lead = "ffn_in";
             lat_in.fed_codes = in_codes;
-            RAD_ARCH_TRY(lat_in.declare(b, nm, g, nm.f("blk.%d.ffn_latent_in", l), s.latent,
-                                        s.n_embd, RAD_SHARD_NONE, grp,
-                                        { nm.ckpt("%s.routed_expert_down_proj.weight", mp) },
-                                        act(xf), w.lat.x));
+            RAD_ARCH_TRY(lat_in.finish(b, nm, g, nm.f("blk.%d.ffn_latent_in", l), s.latent,
+                                       s.n_embd, RAD_SHARD_NONE, grp,
+                                       { nm.ckpt("%s.routed_expert_down_proj.weight", mp) },
+                                       act(xf), w.lat.x, 0, {}, 0, 0, ffn_site(lat_in),
+                                       ffn_plane(lat_in)));
             lat_in.fed_codes = nullptr;
             Geom ge = g;
             ge.n_embd = s.latent;
@@ -504,7 +579,8 @@ struct Ffn {
                                         nm.f("blk.%d.ffn_down_shexp", l),
                                         nm.ckpt("%s.shared_experts", mp), s.n_ff_shared_r, xf,
                                         w.sout, w.sgu, shared_ff ? *shared_ff : 0, &lat_in, in_codes,
-                                        shared_ff, "moe.shared_ff"));
+                                        shared_ff, "moe.shared_ff", ffn_site(shared.gate_up),
+                                        ffn_plane(shared.gate_up), aq_shared_ff));
             /* Issued inside MoeFP8's pass, ahead of their declared place behind latent_out, the
              * arm's buffers are excluded from sharing (SideOps' rule). It reads x's codes (or x),
              * which nothing in the routed span writes, and writes only its own buffers. */
@@ -568,14 +644,15 @@ struct Ffn {
             a.x = v;
             return a;
         };
+        const rad::exl3::Exl3Aq* aqf = aq_ffn_in.issue_rows(c, r0, n);
         if (!moe_layer) {
-            mlp.step(c, xf, mo, T, r0, n);
+            mlp.step(c, xf, mo, T, r0, n, aqf);
             return;
         }
-        lat_in.step(c, act(xf), w.lat.x, T, r0, n);
+        lat_in.step(c, act(xf), w.lat.x, T, r0, n, -1, false, aqf);
         moe.pass(c, T, r0, n, false);
         lat_out.step(c, w.lat, w.routed, T, r0, n);
-        shared.step(c, xf, w.sout, T, r0, n);
+        shared.step(c, xf, w.sout, T, r0, n, aqf);
     }
     /* The step's routing histogram for the heat engine, once after the last piece: `step` ends its
      * passes with it, and without it the expert tiers have nothing to promote on (measured: 12% of
@@ -583,7 +660,8 @@ struct Ffn {
     void route_report(RadCtx* c) const {
         if (moe_layer) moe.route_report(c);
     }
-    bool step(RadCtx* c, const RadBatch* batch, bool fused_tail = false) const {
+    bool step(RadCtx* c, const RadBatch* batch, bool fused_tail = false,
+              const rad::exl3::Exl3Aq* aq_in_issued = nullptr) const {
         const int64_t T = batch->n_tok;
         auto act = [](rad_buf v) {
             ActFP8 a{};
@@ -592,10 +670,10 @@ struct Ffn {
         };
         rad_buf sum = mo;
         if (!moe_layer) {
-            mlp.step(c, xf, mo, T);
+            mlp.step(c, xf, mo, T, aq_in_issued);
             if (fused_tail) return true;
         } else {
-            lat_in.step(c, act(xf), w.lat.x, T);
+            lat_in.step(c, act(xf), w.lat.x, T, 0, 0, -1, false, aq_in_issued);
             t_routed_in.step(c, brows(w.lat.x, T), T);
             if (shared_side) {
                 /* The shared arm behind the router's and the routed GEMMs' launches (P-01). */
@@ -605,6 +683,7 @@ struct Ffn {
                 sd.x = xf;
                 sd.y = w.sout;
                 sd.T = T;
+                sd.aq_in = aq_in_issued;
                 const SideOps so{ SharedSide::at, &sd };
                 moe.step(c, batch, &so);
                 sd.flush();
@@ -617,7 +696,7 @@ struct Ffn {
             t_experts_out.step(c, brows(w.lat.x, T), T);
             lat_out.step(c, w.lat, w.routed, T);
             t_routed_out.step(c, brows(w.routed, T), T);
-            if (!shared_side) shared.step(c, xf, w.sout, T);
+            if (!shared_side) shared.step(c, xf, w.sout, T, aq_in_issued);
             t_shared.step(c, brows(w.sout, T), T);
             if (fused_tail) return true;
             RAD_ISSUE_N(c, op_join, T, brows(w.routed, T), brows(w.sout, T), brows(w.routed, T));

@@ -5857,3 +5857,473 @@ TEST(a_gate_that_asks_for_the_product_without_a_plane_is_refused) {
     CHECK_EQ((int)b.ops.back().writes.size(), 2);
     for (const rad_buf h : b.ops.back().writes) CHECK(h != 0);
 }
+
+namespace {
+
+/* %128-aligned geometry so every trunk AQ site (attn_in, q_a_norm, o_proj, ffn_in, dense down,
+ * shared down) satisfies EXL3I's K % 128 / N % 128 alignment at world = 1 and (with wider=true)
+ * at world = 2. */
+MetaKV exl3_meta(bool wide = false) {
+    MetaKV k = mini_meta(wide, /*ff_exp=*/128, /*n_embd=*/256, /*latent=*/128);
+    k.m.n_vocab = 256;
+    k.m.n_ff = 256;
+    k.set("q_lora_rank", "128");
+    k.set("kv_lora_rank", "96");
+    k.set("qk_nope_head_dim", "32");
+    k.set("qk_rope_head_dim", "32");
+    k.set("v_head_dim", "32");
+    k.set("swa_qk_nope_head_dim", "32");
+    k.set("swa_qk_rope_head_dim", "32");
+    k.set("swa_v_head_dim", "32");
+    k.set("index_head_dim", "128");
+    k.set("compressed_indexer_group_topk", "4");
+    k.set("compressed_indexer_compress_ratio", "4");
+    if (wide) {
+        k.m.n_head = k.m.n_head_kv = 8;
+        k.set("num_attention_heads", "8").set("swa_num_attention_heads", "8");
+        k.set("index_n_heads", "8");
+        k.set("intermediate_size", "512");
+        k.set("moe_intermediate_size", "256");
+    } else {
+        k.m.n_head = k.m.n_head_kv = 4;
+        k.set("num_attention_heads", "4").set("swa_num_attention_heads", "4");
+        k.set("index_n_heads", "4");
+    }
+    return k;
+}
+
+RadEncoding enc_exl3(int bits_x16 = 48, bool stacked = false, int64_t rows = 256, int64_t cols = 256) {
+    RadEncoding e{};
+    const int rc = exl3i_encoding_make(bits_x16, EXL3I_CB_MAD, stacked ? 1 : 0, rows, cols, &e);
+    if (rc != RAD_OK) std::abort();
+    return e;
+}
+
+void set_exl3_act_all(MetaKV& mk, const char* act = "a8g128") {
+    const int n_layer = mk.m.n_layers;
+    const char* names[] = {
+        "attn_q_a", "attn_kv_a", "attn_gate", "attn_q_nope", "attn_q_rope", "attn_output",
+        "index_key", "index_query_nope", "index_query_rope",
+        "ffn_gate_up", "ffn_down", "ffn_latent_in", "ffn_latent_out",
+        "ffn_gate_up_shexp", "ffn_down_shexp",
+    };
+    char wname[128], key[320];
+    for (int l = 0; l < n_layer; ++l) {
+        for (const char* n : names) {
+            std::snprintf(wname, sizeof wname, "blk.%d.%s.weight", l, n);
+            REQUIRE_EQ(exl3_act_key(wname, key, sizeof key), 0);
+            mk.set(key, act);
+        }
+    }
+    REQUIRE_EQ(exl3_act_key("output.weight", key, sizeof key), 0);
+    mk.set(key, act);
+}
+
+void exl3_trunk_encs(RadBuilder* b, bool wide = false) {
+    bf16_encs(b);
+    const int mult = wide ? 2 : 1;
+    const std::pair<const char*, RadEncoding> rules[] = {
+        { "attn_q_a.", enc_exl3(48, false, 128, 256) },
+        { "attn_kv_a.", enc_exl3(48, false, 128, 256) },
+        { "attn_gate.", enc_exl3(48, false, 128 * mult, 256) },
+        { "attn_q_nope.", enc_exl3(48, false, 128 * mult, 128) },
+        { "attn_q_rope.", enc_exl3(48, false, 128 * mult, 128) },
+        { "attn_output.", enc_exl3(48, false, 256, 128 * mult) },
+        { "index_key.", enc_exl3(48, false, 128, 256) },
+        { "index_query_nope.", enc_exl3(48, false, 384 * mult, 128) },
+        { "index_query_rope.", enc_exl3(48, false, 128 * mult, 128) },
+        { "ffn_gate_up.", enc_exl3(48, true, 512 * mult, 256) },
+        { "ffn_down.", enc_exl3(48, false, 256, 256 * mult) },
+        { "ffn_latent_in.", enc_exl3(48, false, 128, 256) },
+        { "ffn_latent_out.", enc_exl3(48, false, 256, 128) },
+        { "ffn_gate_up_shexp.", enc_exl3(48, true, 256 * mult, 256) },
+        { "ffn_down_shexp.", enc_exl3(48, false, 256, 128 * mult) },
+    };
+    b->encs.insert(b->encs.begin(), std::begin(rules), std::end(rules));
+}
+
+template <class Pred>
+int count_issued_matching(const RadBuilder& b, const RadCtx& c, const char* op_name, Pred&& pred) {
+    int n = 0;
+    for (const auto& is : c.issues) {
+        const RecOp& op = b.ops.at((size_t)(is.op - 1));
+        if (op.op == op_name && pred(op, is)) ++n;
+    }
+    return n;
+}
+
+}  // namespace
+
+TEST(exl3i_aq_trunk_sharing_and_prefill_decode_bands) {
+    for (int no_jm = 0; no_jm < 2; ++no_jm) {
+        MetaKV mk = exl3_meta(false);
+        set_exl3_act_all(mk, "a8g128");
+        RadBuilder b;
+        exl3_trunk_encs(&b);
+        if (no_jm) b.undeclared.insert("rmsnorm_ihc_junction");
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_tok = 1024;
+        G3Env g3env;
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        REQUIRE(hyv4flash::models[0] != nullptr);
+        const auto& m = *hyv4flash::models[0];
+
+        /* All three AQ buffers are declared and distinct; ab_shared_ff is the only concurrent one. */
+        REQUIRE(m.ab_trunk.buf != 0);
+        REQUIRE(m.ab_trunk.buf_xb != 0);
+        REQUIRE(m.ab_qa.buf != 0);
+        REQUIRE(m.ab_qa.buf_xb != 0);
+        REQUIRE(m.ab_shared_ff.buf != 0);
+        REQUIRE(m.ab_shared_ff.buf_xb != 0);
+        CHECK(m.ab_qa.buf != m.ab_trunk.buf);
+        CHECK(m.ab_shared_ff.buf != m.ab_trunk.buf);
+
+        const RecBuf* b_trunk = find_b(b, "exl3_aq_trunk");
+        const RecBuf* b_trunk_xb = find_b(b, "exl3_aq_trunk_xb");
+        const RecBuf* b_sh = find_b(b, "exl3_aq_shared_ff");
+        const RecBuf* b_sh_xb = find_b(b, "exl3_aq_shared_ff_xb");
+        REQUIRE(b_trunk && b_trunk_xb && b_sh && b_sh_xb);
+        CHECK(!has_buf(b.concurrent, m.ab_trunk.buf));
+        CHECK(!has_buf(b.concurrent, m.ab_trunk.buf_xb));
+        CHECK(has_buf(b.concurrent, m.ab_shared_ff.buf));
+        CHECK(has_buf(b.concurrent, m.ab_shared_ff.buf_xb));
+
+        /* Layer 0: !entered, sparse, dense */
+        const auto& l0 = m.layers.at(0);
+        CHECK(l0.attn.aq_in.op != 0);
+        CHECK(l0.attn.aq_in.op_xb != 0);
+        CHECK_EQ(l0.attn.aq_in.planes, 4);    /* q_a, kv_a, gate, ix.key */
+        CHECK_EQ(l0.attn.aq_in.h, m.tr.xn);   /* ix.head reads bf16 m.tr.xn */
+        CHECK(l0.attn.aq_qa.op != 0);
+        CHECK_EQ(l0.attn.aq_qa.planes, 4);    /* q_nope, q_rope, ix.query_nope, ix.query_rope */
+        CHECK(l0.attn.w.qa_raw != 0 && l0.attn.w.qa_raw != l0.attn.w.qa);
+        CHECK(l0.attn.aq_out.op != 0);
+        CHECK_EQ(l0.attn.aq_out.planes, 1);
+        CHECK_EQ(l0.attn.aq_out.h, (rad_buf)0);
+        if (no_jm) {
+            CHECK(l0.ffn.aq_ffn_in.op != 0);
+            CHECK_EQ(l0.ffn.aq_ffn_in.planes, 2); /* !jm fuses ffn_norm + stacked dense gate_up */
+            CHECK_EQ(l0.ffn.aq_ffn_in.h, (rad_buf)0);
+        } else {
+            CHECK_EQ(l0.ffn.aq_ffn_in.op, (rad_op)0); /* jm already normed; 1 dense weight saves 0 launches */
+        }
+        CHECK(l0.ffn.mlp.aq_down.op != 0);
+        CHECK_EQ(l0.ffn.mlp.aq_down.aq, m.ab_trunk.buf);
+
+        /* Layer 1: sliding, MoE, behind Engram (!entered_j) */
+        const auto& l1 = m.layers.at(1);
+        CHECK(l1.attn.aq_in.op != 0);
+        CHECK_EQ(l1.attn.aq_in.planes, 3);    /* q_a, kv_a, gate */
+        CHECK_EQ(l1.attn.aq_in.h, (rad_buf)0);
+        CHECK(l1.attn.aq_qa.op != 0);
+        CHECK_EQ(l1.attn.aq_qa.planes, 2);    /* q_nope, q_rope */
+        CHECK(l1.ffn.aq_ffn_in.op != 0);
+        CHECK_EQ(l1.ffn.aq_ffn_in.planes, 3); /* lat_in (1) + shared.gate_up (2) */
+        CHECK_EQ(l1.ffn.aq_ffn_in.h, no_jm ? m.tr.xn : (rad_buf)0); /* !jm keeps bf16 m.tr.xn for moe.router */
+        CHECK(l1.ffn.shared.writes_own_only());
+        CHECK_EQ(l1.ffn.shared.aq_down.aq, m.ab_shared_ff.buf);
+        CHECK(l1.ffn.lat_out.aq_site == nullptr);
+
+        /* Layer 2: sparse, MoE, entered_j when !no_jm (pre="none", h=0); !entered_j when no_jm (pre="rmsnorm", h=m.tr.xn) */
+        const auto& l2 = m.layers.at(2);
+        CHECK(l2.attn.aq_in.op != 0);
+        CHECK_EQ(l2.attn.aq_in.planes, 4);
+        CHECK_EQ(l2.attn.aq_in.h, no_jm ? m.tr.xn : (rad_buf)0);
+
+        if (no_jm) continue;
+
+        /* Verify every transient buffer except ix.stage is named by an op and shape_probe matches identically. */
+        {
+            CHECK_EQ(dead_join(unused_transients(b)), std::string("ix.stage "));
+            RadBuilder pb;
+            exl3_trunk_encs(&pb);
+            RadBuildCtx pc = build_ctx(0, 1);
+            pc.max_tok = 64;
+            pc.shape_probe = 1;
+            REQUIRE_EQ(hyv4flash::declare(&pb, mk.meta(), &pc), RAD_OK);
+            REQUIRE_EQ(pb.ops.size(), b.ops.size());
+            for (size_t k = 0; k < pb.ops.size(); ++k) CHECK_EQ(pb.ops[k].op, b.ops[k].op);
+            REQUIRE_EQ(pb.bufs.size(), b.bufs.size());
+            for (size_t k = 0; k < pb.bufs.size(); ++k) CHECK_EQ(pb.bufs[k].name, b.bufs[k].name);
+        }
+
+        /* Re-declare real model after shape_probe before stepping (shape_probe leaves it alone,
+         * check step bands cleanly). */
+        auto run_case = [&](std::vector<int> dq, std::vector<int> pq) {
+            auto k = kit(b, dq, pq, 0);
+            k->b.positions_h = k->pos.data();
+            RadCtx c{ .b = &b, .batch = &k->b };
+            hyv4flash::step(&c, &k->b);
+            if (!c.step_fail.empty()) fprintf(stderr, "%s\n", c.step_fail.c_str());
+            CHECK(c.step_fail.empty());
+            CHECK_LINT(b, &c);
+            return c;
+        };
+
+        /* Band 1: T == 1 (decode xb band) — every AQ site uses op_xb; standalone rmsnorm/gate/silu_mul skipped where fused. */
+        {
+            const RadCtx c = run_case({ 1 }, {});
+            CHECK(count_issued(b, c, "exl3i_actq") > 0);
+            CHECK_EQ(count_issued(b, c, "silu_mul"), 0);
+            CHECK_EQ(count_issued_matching(b, c, "sigmoid_mul", [&](const RecOp&, const RecIssue& is) {
+                return is.op == l0.attn.op_gate || is.op == l1.attn.op_gate || is.op == l2.attn.op_gate;
+            }), 0);
+        }
+
+        /* Band 2: T == 4 (decode fallback without AQ: EXL3I_AQ_XB_ISSUE_ROWS == 1, EXL3I_AQ_MIN_ROWS == 512). */
+        {
+            const RadCtx c = run_case({ 1, 1, 1, 1 }, {});
+            CHECK_EQ(count_issued(b, c, "exl3i_actq"), 0);
+            CHECK_EQ(count_issued(b, c, "silu_mul"), 3);
+        }
+
+        /* Band 3: T == 512 (prefill int8 AQ band, pure non-absorbed: aq_out fires too). */
+        {
+            const RadCtx c = run_case({}, { 512 });
+            CHECK(count_issued(b, c, "exl3i_actq") >= 10);
+            CHECK_EQ(count_issued(b, c, "silu_mul"), 0);
+            CHECK_EQ(count_issued_matching(b, c, "sigmoid_mul", [&](const RecOp&, const RecIssue& is) {
+                return is.op == l0.attn.op_gate || is.op == l1.attn.op_gate || is.op == l2.attn.op_gate;
+            }), 0);
+        }
+
+        /* Band 4: Mixed decode + prefill T == 513 ({1}, {512}): g0 > 0 forces op_expand_gate / op_gate
+         * so aq_out does NOT issue while aq_in/aq_qa/aq_ffn_in/aq_down still issue. */
+        {
+            const RadCtx c = run_case({ 1 }, { 512 });
+            CHECK(count_issued(b, c, "exl3i_actq") >= 7);
+            CHECK_EQ(count_issued_matching(b, c, "exl3i_actq", [&](const RecOp&, const RecIssue& is) {
+                return is.op == l0.attn.aq_out.op || is.op == l1.attn.aq_out.op || is.op == l2.attn.aq_out.op;
+            }), 0);
+            CHECK_EQ(count_issued(b, c, "silu_mul"), 0);
+        }
+
+        /* Band 5: T == 512 compact tail pass on last layer (rows.ids != nullptr, 1 retained row):
+         * aq_in on layer 2 wrote m.tr.xn (`may_compact`), q_a/gate compact spans use aq == nullptr. */
+        {
+            auto k = kit(b, {}, { 512 }, 0);
+            k->b.positions_h = k->pos.data();
+            k->b.n_out = 1;
+            int32_t tail[] = { 1, 0, 0, 1, 0, 1, 511, 511 };
+            k->b.prefill_tail_h = tail;
+            RadCtx c{ .b = &b, .batch = &k->b };
+            hyv4flash::step(&c, &k->b);
+            if (!c.step_fail.empty()) fprintf(stderr, "%s\n", c.step_fail.c_str());
+            CHECK(c.step_fail.empty());
+            CHECK_LINT(b, &c);
+            CHECK_EQ(count_issued_matching(b, c, "exl3i_dense", [&](const RecOp&, const RecIssue& is) {
+                return is.op == l2.attn.q_a.op && is.n == 1;
+            }), 1);
+        }
+    }
+}
+
+TEST(exl3i_pipe_tail_and_fallback_and_mixed_weights) {
+    /* 1. pipe_tail at world = 2 with N = 1024 -> two 512-row Ffn::body chunks calling issue_rows. */
+    {
+        MetaKV mk = exl3_meta(true);
+        set_exl3_act_all(mk, "a8g128");
+        setenv("RADIANCE_HY4_PIPE", "1", 1);
+        setenv("RADIANCE_HY4_PIPE_MIN", "512", 1);
+        setenv("RADIANCE_HY4_PIPE_ROWS", "512", 1);
+        RadBuilder b;
+        exl3_trunk_encs(&b, true);
+        RadBuildCtx ctx = build_ctx(0, 2);
+        ctx.max_tok = 1024;
+        G3Env g3env;
+        const int rc = hyv4flash::declare(&b, mk.meta(), &ctx);
+        unsetenv("RADIANCE_HY4_PIPE");
+        unsetenv("RADIANCE_HY4_PIPE_MIN");
+        unsetenv("RADIANCE_HY4_PIPE_ROWS");
+        REQUIRE_EQ(rc, RAD_OK);
+
+        const auto& m = *hyv4flash::models[0];
+        const auto& l1 = m.layers.at(1);
+        REQUIRE(l1.ffn.aq_ffn_in.op != 0);
+        REQUIRE(l1.ffn.shared.aq_down.op != 0);
+
+        auto k = kit(b, {}, { 1024 }, 0);
+        k->b.positions_h = k->pos.data();
+        RadCtx c{ .b = &b, .batch = &k->b };
+        setenv("RADIANCE_HY4_PIPE_MIN", "512", 1);
+        setenv("RADIANCE_HY4_PIPE_ROWS", "512", 1);
+        hyv4flash::step(&c, &k->b);
+        unsetenv("RADIANCE_HY4_PIPE_MIN");
+        unsetenv("RADIANCE_HY4_PIPE_ROWS");
+        if (!c.step_fail.empty()) fprintf(stderr, "%s\n", c.step_fail.c_str());
+        CHECK(c.step_fail.empty());
+        CHECK_LINT(b, &c);
+
+        /* Both 512-row halves issued aq_ffn_in and shared.aq_down with n == 512 via issue_rows. */
+        CHECK_EQ(count_issued_matching(b, c, "exl3i_actq", [&](const RecOp&, const RecIssue& is) {
+            return is.op == l1.ffn.aq_ffn_in.op && is.n == 512;
+        }), 2);
+        CHECK_EQ(count_issued_matching(b, c, "exl3i_actq", [&](const RecOp&, const RecIssue& is) {
+            return is.op == l1.ffn.shared.aq_down.op && is.n == 512;
+        }), 2);
+    }
+
+    /* 2. Mixed exl3i (a8g128 + f16) + bf16 + i8 on attn_in / q_a_norm groups -> AQ cleanly off for mixed groups. */
+    {
+        MetaKV mk = exl3_meta(false);
+        set_exl3_act_all(mk, "a8g128");
+        char key[320];
+        for (int l = 0; l < 3; ++l) {
+            char wname[128];
+            std::snprintf(wname, sizeof wname, "blk.%d.attn_kv_a.weight", l);
+            REQUIRE_EQ(exl3_act_key(wname, key, sizeof key), 0);
+            mk.set(key, "f16");
+        }
+        RadBuilder b;
+        bf16_encs(&b);
+        b.encs.insert(b.encs.begin(), {
+            { "attn_q_a.", enc_exl3(48, false, 128, 256) },
+            { "attn_kv_a.", enc_exl3(48, false, 128, 256) },      /* f16 act mode */
+            { "attn_gate.", rad_enc_plain(RAD_BF16) },
+            { "attn_q_nope.", enc_exl3(48, false, 128, 128) },
+            { "attn_q_rope.", enc_i8(true) },
+        });
+        RadBuildCtx ctx = build_ctx(0, 1);
+        G3Env g3env;
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& m = *hyv4flash::models[0];
+        const auto& l0 = m.layers.at(0);
+        const auto& l2 = m.layers.at(2);
+        /* Dynamic subset on !entered_j (`l0`): a8g128 q_a / q_nope share aq_in / aq_qa with h_buf
+         * kept so f16 kv_a, bf16 gate, and i8 q_rope read BF16 outputs; on entered_j (`l2`, pre="none")
+         * only 1 AQ weight (< 2) leaves aq_in off. */
+        CHECK(l0.attn.aq_in.op != 0);
+        CHECK_EQ(l0.attn.aq_in.planes, 1);
+        CHECK_EQ(l0.attn.aq_in.h, m.tr.xn);
+        CHECK(l0.attn.aq_qa.op != 0);
+        CHECK_EQ(l0.attn.aq_qa.planes, 1);
+        CHECK_EQ(l0.attn.aq_qa.h, l0.attn.w.qa);
+        CHECK(l0.attn.q_a.is_exl3_aq());
+        CHECK(l0.attn.q_nope.is_exl3_aq());
+        CHECK(l0.attn.q_rope.i8);
+        CHECK_EQ(l2.attn.aq_in.op, (rad_op)0);
+        steps_clean_at(b, 0, 1);
+    }
+
+    /* 3. Undeclared exl3i_actq fallback -> zero AQ ops/buffers, normal dense EXL3 still runs cleanly. */
+    {
+        MetaKV mk = exl3_meta(false);
+        set_exl3_act_all(mk, "a8g128");
+        RadBuilder b;
+        exl3_trunk_encs(&b);
+        b.undeclared.insert("exl3i_actq");
+        RadBuildCtx ctx = build_ctx(0, 1);
+        G3Env g3env;
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& m = *hyv4flash::models[0];
+        CHECK_EQ(m.ab_trunk.buf, (rad_buf)0);
+        CHECK_EQ(m.ab_qa.buf, (rad_buf)0);
+        CHECK_EQ(m.ab_shared_ff.buf, (rad_buf)0);
+        CHECK_EQ(count_op(b, "exl3i_actq"), 0);
+        CHECK(count_op(b, "exl3i_dense") > 0);
+        steps_clean_at(b, 0, 1);
+    }
+}
+
+TEST(exl3i_lm_head_and_r16_and_dfly_refusal) {
+    /* 1. Standard exl3i lm_head at world = 1 & 2, with all-rows direct and gathered subsets, plus DFly refusal. */
+    for (int world : { 1, 2 }) {
+        MetaKV mk = dfly_meta();
+        mk.m.n_embd = 256;
+        mk.m.n_vocab = 256;
+        mk.m.n_ff = 256;
+        mk.set("q_lora_rank", "128");
+        mk.set("kv_lora_rank", "96");
+        mk.set("qk_nope_head_dim", "32");
+        mk.set("qk_rope_head_dim", "32");
+        mk.set("v_head_dim", "32");
+        mk.set("swa_qk_nope_head_dim", "32");
+        mk.set("swa_qk_rope_head_dim", "32");
+        mk.set("swa_v_head_dim", "32");
+        mk.set("index_head_dim", "128");
+        mk.set("dfly_mask_token_id", "255");
+        mk.m.n_head = mk.m.n_head_kv = 4;
+        mk.set("num_attention_heads", "4").set("swa_num_attention_heads", "4");
+        mk.set("index_n_heads", "4");
+        set_exl3_act_all(mk, "a8g128");
+
+        RadBuilder b;
+        bf16_encs(&b);
+        b.encs.insert(b.encs.begin(), {
+            { "attn_output.", rad_enc_plain(RAD_BF16) },
+            { "output.weight", enc_exl3(48, false, 256, 256) },
+        });
+        RadBuildCtx ctx = spec_ctx(0, world, 5);
+        G3Env g3env;
+        int rc = 0;
+        const std::string err = stderr_of([&] { rc = hyv4flash::declare(&b, mk.meta(), &ctx); });
+        if (rc != RAD_OK) fputs(err.c_str(), stderr);
+        REQUIRE_EQ(rc, RAD_OK);
+        const auto& m = *hyv4flash::models[0];
+        CHECK(m.head == 0);
+        CHECK(m.head_wt.is_exl3);
+        CHECK(!m.head_wt.r16);
+        CHECK(!m.df.served);
+        CHECK(err.find("target lm_head is exl3i") != std::string::npos);
+        CHECK_EQ(count_op(b, "logits_gemm"), 0);
+        const RecWeight* hr = find_w(b, "output.weight.record");
+        REQUIRE(hr != nullptr);
+        CHECK_EQ((int)hr->d.access, (int)RAD_ACCESS_VOCAB);
+        const RecBuf* fh = find_b(b, "final_hidden");
+        REQUIRE(fh != nullptr);
+        CHECK_EQ((int)fh->d.kind, (int)RAD_BUF_TRANSIENT);
+
+        /* Partial n_out < T (gather_rows -> logit_input) and full n_out == T (head_reads_all_rows -> final_hidden). */
+        {
+            auto k = kit(b, {}, { 4 }, 0);
+            k->b.positions_h = k->pos.data();
+            k->b.n_out = 1;
+            RadCtx c{ .b = &b, .batch = &k->b };
+            hyv4flash::step(&c, &k->b);
+            CHECK(c.step_fail.empty());
+            CHECK_LINT(b, &c);
+            CHECK_EQ(count_issued_matching(b, c, "exl3i_dense", [&](const RecOp&, const RecIssue& is) {
+                return is.op == m.op_head && is.opd[0].handle == m.logit_input;
+            }), 1);
+        }
+        {
+            auto k = kit(b, { 1, 1 }, {}, 0);
+            k->b.positions_h = k->pos.data();
+            k->b.n_out = 2;
+            RadCtx c{ .b = &b, .batch = &k->b };
+            hyv4flash::step(&c, &k->b);
+            CHECK(c.step_fail.empty());
+            CHECK_LINT(b, &c);
+            CHECK_EQ(count_issued_matching(b, c, "exl3i_dense", [&](const RecOp&, const RecIssue& is) {
+                return is.op == m.op_head && is.opd[0].handle == m.final_hidden;
+            }), 1);
+        }
+    }
+
+    /* 2. R16 exl3i lm_head: world == 1 succeeds; world == 2 is cleanly refused with RAD_E_UNSUPPORTED. */
+    {
+        RadEncoding r16{};
+        REQUIRE_EQ(exl3i_encoding_make_r16(48, EXL3I_CB_MAD, 0, 256, 256, &r16), RAD_OK);
+        for (int world : { 1, 2 }) {
+            MetaKV mk = exl3_meta(false);
+            set_exl3_act_all(mk, "a8g128");
+            RadBuilder b;
+            bf16_encs(&b);
+            b.encs.insert(b.encs.begin(), {
+                { "attn_output.", rad_enc_plain(RAD_BF16) },
+                { "output.weight", r16 },
+            });
+            RadBuildCtx ctx = build_ctx(0, world);
+            G3Env g3env;
+            int rc = 0;
+            stderr_of([&] { rc = hyv4flash::declare(&b, mk.meta(), &ctx); });
+            if (world == 1) {
+                REQUIRE_EQ(rc, RAD_OK);
+                CHECK(hyv4flash::models[0]->head_wt.r16);
+                steps_clean_at(b, 0, 1);
+            } else {
+                CHECK_EQ(rc, RAD_E_UNSUPPORTED);
+            }
+        }
+    }
+}

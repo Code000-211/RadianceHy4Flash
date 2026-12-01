@@ -175,6 +175,11 @@ struct Attn {
     /* K-50b: MB=4 tiled kv_expand_gate_quant lifts the 64-row cap for prefill chunks (up to 4096 rows). */
     static constexpr int64_t kFuseRows = 4096;
     Tap t_in_norm{}, t_q_resid{}, t_kv_latent{}, t_kv_rope{}, t_gate{}, t_o_proj{}, t_out{};
+    /* EXL3-V3 AQ v6 producer sites: trunk->attn input (xa), q_a norm (qa_out->w.qa), and o_proj (sigmoid_mul). */
+    rad::exl3::Exl3AqBuf* aq_trunk_buf = nullptr;
+    rad::exl3::Exl3Aq aq_in{}, aq_qa{}, aq_out{};
+    int aq_in_ix_key_plane = 0;
+    int aq_qa_ix_qn_plane = 0, aq_qa_ix_qr_plane = 0;
 
     /* G-3b: maps the three linears that read the attention norm's output (q_a, kv_a, the gate) and
      * returns the code form of q_a's weight, so the junction in front can decide whether to write the
@@ -199,7 +204,11 @@ struct Attn {
     int declare(RadBuilder* b, Names& nm, const Shape& shape, const Geom& geom, int l,
                 bool is_sliding, AttnWire& wire, rad_buf in, rad_buf outb, rad_kvgroup group,
                 int64_t block, const char* ap, bool first_of_group,
-                const ActFP8* in_codes = nullptr) {
+                const ActFP8* in_codes = nullptr,
+                rad::exl3::Exl3AqBuf* aq_trunk = nullptr, rad::exl3::Exl3AqBuf* aq_qa_buf = nullptr,
+                rad_buf tr_x = 0, rad_weight attn_gain = 0, bool entered_j = false,
+                bool may_compact = false, Lin* ix_key = nullptr, Lin* ix_qn = nullptr,
+                Lin* ix_qr = nullptr) {
         s = shape;
         g = geom;
         layer = l;
@@ -212,6 +221,7 @@ struct Attn {
         kv = group;
         bs = block;
         window = sliding ? s.window : 0;
+        aq_trunk_buf = aq_trunk;
         const int64_t T = g.max_tok, H = a.heads, L = s.kv_lora, R = a.qk_rope, N = a.qk_nope;
         const double theta = sliding ? s.theta_sliding : s.theta_sparse;
         const auto grp = grp_layer(l);
@@ -244,6 +254,47 @@ struct Attn {
         RAD_ARCH_TRY(part(nm.f("blk.%d.attn_q_rope.weight", l), N, R));
         q_nope.mapped = q_rope.mapped = true;
 
+        /* Prepare EXL3 weights first so Exl3Aq sites see every eligible consumer plane before
+         * declaring ops. Non-EXL3 weights are no-ops here beyond name mapping. */
+        RAD_ARCH_TRY(q_a.prepare(b, nm, g, nm.f("blk.%d.attn_q_a", l), s.q_lora, s.n_embd,
+                                 RAD_SHARD_NONE, grp, { nm.ckpt("%s.q_a_proj.weight", ap) }));
+        RAD_ARCH_TRY(q_nope.prepare(b, nm, g, nm.f("blk.%d.attn_q_nope", l), H * N, s.q_lora,
+                                    RAD_SHARD_ROW, grp, { qsrc }));
+        RAD_ARCH_TRY(q_rope.prepare(b, nm, g, nm.f("blk.%d.attn_q_rope", l), H * R, s.q_lora,
+                                    RAD_SHARD_ROW, grp, { qsrc }));
+        RAD_ARCH_TRY(kv_a.prepare(b, nm, g, nm.f("blk.%d.attn_kv_a", l), L + R, s.n_embd,
+                                  RAD_SHARD_NONE, grp,
+                                  { nm.ckpt("%s.kv_a_proj_with_mqa.weight", ap) }));
+        RAD_ARCH_TRY(gate.prepare(b, nm, g, nm.f("blk.%d.attn_gate", l), a.v_width(), s.n_embd,
+                                  RAD_SHARD_ROW, grp, { nm.ckpt("%s.linear_gate.weight", ap) }));
+
+        std::vector<const rad::exl3::Exl3DenseWeight*> ws_in;
+        for (Lin* lp : { &q_a, &kv_a, &gate, ix_key })
+            if (lp && lp->is_exl3_aq()) ws_in.push_back(&lp->exl3);
+        if (aq_trunk && ((!entered_j && !ws_in.empty()) || (entered_j && ws_in.size() >= 2))) {
+            const bool need_h_in = !entered_j &&
+                                   (!sliding || !q_a.is_exl3_aq() || !kv_a.is_exl3_aq() ||
+                                    !gate.is_exl3_aq() || taps_on() || calib_dir() != nullptr ||
+                                    may_compact);
+            RAD_ARCH_TRY(aq_in.declare_n(b, T, s.n_embd, entered_j ? "none" : "rmsnorm",
+                                         entered_j ? 0.0 : s.eps, 0.0, g.act_dtype,
+                                         ws_in.data(), (int)ws_in.size(), aq_trunk,
+                                         entered_j ? xa : tr_x, 0, entered_j ? 0 : attn_gain,
+                                         need_h_in ? xa : 0));
+        }
+        auto in_site = [&](const Lin& ln) -> const rad::exl3::Exl3Aq* {
+            return (aq_in.op && ln.is_exl3_aq()) ? &aq_in : nullptr;
+        };
+        auto in_plane = [&](const Lin& ln) -> int {
+            const int p = rad::exl3::Exl3Aq::plane_of(ws_in.data(), (int)ws_in.size(), &ln.exl3);
+            return p >= 0 ? p : 0;
+        };
+        aq_in_ix_key_plane = (ix_key && aq_in.op && ix_key->is_exl3_aq()) ? in_plane(*ix_key) : 0;
+
+        std::vector<const rad::exl3::Exl3DenseWeight*> ws_qa;
+        for (Lin* lp : { &q_nope, &q_rope, ix_qn, ix_qr })
+            if (lp && lp->is_exl3_aq()) ws_qa.push_back(&lp->exl3);
+
         /* The int8 inputs (Lin::feed): q_a, kv_a and the gate read the attention norm's output,
          * q_nope and q_rope the normed q residual; each group quantises once. Where both q_b
          * parts are rotated int8 of one form and libr4d serves it, the residual's norm writes
@@ -252,18 +303,22 @@ struct Attn {
         const CodeForm fn = code_form(b, nm.f("blk.%d.attn_q_nope.weight", l));
         qfuse = fused_quant_on() && fn.rot && fn.same(code_form(b, nm.f("blk.%d.attn_q_rope.weight", l))) &&
                 s.q_lora % fn.g8 == 0 && rad_op_declared(b, "rmsnorm_had_quant_i8g");
-        if (qfuse && !wire.qa_raw) {
+        const bool want_aq_qa = (aq_qa_buf != nullptr) && !ws_qa.empty() && !qfuse &&
+                                (s.q_lora % 128 == 0) && rad::exl3::exl3_aq_enabled() &&
+                                rad_op_declared(b, EXL3I_OP_ACTQ);
+        const bool want_qa_raw = qfuse || want_aq_qa;
+        if (want_qa_raw && !wire.qa_raw) {
             wire.qa_raw = decl_b(b, nm.f("%s.q_a_raw", sliding ? "sliding" : "sparse"), RAD_BF16,
                                  { T, s.q_lora });
             if (!wire.qa_raw) return RAD_E_INVAL;
         }
-        w.qa_raw = qfuse ? wire.qa_raw : 0;
-        qa_out = qfuse ? w.qa_raw : w.qa;
+        w.qa_raw = want_qa_raw ? wire.qa_raw : 0;
+        qa_out = want_qa_raw ? w.qa_raw : w.qa;
         q_a.lead = "attn_in";
         q_a.fed_codes = kv_a.fed_codes = gate.fed_codes = in_codes;   /* each takes them by its form */
-        RAD_ARCH_TRY(q_a.declare(b, nm, g, nm.f("blk.%d.attn_q_a", l), s.q_lora, s.n_embd,
-                                 RAD_SHARD_NONE, grp, { nm.ckpt("%s.q_a_proj.weight", ap) },
-                                 act(xa), qa_out));
+        RAD_ARCH_TRY(q_a.finish(b, nm, g, nm.f("blk.%d.attn_q_a", l), s.q_lora, s.n_embd,
+                                RAD_SHARD_NONE, grp, { nm.ckpt("%s.q_a_proj.weight", ap) },
+                                act(xa), qa_out, 0, {}, 0, 0, in_site(q_a), in_plane(q_a)));
         qa_gain = decl_f32(b, nm.f("blk.%d.attn_q_a_norm.weight", l),
                            nm.ckpt("%s.q_a_layernorm.weight", ap), { s.q_lora }, grp);
         if (!qa_gain) return RAD_E_INVAL;
@@ -289,13 +344,33 @@ struct Attn {
         }
         if (!qfuse) op_qa_norm = decl_rmsnorm(b, T, s.q_lora, s.eps, qa_gain, qa_out, w.qa);
         HY4_NEED(op_qa_norm, "rmsnorm");
+        if (want_aq_qa) {
+            const bool need_h_qa = !q_nope.is_exl3_aq() || !q_rope.is_exl3_aq() ||
+                                   (!sliding && (!ix_qn || !ix_qn->is_exl3_aq() ||
+                                                 !ix_qr || !ix_qr->is_exl3_aq())) ||
+                                   taps_on() || calib_dir() != nullptr;
+            RAD_ARCH_TRY(aq_qa.declare_n(b, T, s.q_lora, "rmsnorm", s.eps, 0.0, g.act_dtype,
+                                         ws_qa.data(), (int)ws_qa.size(), aq_qa_buf, qa_out, 0,
+                                         qa_gain, need_h_qa ? w.qa : 0));
+        }
+        auto qa_site = [&](const Lin& ln) -> const rad::exl3::Exl3Aq* {
+            return (aq_qa.op && ln.is_exl3_aq()) ? &aq_qa : nullptr;
+        };
+        auto qa_plane = [&](const Lin& ln) -> int {
+            const int p = rad::exl3::Exl3Aq::plane_of(ws_qa.data(), (int)ws_qa.size(), &ln.exl3);
+            return p >= 0 ? p : 0;
+        };
+        aq_qa_ix_qn_plane = (ix_qn && aq_qa.op && ix_qn->is_exl3_aq()) ? qa_plane(*ix_qn) : 0;
+        aq_qa_ix_qr_plane = (ix_qr && aq_qa.op && ix_qr->is_exl3_aq()) ? qa_plane(*ix_qr) : 0;
         if (qfuse) q_nope.fed_codes = q_rope.fed_codes = &qcodes;
         q_nope.lead = "q_res";
         q_rope.feed = &q_nope;
-        RAD_ARCH_TRY(q_nope.declare(b, nm, g, nm.f("blk.%d.attn_q_nope", l), H * N, s.q_lora,
-                                    RAD_SHARD_ROW, grp, { qsrc }, act(w.qa), w.q_nope));
-        RAD_ARCH_TRY(q_rope.declare(b, nm, g, nm.f("blk.%d.attn_q_rope", l), H * R, s.q_lora,
-                                    RAD_SHARD_ROW, grp, { qsrc }, act(w.qa), w.q_rope));
+        RAD_ARCH_TRY(q_nope.finish(b, nm, g, nm.f("blk.%d.attn_q_nope", l), H * N, s.q_lora,
+                                   RAD_SHARD_ROW, grp, { qsrc }, act(w.qa), w.q_nope,
+                                   0, {}, 0, 0, qa_site(q_nope), qa_plane(q_nope)));
+        RAD_ARCH_TRY(q_rope.finish(b, nm, g, nm.f("blk.%d.attn_q_rope", l), H * R, s.q_lora,
+                                   RAD_SHARD_ROW, grp, { qsrc }, act(w.qa), w.q_rope,
+                                   0, {}, 0, 0, qa_site(q_rope), qa_plane(q_rope)));
         /* K-02 (P-14's switch, RADIANCE_HY4_FUSE_QPROJ=0 keeps the two launches): q_nope and
          * q_rope over the one set of codes q_a's quantiser writes, in one launch at a decode step's
          * GEMV, where each of the two is launch and ramp cost. Taken only where the two are one
@@ -307,9 +382,10 @@ struct Attn {
 
         /* kv_a's rows are the latent then the shared rotary key (`kv_a_proj_with_mqa`). */
         kv_a.feed = &q_a;
-        RAD_ARCH_TRY(kv_a.declare(b, nm, g, nm.f("blk.%d.attn_kv_a", l), L + R, s.n_embd,
-                                  RAD_SHARD_NONE, grp,
-                                  { nm.ckpt("%s.kv_a_proj_with_mqa.weight", ap) }, act(xa), w.row));
+        RAD_ARCH_TRY(kv_a.finish(b, nm, g, nm.f("blk.%d.attn_kv_a", l), L + R, s.n_embd,
+                                 RAD_SHARD_NONE, grp,
+                                 { nm.ckpt("%s.kv_a_proj_with_mqa.weight", ap) }, act(xa), w.row,
+                                 0, {}, 0, 0, in_site(kv_a), in_plane(kv_a)));
         kv_gain = decl_f32(b, nm.f("blk.%d.attn_kv_a_norm.weight", l),
                            nm.ckpt("%s.kv_a_layernorm.weight", ap), { L }, grp);
         if (!kv_gain) return RAD_E_INVAL;
@@ -403,9 +479,11 @@ struct Attn {
         if (!kv_b || !sinks) return RAD_E_INVAL;
 
         gate.feed = &q_a;
-        RAD_ARCH_TRY(gate.declare(b, nm, g, nm.f("blk.%d.attn_gate", l), a.v_width(), s.n_embd,
-                                  RAD_SHARD_ROW, grp, { nm.ckpt("%s.linear_gate.weight", ap) },
-                                  act(xa), w.gate));
+        RAD_ARCH_TRY(gate.finish(b, nm, g, nm.f("blk.%d.attn_gate", l), a.v_width(), s.n_embd,
+                                 RAD_SHARD_ROW, grp, { nm.ckpt("%s.linear_gate.weight", ap) },
+                                 act(xa), w.gate, 0, {}, 0, 0,
+                                 (aq_in.op && gate.is_exl3_aq()) ? &aq_in : nullptr,
+                                 std::max(0, rad::exl3::Exl3Aq::plane_of(ws_in.data(), (int)ws_in.size(), &gate.exl3))));
         /* K-03: the gate reads q_a's codes and both are GEMVs at a decode step, so where the two
          * encodings agree one launch carries the pair -- q_a's part is the eight-wave one -- and the
          * gate's own launch stays the wider passes'. Its product is written at q_a's place, which is
@@ -558,9 +636,16 @@ struct Attn {
         HY4_NEED(op_gate, "gate_mul");
         /* o_proj reads the rank's heads (its columns) into a partial sum, reduced before the
          * sandwich norm. */
-        RAD_ARCH_TRY(out.declare(b, nm, g, nm.f("blk.%d.attn_output", l), s.n_embd, a.v_width(),
-                                 RAD_SHARD_COL, grp, { nm.ckpt("%s.o_proj.weight", ap) },
-                                 act(w.ag), w.o));
+        RAD_ARCH_TRY(out.prepare(b, nm, g, nm.f("blk.%d.attn_output", l), s.n_embd, a.v_width(),
+                                 RAD_SHARD_COL, grp, { nm.ckpt("%s.o_proj.weight", ap) }));
+        if (out.is_exl3_aq() && aq_trunk_buf && calib_dir() == nullptr) {
+            RAD_ARCH_TRY(aq_out.declare(b, T, a.v_width(), "sigmoid_mul", 0.0, 0.0, g.act_dtype,
+                                        { &out.exl3 }, aq_trunk_buf, w.ao, w.gate, 0,
+                                        calib_dir() ? w.ag : 0));
+        }
+        RAD_ARCH_TRY(out.finish(b, nm, g, nm.f("blk.%d.attn_output", l), s.n_embd, a.v_width(),
+                                RAD_SHARD_COL, grp, { nm.ckpt("%s.o_proj.weight", ap) },
+                                act(w.ag), w.o, 0, {}, 0, 0, aq_out.op ? &aq_out : nullptr, 0));
         /* G-3c (RADIANCE_HY4_FUSE_EXPAND_QUANT=0 keeps the expansion and the quantiser apart). Only
          * where o_proj reads rotated int8 codes of the 128 group its own quantiser writes, and no tap
          * or calibration reads the gated plane between. */
@@ -600,7 +685,9 @@ struct Attn {
 
     /* The front: projections, norms, rotary and the cache store. */
     bool front(RadCtx* c, const RadBatch* batch, const RadBatch* queries, QueryRows rows,
-               const StepPlan& p) const {
+               const StepPlan& p, const rad::exl3::Exl3Aq* aq_in_issued = nullptr,
+               const rad::exl3::Exl3Aq** aq_qa_out = nullptr) const {
+        if (aq_qa_out) *aq_qa_out = nullptr;
         const auto* kb = kv_batch(batch, kv);
         if (!kb || !kb->slot_mapping || !kb->block_table || !kb->seqused) {
             rad_step_fail(c, "hyv4flash: the latent cache's slot mapping, block table and "
@@ -615,6 +702,9 @@ struct Attn {
         };
         t_in_norm.step(c, brows(xa, T), T);
         const int64_t M = rows.n;
+        /* Compact tail pass (`rows.ids != nullptr`) reads non-zero src spans of bf16 `xa`, never
+         * `aq_in` (which quantized [0..T) from row 0). */
+        const rad::exl3::Exl3Aq* aqi = !rows.ids ? aq_in_issued : nullptr;
         /* kv_a can reuse the codes q_a normally makes. Produce their full plane even
          * when no query survives this chunk. A fused preceding junction already did so
          * when q_a itself is fed. */
@@ -622,19 +712,23 @@ struct Attn {
         if (full_codes)
             RAD_ISSUE_N(c, q_a.op_q, T, brows(xa, T), brows(q_a.q8, T), brows(q_a.s8, T));
         rows.spans([&](int64_t src, int64_t dst, int64_t count) {
-            q_a.step(c, act(xa), qa_out, T, src, count, dst, full_codes);
+            q_a.step(c, act(xa), qa_out, T, src, count, dst, full_codes, aqi);
         });
         if (M) {
-            if (qfuse)
-                RAD_ISSUE_N(c, op_qa_norm, M, brows(qa_out, M), RAD_NONE, RAD_W(qa_gain),
-                            brows(qcodes.q8, M), brows(qcodes.s8, M), brows(w.qa, M));
-            else
-                RAD_ISSUE_N(c, op_qa_norm, M, brows(qa_out, M), RAD_W(qa_gain), brows(w.qa, M));
+            const rad::exl3::Exl3Aq* aqq = aq_qa.issue(c, M);
+            if (aq_qa_out) *aq_qa_out = aqq;
+            if (!aqq) {
+                if (qfuse)
+                    RAD_ISSUE_N(c, op_qa_norm, M, brows(qa_out, M), RAD_NONE, RAD_W(qa_gain),
+                                brows(qcodes.q8, M), brows(qcodes.s8, M), brows(w.qa, M));
+                else
+                    RAD_ISSUE_N(c, op_qa_norm, M, brows(qa_out, M), RAD_W(qa_gain), brows(w.qa, M));
+            }
             t_q_resid.step(c, brows(w.qa, M), M);
-            q_nope.step(c, act(w.qa), w.q_nope, M);
-            q_rope.step(c, act(w.qa), w.q_rope, M);
+            q_nope.step(c, act(w.qa), w.q_nope, M, 0, 0, -1, false, aqq);
+            q_rope.step(c, act(w.qa), w.q_rope, M, 0, 0, -1, false, aqq);
         }
-        kv_a.step(c, act(xa), w.row, T);
+        kv_a.step(c, act(xa), w.row, T, 0, 0, -1, false, aq_in_issued);
         const RadOperand rpos = rope_pos_of(s, batch, T);
         const bool qrope_folded = fold_qrope(p);
         const int64_t half = (L + R) / 2;
@@ -676,7 +770,7 @@ struct Attn {
                             praw(kb->slot_mapping, RAD_I32, T), kv_cache(kv, layer));
         }
         rows.spans([&](int64_t src, int64_t dst, int64_t count) {
-            gate.step(c, act(xa), w.gate, T, src, count, dst);
+            gate.step(c, act(xa), w.gate, T, src, count, dst, false, aqi);
         });
         t_gate.step(c, brows(w.gate, M), M);
         return true;
@@ -825,12 +919,15 @@ struct Attn {
         if (p.nonabs && !selecting && p.T > p.DT) dense(c, batch, rows, p);
         /* the rows the fused expansion has not gated already */
         const int64_t g0 = op_expand_gate ? abs_rows : 0;
-        if (g0 < T) {
+        const rad::exl3::Exl3Aq* aqo = (g0 == 0 && aq_out.op && T >= aq_out.min_rows)
+                                           ? aq_out.issue(c, T)
+                                           : nullptr;
+        if (!aqo && g0 < T) {
             const int64_t vw = a.v_width();
             RAD_ISSUE_N(c, op_gate, T - g0, brow_slice(w.ao, g0, T - g0, vw),
                         brow_slice(w.gate, g0, T - g0, vw), brow_slice(w.ag, g0, T - g0, vw));
         }
-        out.step(c, act(w.ag), w.o, T, 0, 0, -1, fused_q);
+        out.step(c, act(w.ag), w.o, T, 0, 0, -1, fused_q, aqo);
         if (fused_tail) return;
         issue_all_reduce(c, op_ar, w.o, T, s.n_embd);
         t_o_proj.step(c, brows(w.o, T), T);

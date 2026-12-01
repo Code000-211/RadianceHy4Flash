@@ -7,6 +7,7 @@
 
 #include <arch/rad_arch.h>
 #include <arch/rad_fp8.h>
+#include <arch/exl3_dense_op.h>
 
 #include <cmath>
 #include <cstdio>
@@ -432,6 +433,15 @@ struct Lin : LinearFP8 {
      * both weights, so the two must be one encoding -- its planes' runs and row-blocks included,
      * which is what rad_enc_equal sees and what the fold needs to agree on. */
     RadEncoding wenc{};
+    /* EXL3-V3 (exl3i_dense + Exl3Aq): when `exl3.is_exl3`, `LinearFP8` fields remain cleared so
+     * `declare_dual`, `Dfly`, and `writes_own_only` treat it cleanly. */
+    rad::exl3::Exl3DenseWeight exl3{};
+    const rad::exl3::Exl3Aq* aq_site = nullptr;
+    int aq_plane = 0;
+    int64_t exl3_max_rows = 0;
+    bool exl3_prepared = false;
+    bool is_exl3() const { return exl3.is_exl3; }
+    bool is_exl3_aq() const { return rad::exl3::exl3_aq_weight(exl3); }
     ActFP8 with_codes(const ActFP8& a) const {
         ActFP8 r = a;
         if (q8 && !r.q8) {
@@ -448,14 +458,51 @@ struct Lin : LinearFP8 {
         }
         return r;
     }
-    int declare(RadBuilder* b, Names& nm, const Geom& g, const char* base, int64_t n_out,
+    int prepare(RadBuilder* b, Names& nm, const Geom& g, const char* base, int64_t n_out,
                 int64_t n_in, int shard, RadWeightGroup grp,
-                std::initializer_list<const char*> src, const ActFP8& a, rad_buf y,
-                int64_t max_rows = 0, std::initializer_list<int64_t> row_parts = {},
-                int64_t span_lo = 0, int64_t span_hi = 0) {
+                std::initializer_list<const char*> src, int64_t max_rows = 0,
+                std::initializer_list<int64_t> row_parts = {}, int64_t span_lo = 0,
+                int64_t span_hi = 0, uint32_t exl3_access = RAD_ACCESS_PER_TOKEN) {
         const char* wn = nm.f("%s.weight", base);
         if (!mapped) RAD_ARCH_TRY(map_linear(b, wn, src));   /* a row map is the caller's */
         mapped = true;
+        if (exl3_prepared) return RAD_OK;
+        RadEncoding e{};
+        if (weight_enc(b, wn, &e) && rad_enc_is(&e, EXL3I_SCHEME)) {
+            N = n_out;
+            K = n_in;
+            wenc = e;
+            bf16 = false;
+            i8 = false;
+            i8_rot = false;
+            iqr = false;
+            op_q = 0;
+            q8 = s8 = 0;
+            g8 = 0;
+            fed = false;
+            exl3_max_rows = max_rows > 0 ? max_rows : g.max_tok;
+            RAD_ARCH_TRY(rad::exl3::decl_exl3_weight_span(
+                b, wn, n_out, n_in, shard, grp, (int)row_parts.size(),
+                row_parts.size() ? row_parts.begin() : nullptr, &exl3, g.world,
+                span_lo, span_hi, 0, exl3_access));
+            exl3_prepared = true;
+        }
+        return RAD_OK;
+    }
+    int finish(RadBuilder* b, Names& nm, const Geom& g, const char* base, int64_t n_out,
+               int64_t n_in, int shard, RadWeightGroup grp,
+               std::initializer_list<const char*> src, const ActFP8& a, rad_buf y,
+               int64_t max_rows = 0, std::initializer_list<int64_t> row_parts = {},
+               int64_t span_lo = 0, int64_t span_hi = 0,
+               const rad::exl3::Exl3Aq* site = nullptr, int plane = 0) {
+        if (exl3.is_exl3) {
+            aq_site = (site && site->op && is_exl3_aq()) ? site : nullptr;
+            aq_plane = aq_site ? plane : 0;
+            op = rad::exl3::decl_exl3_proj(b, exl3_max_rows, N, K, g.dtype, exl3, a.x, y,
+                                           aq_site, aq_plane);
+            return op ? RAD_OK : RAD_E_INVAL;
+        }
+        const char* wn = nm.f("%s.weight", base);
         RadEncoding e{};
         const bool known = weight_enc(b, wn, &e);
         const bool plain = !known || (rad_enc_is(&e, "plain") && e.n_planes == 1 &&
@@ -504,6 +551,16 @@ struct Lin : LinearFP8 {
         return LinearFP8::declare(b, nm, gl, base, n_out, n_in, shard, grp, src, with_codes(a), y,
                                   max_rows, row_parts, span_lo, span_hi);
     }
+    int declare(RadBuilder* b, Names& nm, const Geom& g, const char* base, int64_t n_out,
+                int64_t n_in, int shard, RadWeightGroup grp,
+                std::initializer_list<const char*> src, const ActFP8& a, rad_buf y,
+                int64_t max_rows = 0, std::initializer_list<int64_t> row_parts = {},
+                int64_t span_lo = 0, int64_t span_hi = 0) {
+        RAD_ARCH_TRY(prepare(b, nm, g, base, n_out, n_in, shard, grp, src, max_rows, row_parts,
+                             span_lo, span_hi));
+        return finish(b, nm, g, base, n_out, n_in, shard, grp, src, a, y, max_rows, row_parts,
+                      span_lo, span_hi);
+    }
     /* One launch over this Lin's weight and `mate`'s, both over the codes this Lin's input was
      * quantised to (`mate` reads them: Lin::feed). Declared beside both Lins' own ops, taken at the
      * height it serves (kDualMaxM, the GEMV's); above it the two launches run. The pair must be one
@@ -551,8 +608,24 @@ struct Lin : LinearFP8 {
                     brow_slice(dual_y, yr, rows, dual_n));
     }
     void step(RadCtx* c, const ActFP8& a, rad_buf y, int64_t T, int64_t r0 = 0, int64_t rows = 0,
-              int64_t y0 = -1, bool codes_ready = false) const {
+              int64_t y0 = -1, bool codes_ready = false,
+              const rad::exl3::Exl3Aq* aq_issued = nullptr) const {
         const int64_t n = rows > 0 || !T ? rows : T - r0;
+        if (exl3.is_exl3) {
+            const int64_t yr = y0 < 0 ? r0 : y0;
+            if (r0 == 0 && (rows <= 0 || rows == T) && yr == 0) {
+                const rad::exl3::Exl3Aq* aq =
+                    (aq_issued && aq_site == aq_issued && aq_issued->takes(n)) ? aq_issued : nullptr;
+                rad::exl3::issue_exl3_proj(c, op, n, exl3, a.x, y, aq);
+            } else {
+                const rad::exl3::Exl3Aq* aq =
+                    (aq_issued && aq_site == aq_issued && aq_issued->takes(n) && !aq_issued->xb_at(n))
+                        ? aq_issued
+                        : nullptr;
+                rad::exl3::issue_exl3_proj_rows(c, op, r0, yr, n, N, K, exl3, a.x, y, aq);
+            }
+            return;
+        }
         /* The pair's second Lin: within the band the first Lin's launch writes this product. */
         if (dual_mate && n <= kDualMaxM) return;
         const ActFP8 in = with_codes(a);

@@ -129,13 +129,56 @@ struct Indexer {
     rad_op op_q_rows = 0, op_q_quant = 0, op_gate_f32 = 0;   /* RADIANCE_HY4_INDEXER=int8 */
     rad_op op_tap_zero = 0, op_tap_pool = 0, op_tap_ident = 0, op_tap_select = 0, op_tap_nsel0 = 0;
     Tap t_token_keys{}, t_group_keys{}, t_sel{}, t_nsel{}, t_score{};
+    bool weights_premapped = false;
+
+    /* Pre-maps and prepares EXL3 weights (no ops or KV groups declared) so Attn can include
+     * `key` in `aq_in` and `query_nope`/`query_rope` in `aq_qa`. */
+    int premap_weights(RadBuilder* b, Names& nm, const Shape& shape, const Geom& geom, int l,
+                       const char* ap) {
+        if (weights_premapped) return RAD_OK;
+        weights_premapped = true;
+        s = shape;
+        g = geom;
+        layer = l;
+        const int64_t D = s.ix_dim, R = s.sparse.qk_rope, Hi = s.ix_heads;
+        const auto grp = grp_layer(l);
+        const char* ip = nm.ckpt("%s.compressed_indexer", ap);
+        RAD_ARCH_TRY(key.prepare(b, nm, g, nm.f("blk.%d.index_key", l), D, s.n_embd,
+                                 RAD_SHARD_NONE, grp,
+                                 { nm.ckpt("%s.token_key_projection.weight", ip) }));
+        const char* qsrc = nm.ckpt("%s.query_projection.weight", ip);
+        auto part = [&](const char* name, int64_t off, int64_t width) -> int {
+            for (int64_t h0 = 0; h0 < Hi; h0 += 8) {
+                RadNameMap m = map_base(name, RAD_MAP_ROWS);
+                for (int64_t h = h0; h < std::min<int64_t>(h0 + 8, Hi); ++h) {
+                    m.src[m.n_src] = qsrc;
+                    m.src_index[m.n_src] = (int)(h * D + off);
+                    m.src_rows[m.n_src] = width;
+                    ++m.n_src;
+                }
+                RAD_ARCH_TRY(rad_decl_name_map(b, &m));
+            }
+            return RAD_OK;
+        };
+        RAD_ARCH_TRY(part(nm.f("blk.%d.index_query_nope.weight", l), 0, D - R));
+        RAD_ARCH_TRY(part(nm.f("blk.%d.index_query_rope.weight", l), D - R, R));
+        query_nope.mapped = query_rope.mapped = true;
+        RAD_ARCH_TRY(query_nope.prepare(b, nm, g, nm.f("blk.%d.index_query_nope", l),
+                                        Hi * (D - R), s.q_lora, RAD_SHARD_NONE, grp, { qsrc }));
+        RAD_ARCH_TRY(query_rope.prepare(b, nm, g, nm.f("blk.%d.index_query_rope", l),
+                                        Hi * R, s.q_lora, RAD_SHARD_NONE, grp, { qsrc }));
+        return RAD_OK;
+    }
 
     /* `index` is the indexer cache group, declared by the caller right before this (block 4,
      * claimed by idx_pool_gated); `tail` the raw-key ring, `attention` the sparse latent group. */
     int declare(RadBuilder* b, Names& nm, const Shape& shape, const Geom& geom, int l,
                 const IndexWire& wire, rad_buf in, rad_buf q_resid, rad_kvgroup index_group,
                 rad_kvgroup tail_group, rad_kvgroup attention, const char* ap,
-                bool first_of_group) {
+                bool first_of_group, const rad::exl3::Exl3Aq* aq_in = nullptr,
+                int aq_in_key_plane = 0, const rad::exl3::Exl3Aq* aq_qa = nullptr,
+                int aq_qa_qn_plane = 0, int aq_qa_qr_plane = 0) {
+        RAD_ARCH_TRY(premap_weights(b, nm, shape, geom, l, ap));
         s = shape;
         g = geom;
         w = wire;
@@ -156,9 +199,10 @@ struct Indexer {
         };
         RAD_ARCH_TRY(rad_bind_layer_kv(b, l, tail));
 
-        RAD_ARCH_TRY(key.declare(b, nm, g, nm.f("blk.%d.index_key", l), D, s.n_embd,
-                                 RAD_SHARD_NONE, grp,
-                                 { nm.ckpt("%s.token_key_projection.weight", ip) }, act(xa), w.tk));
+        RAD_ARCH_TRY(key.finish(b, nm, g, nm.f("blk.%d.index_key", l), D, s.n_embd,
+                                RAD_SHARD_NONE, grp,
+                                { nm.ckpt("%s.token_key_projection.weight", ip) }, act(xa), w.tk,
+                                0, {}, 0, 0, aq_in, aq_in_key_plane));
         key_gain = decl_f32(b, nm.f("blk.%d.index_key_norm.weight", l),
                             nm.ckpt("%s.token_key_norm.weight", ip), { D }, grp);
         wv = decl_f32(b, nm.f("blk.%d.index_pool_value.weight", l),
@@ -257,26 +301,12 @@ struct Indexer {
         /* The query side, like q_b: index_query's rows are head-major, a head's leading D - R
          * channels then its R rotated ones (HF's `_apply_partial_rotary_pos_emb`). */
         const char* qsrc = nm.ckpt("%s.query_projection.weight", ip);
-        auto part = [&](const char* name, int64_t off, int64_t width) -> int {
-            for (int64_t h0 = 0; h0 < Hi; h0 += 8) {
-                RadNameMap m = map_base(name, RAD_MAP_ROWS);
-                for (int64_t h = h0; h < std::min<int64_t>(h0 + 8, Hi); ++h) {
-                    m.src[m.n_src] = qsrc;
-                    m.src_index[m.n_src] = (int)(h * D + off);
-                    m.src_rows[m.n_src] = width;
-                    ++m.n_src;
-                }
-                RAD_ARCH_TRY(rad_decl_name_map(b, &m));
-            }
-            return RAD_OK;
-        };
-        RAD_ARCH_TRY(part(nm.f("blk.%d.index_query_nope.weight", l), 0, D - R));
-        RAD_ARCH_TRY(part(nm.f("blk.%d.index_query_rope.weight", l), D - R, R));
-        query_nope.mapped = query_rope.mapped = true;
-        RAD_ARCH_TRY(query_nope.declare(b, nm, g, nm.f("blk.%d.index_query_nope", l), Hi * (D - R),
-                                        s.q_lora, RAD_SHARD_NONE, grp, { qsrc }, act(qa), w.iqn));
-        RAD_ARCH_TRY(query_rope.declare(b, nm, g, nm.f("blk.%d.index_query_rope", l), Hi * R,
-                                        s.q_lora, RAD_SHARD_NONE, grp, { qsrc }, act(qa), w.iqr));
+        RAD_ARCH_TRY(query_nope.finish(b, nm, g, nm.f("blk.%d.index_query_nope", l), Hi * (D - R),
+                                       s.q_lora, RAD_SHARD_NONE, grp, { qsrc }, act(qa), w.iqn,
+                                       0, {}, 0, 0, aq_qa, aq_qa_qn_plane));
+        RAD_ARCH_TRY(query_rope.finish(b, nm, g, nm.f("blk.%d.index_query_rope", l), Hi * R,
+                                       s.q_lora, RAD_SHARD_NONE, grp, { qsrc }, act(qa), w.iqr,
+                                       0, {}, 0, 0, aq_qa, aq_qa_qr_plane));
         /* K-49: Hi heads of rope a row, so over a prefill chunk this is the other rope where the
          * row form divides the `sincosf` by the head count. The drafter's own rope (dfly.h:634)
          * is the same op over the draft block's rows -- min(max_tok, seqs * block), dfly.h:358 --
@@ -375,7 +405,8 @@ struct Indexer {
     /* The key side, every step; the query side and the selection on a selecting step. Issued after
      * the attention's front (it reads q_resid, `qa`). */
     bool step(RadCtx* c, const RadBatch* batch, const StepPlan& p, const RadBatch* queries, QueryRows rows,
-              const SelOut* sel_out = nullptr) const {
+              const SelOut* sel_out = nullptr, const rad::exl3::Exl3Aq* aq_in = nullptr,
+              const rad::exl3::Exl3Aq* aq_qa = nullptr) const {
         const auto* ib = kv_batch(batch, index);
         const auto* tb = kv_batch(batch, tail);
         const auto* ab = kv_batch(batch, attn);
@@ -402,7 +433,7 @@ struct Indexer {
             return false;
         }
         const RadOperand rope = s.mrope ? praw2(batch->rope_pos, RAD_I32, 3, T) : RAD_NONE;
-        key.step(c, act(xa), w.tk, T);
+        key.step(c, act(xa), w.tk, T, 0, 0, -1, false, aq_in);
         RAD_ISSUE_N(c, op_key_norm, T, brows(w.tk, T), RAD_W(key_gain), brows(w.tk, T));
         t_token_keys.step(c, brows(w.tk, T), T);
         if (op_front) {
@@ -452,8 +483,8 @@ struct Indexer {
         const int64_t M = rows.n;
         const RadOperand qcu = praw(queries->cu_seqlens, RAD_I32, S + 1);
         const RadOperand qpos = praw(queries->positions, RAD_I32, M);
-        query_nope.step(c, act(qa), w.iqn, M);
-        query_rope.step(c, act(qa), w.iqr, M);
+        query_nope.step(c, act(qa), w.iqn, M, 0, 0, -1, false, aq_qa);
+        query_rope.step(c, act(qa), w.iqr, M, 0, 0, -1, false, aq_qa);
         RAD_ISSUE_N(c, op_q_rope, M, brows(w.iqr, M), rope_pos_of(s, queries, M));
         RadOperand qn = brows(w.iq, M), qr = qn;
         qn.cols = D - R;

@@ -206,6 +206,7 @@ struct Model {
             logits = 0;
     rad_kvgroup kv_sparse = 0, kv_sliding = 0, kv_index = 0, kv_tail = 0, kv_engram = 0;
     rad_weight token = 0, head = 0, final_gain = 0;
+    rad::exl3::Exl3DenseWeight head_wt{};
     rad_op embed = 0, op_stream = 0, op_norm = 0, op_gather = 0, op_head = 0;
     Hyper hc_head{};
     std::vector<Layer> layers;
@@ -218,6 +219,7 @@ struct Model {
     bool force_absorbed = false;
     Calib calib{};   /* --calib-dir: the trunk's Hessians (hyv4flash_calib.h) */
     Codes codes{};   /* the int8 trunk linears' code pair (hyv4flash_common.h, Lin) */
+    rad::exl3::Exl3AqBuf ab_trunk{}, ab_qa{}, ab_shared_ff{};
     Vision vision{}; /* the tower, served on encoder passes (hyv4flash_vision.h) */
     /* A media step's encoder rows, every rank's: the core hands rank 0 the rows and the others
      * zeros (RadBatch::mm_rows), and the embedding here is replicated, so the rows are summed
@@ -806,6 +808,39 @@ static int buffers(RadBuilder* b, Model& m) {
     }
     m.ew.pf = &m.eg_pf;   /* M-18b: the step-start prefetch registry (Engram::declare) */
     if (!s.engram_layers.empty()) RAD_ARCH_TRY(m.ew.declare(b, nm, s, g));
+    /* EXL3-V3 AQ v6 shared buffers (lazily declared by the first site that activates):
+     * - ab_trunk: sequential trunk sites (attn_in, o_proj, ffn_in, dense down).
+     * - ab_qa: q_a_norm (q_nope, q_rope, ix.query_nope, ix.query_rope), separate from ab_trunk
+     *   because kv_a, gate, and ix.key still read aq_in after aq_qa runs inside Attn::front.
+     * - ab_shared_ff: dedicated to shared.aq_down so SharedSide (F5) marks only it concurrent. */
+    int64_t max_v_width = 0;
+    if (any_sparse) max_v_width = std::max(max_v_width, s.sparse_r.v_width());
+    if (any_sliding) max_v_width = std::max(max_v_width, s.sliding_r.v_width());
+    const int64_t max_ff_r = any_dense ? s.n_ff_r : 0;
+    m.ab_trunk.name = nm.f("exl3_aq_trunk");
+    m.ab_trunk.rows = T;
+    m.ab_trunk.width = rad::exl3::exl3_aq_row_width({
+        { E, 4 }, { max_v_width, 1 }, { max_ff_r, 1 }, { s.latent, 1 }
+    });
+    m.ab_trunk.name_xb = nm.f("exl3_aq_trunk_xb");
+    m.ab_trunk.rows_xb = std::min<int64_t>(T, EXL3I_AQ_XB_ISSUE_ROWS);
+    m.ab_trunk.width_xb = rad::exl3::exl3_aq_xb_row_width({
+        { E, 4 }, { max_v_width, 1 }, { max_ff_r, 1 }, { s.latent, 1 }
+    });
+    m.ab_qa.name = nm.f("exl3_aq_qa");
+    m.ab_qa.rows = T;
+    m.ab_qa.width = rad::exl3::exl3_aq_row_width({ { s.q_lora, 4 } });
+    m.ab_qa.name_xb = nm.f("exl3_aq_qa_xb");
+    m.ab_qa.rows_xb = std::min<int64_t>(T, EXL3I_AQ_XB_ISSUE_ROWS);
+    m.ab_qa.width_xb = rad::exl3::exl3_aq_xb_row_width({ { s.q_lora, 4 } });
+    if (any_moe) {
+        m.ab_shared_ff.name = nm.f("exl3_aq_shared_ff");
+        m.ab_shared_ff.rows = T;
+        m.ab_shared_ff.width = rad::exl3::exl3_aq_row_width({ { s.n_ff_shared_r, 1 } });
+        m.ab_shared_ff.name_xb = nm.f("exl3_aq_shared_ff_xb");
+        m.ab_shared_ff.rows_xb = std::min<int64_t>(T, EXL3I_AQ_XB_ISSUE_ROWS);
+        m.ab_shared_ff.width_xb = rad::exl3::exl3_aq_xb_row_width({ { s.n_ff_shared_r, 1 } });
+    }
     return RAD_OK;
 }
 
@@ -867,11 +902,19 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
                                s.kv_lora, a.qk_rope);
     if (!kv) return RAD_E_INVAL;
     const int64_t block = lay.sliding ? (int64_t)RAD_KV_BLOCK : s.ix_pool;
+    if (!lay.sliding) RAD_ARCH_TRY(lay.ix.premap_weights(b, nm, s, g, l, ap));
+    const bool entered_j = (l > 0 && lay.engram < 0 && (bool)m.layers[(size_t)l - 1].j_end);
+    const bool may_compact = (l + 1 == s.n_layer && !taps_on() && calib_dir() == nullptr);
     RAD_ARCH_TRY(lay.attn.declare(b, nm, s, g, l, lay.sliding,
                                   lay.sliding ? m.aw_sliding : m.aw_sparse, m.tr.xn, m.tr.y, kv,
                                   block, ap, first_kv,
                                   l > 0 && lay.engram < 0 ? m.layers[(size_t)l - 1].j_end.codes_if()
-                                                          : nullptr));
+                                                          : nullptr,
+                                  &m.ab_trunk, &m.ab_qa, m.tr.x, lay.attn_gain, entered_j,
+                                  may_compact,
+                                  lay.sliding ? nullptr : &lay.ix.key,
+                                  lay.sliding ? nullptr : &lay.ix.query_nope,
+                                  lay.sliding ? nullptr : &lay.ix.query_rope));
     if (!lay.sliding) {
         if (!m.kv_tail) {
             RadKVGroupDecl d{};
@@ -904,7 +947,11 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
             RAD_ARCH_TRY(rad_kv_group_dense_read(b, m.kv_index));
         }
         RAD_ARCH_TRY(lay.ix.declare(b, nm, s, g, l, m.iw, m.tr.xn, lay.attn.w.qa, m.kv_index,
-                                    m.kv_tail, kv, ap, first_ix));
+                                    m.kv_tail, kv, ap, first_ix,
+                                    lay.attn.aq_in.op ? &lay.attn.aq_in : nullptr,
+                                    lay.attn.aq_in_ix_key_plane,
+                                    lay.attn.aq_qa.op ? &lay.attn.aq_qa : nullptr,
+                                    lay.attn.aq_qa_ix_qn_plane, lay.attn.aq_qa_ix_qr_plane));
         RAD_ARCH_TRY(m.df.declare_snap(b, nm, s, g, l, m.iw));
     }
     RAD_ARCH_TRY(lay.attn.declare_core(b, nm, ap, lay.sliding ? 0 : m.iw.sel,
@@ -941,7 +988,9 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
                                    &lay.hc_ffn, lay.ffn_gain, m.tr.xn, 0, lay.attn.op_ar, jq));
     RAD_ARCH_TRY(lay.t_ffn_in.declare(b, nm, T, "ffn_in_norm", l, RAD_BF16, E, m.tr.xn));
     RAD_ARCH_TRY(lay.ffn.declare(b, nm, s, g, l, m.tr.xn, m.tr.y, m.mw, m.dense_gu, &m.dense_ff,
-                                 m.dense_out, msrc, lay.j_mid.codes_if(), &m.mw.sff));
+                                 m.dense_out, msrc, lay.j_mid.codes_if(), &m.mw.sff,
+                                 &m.ab_trunk, &m.ab_shared_ff, (bool)lay.j_mid, m.tr.x,
+                                 lay.ffn_gain));
     RAD_ARCH_TRY(lay.hc_ffn.declare_post(b, s, T, m.tr.h, m.tr.post, m.tr.y));
     /* An Engram opens the next layer: the junction stops behind the write (tail 0). */
     for (int e : s.engram_layers)
@@ -1066,6 +1115,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.codes.nm = &nm;
     m.codes.rows = g.max_tok;
     const CodesScope codes_scope(&m.codes);
+    const rad::exl3::Exl3ActScope exl3_act_scope(meta, "hyv4flash");
     {
         const char* e = std::getenv("RADIANCE_HY4_PREFILL");
         m.force_absorbed = e && !std::strcmp(e, "absorbed");
@@ -1090,28 +1140,45 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!is_plain_bf16(b, token))
         return refuse("the token embedding is read by embed_lookup as plain bf16; convert it "
                       "without a recipe rule");
-    /* The head is bf16 or what a recipe made of it: declared over all its planes at the codes'
-     * dtype, read by the `logits_gemm` whose layout takes that encoding (int8 codes with a bf16
-     * scale per [1 x 128], qwen4exp_fp8's head). */
+    /* The head is bf16, int8 (qwen4exp_fp8), or exl3i: declared over all its planes at the
+     * codes' dtype (bf16/i8 for `logits_gemm`) or as an Exl3DenseWeight (`exl3i_dense`). */
+    bool head_exl3 = false;
     {
         RadEncoding e{};
         if (weight_enc(b, headn, &e) && !is_plain_bf16(b, headn) && !linear_is_w8(e)) {
-            char en[256];
-            rad_enc_format(&e, en, sizeof en);
-            fprintf(stderr, "radiance: hyv4flash: the lm_head is %s; it is served bf16 or int8 "
-                            "(i8*bf16[1x128], unrotated)\n", en);
-            return RAD_E_DTYPE;
+            if (rad_enc_is(&e, EXL3I_SCHEME)) {
+                head_exl3 = true;
+            } else {
+                char en[256];
+                rad_enc_format(&e, en, sizeof en);
+                fprintf(stderr, "radiance: hyv4flash: the lm_head is %s; it is served bf16, int8 "
+                                "(i8*bf16[1x128], unrotated), or exl3i\n", en);
+                return RAD_E_DTYPE;
+            }
         }
     }
     /* The embedding is replicated (no reduction behind the lookup); the head is split by
      * vocabulary, each rank's logits [rows, n_vocab / world] (Geom::n_vocab, vocab_off). */
     m.token = decl_w(b, token, RAD_BF16, { s.n_vocab, s.n_embd }, RAD_ACCESS_VOCAB, RAD_SHARD_NONE,
                      grp_model());
-    m.head = decl_w(b, headn, weight_codes_dtype(b, headn, RAD_BF16), { g.n_vocab, s.n_embd },
-                    RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    if (head_exl3) {
+        RAD_ARCH_TRY(rad::exl3::decl_exl3_weight(b, headn, g.n_vocab, s.n_embd, RAD_SHARD_ROW,
+                                                 grp_model(), 0, nullptr, &m.head_wt, g.world,
+                                                 RAD_ACCESS_VOCAB));
+        if (m.head_wt.r16 && g.world > 1) {
+            fprintf(stderr, "radiance: hyv4flash: r16 exl3i lm_head requires world_size == 1 (got %lld)\n",
+                    (long long)g.world);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (m.df.served)
+            m.df.refuse("target lm_head is exl3i (Dfly2 logits_gemm reads plain bf16 or i8)");
+    } else {
+        m.head = decl_w(b, headn, weight_codes_dtype(b, headn, RAD_BF16), { g.n_vocab, s.n_embd },
+                        RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    }
     m.final_gain = decl_f32(b, nm.f("output_norm.weight"), "model.norm.weight", { s.n_embd },
                             grp_model());
-    if (!m.token || !m.head || !m.final_gain) return RAD_E_INVAL;
+    if (!m.token || (!head_exl3 && !m.head) || !m.final_gain) return RAD_E_INVAL;
     m.n_weights += 3;
 
     /* The routed arms' format, before any buffer (MoeFP8::probe maps each probed expert). */
@@ -1278,10 +1345,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                      {}, { m.final_hidden }, { m.logit_input });
     /* P-08: the direct head reads `final_hidden` in place of the gather; the declared read keeps
      * it live at this op now that a step-lifetime plane may be transient (P-09). */
-    m.op_head = mk(b, "logits_gemm",
-                   { RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
-                     RAD_INT("n_embd", E), RAD_STR("dtype", "bf16") },
-                   { m.head }, { m.logit_input, m.final_hidden }, { m.logits });
+    if (m.head_wt.is_exl3) {
+        m.op_head = rad::exl3::decl_exl3_proj(b, g.max_logit_rows, g.n_vocab, E, "bf16",
+                                              m.head_wt, m.logit_input, m.logits, nullptr);
+        if (m.op_head && rad_op_reads(b, m.op_head, &m.final_hidden, 1) != RAD_OK)
+            return RAD_E_INVAL;
+    } else {
+        m.op_head = mk(b, "logits_gemm",
+                       { RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
+                         RAD_INT("n_embd", E), RAD_STR("dtype", "bf16") },
+                       { m.head }, { m.logit_input, m.final_hidden }, { m.logits });
+    }
     HY4_NEED(m.op_norm && m.op_gather && m.op_head, "rmsnorm / gather_rows / logits_gemm");
     RAD_ARCH_TRY(m.calib.output(b, g, s, m.final_hidden));
 
@@ -1525,7 +1599,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (!entered) l.hc_attn.pre(c, m.tr.h, m.tr.x, m.tr.post, T);
         l.t_attn_x.step(c, brows(m.tr.x, T), T);
         l.t_attn_post.step(c, brows(m.tr.post, T), T);
-        if (!entered)
+        const rad::exl3::Exl3Aq* aq_in = l.attn.aq_in.issue(c, T);
+        if (!entered && !aq_in)
             RAD_ISSUE_N(c, l.op_attn_norm, T, brows(m.tr.x, T), RAD_W(l.attn_gain), brows(m.tr.xn, T));
         StepPlan lp = p;
         const int32_t* meta = batch->prefill_tail_h;
@@ -1556,7 +1631,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 queries = &compact;
             }
         }
-        if (!l.attn.front(c, batch, queries, rows, lp)) return;
+        const rad::exl3::Exl3Aq* aq_qa = nullptr;
+        if (!l.attn.front(c, batch, queries, rows, lp, aq_in, &aq_qa)) return;
         m.calib.after_front(c, (int)i, l.attn, T);
         /* A pass on a streamed group's ring attends through the selection at every context
          * (hyv4flash_attn.h); every sparse layer of a pass agrees, the view being the pass's. */
@@ -1571,7 +1647,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                             m.df.snaps((int)i);
         SelOut so{};
         if (direct) so = m.df.snap_out((int)i);
-        if (!l.sliding && !l.ix.step(c, batch, lp, queries, rows, direct ? &so : nullptr)) return;
+        if (!l.sliding && !l.ix.step(c, batch, lp, queries, rows, direct ? &so : nullptr, aq_in, aq_qa)) return;
         if (!rows.n) {
             const auto* kb = kv_batch(batch, l.attn.kv);
             if (!l.j_mid && kb && kb->stream) kv_stage_next(c, l.attn.kv, l.attn.layer);
@@ -1629,7 +1705,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (!jm) l.hc_ffn.pre(c, m.tr.h, m.tr.x, m.tr.post, rows.n);
         l.t_ffn_x.step(c, brows(m.tr.x, rows.n), rows.n);
         l.t_ffn_post.step(c, brows(m.tr.post, rows.n), rows.n);
-        if (!jm)
+        const rad::exl3::Exl3Aq* aq_ffn = (!pipe_tail || rows.ids) ? l.ffn.aq_ffn_in.issue(c, rows.n) : nullptr;
+        if (!jm && !aq_ffn)
             RAD_ISSUE_N(c, l.op_ffn_norm, rows.n, brows(m.tr.x, rows.n), RAD_W(l.ffn_gain), brows(m.tr.xn, rows.n));
         l.t_ffn_in.step(c, brows(m.tr.xn, rows.n), rows.n);
         m.calib.after_ffn_norm(c, (int)i, rows.n);
@@ -1663,7 +1740,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
             entered = je && l.j_end.tail;
             continue;
         }
-        if (!l.ffn.step(c, queries, je)) return;
+        if (!l.ffn.step(c, queries, je, aq_ffn)) return;
         if (je) {
             junction(l.j_end);
             l.ffn.tail_taps(c, rows.n);
@@ -1695,14 +1772,24 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (head_reads_all_rows(batch, p)) {
             /* P-08: every row outputs, so out_ids is 0..T-1 and the gather would copy
              * final_hidden onto itself; the head reads final_hidden directly. */
-            RAD_ISSUE_N(c, m.op_head, batch->n_out, brows(m.final_hidden, T), RAD_W(m.head),
-                        brows(m.logits, batch->n_out));
+            if (m.head_wt.is_exl3) {
+                rad::exl3::issue_exl3_proj(c, m.op_head, batch->n_out, m.head_wt,
+                                           m.final_hidden, m.logits, nullptr);
+            } else {
+                RAD_ISSUE_N(c, m.op_head, batch->n_out, brows(m.final_hidden, T), RAD_W(m.head),
+                            brows(m.logits, batch->n_out));
+            }
         } else {
             RAD_ISSUE_N(c, m.op_gather, batch->n_out, brows(m.final_hidden, T),
                         praw(batch->out_ids, RAD_I32, batch->n_out),
                         brows(m.logit_input, batch->n_out));
-            RAD_ISSUE_N(c, m.op_head, batch->n_out, brows(m.logit_input, batch->n_out), RAD_W(m.head),
-                        brows(m.logits, batch->n_out));
+            if (m.head_wt.is_exl3) {
+                rad::exl3::issue_exl3_proj(c, m.op_head, batch->n_out, m.head_wt,
+                                           m.logit_input, m.logits, nullptr);
+            } else {
+                RAD_ISSUE_N(c, m.op_head, batch->n_out, brows(m.logit_input, batch->n_out), RAD_W(m.head),
+                            brows(m.logits, batch->n_out));
+            }
         }
     }
     m.calib.after_step(c, T);
