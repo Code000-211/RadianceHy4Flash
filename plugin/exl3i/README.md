@@ -46,12 +46,15 @@ make a trunk linear (gate_up stacked: gate rows then up rows with `suh.1`; down 
 | `exl3i_moe_down` | device | the same over the sorted `h` rows (read as given with `h_rot = 1`), bf16 `y` |
 | `ref_moe_exl3i_gate_up`, `ref_moe_exl3i_down` | host | the references (`moe_ref.c`): the contract step for step, the oracle's decode |
 
-- **Forms.** DECODE (a pass of at most 16 tokens: one 16-row tile a workgroup, the workgroup rotates its own rows, two
-  dispatches an op) and PREFILL (4 tiles = 64 rows a workgroup, a prep dispatch rotates the rows, three dispatches). Both
+- **Forms.** DECODE (a pass of at most 16 tokens: one 16-row tile a workgroup, the workgroup discovers its unit from
+  `expert_offset`, rotates its own rows, and zeroes unowned rows in idle blocks -- one dispatch an op) and PREFILL (4
+  tiles = 64 rows a workgroup, a units dispatch and a prep dispatch before the GEMM -- three dispatches). Both
   give the same bits for a row (`test_moe` B). `EXL3I_MOE_FORM=decode|prefill` forces one (tests, benches).
-- **Units.** `exl3i_moe_units_kernel` turns `expert_offset` into (expert, row range) units once a launch and zeroes the
-  rows no expert owns; an empty expert costs nothing, a long run is several units. The scratch holds the unit table and
-  the rotated rows; nothing persists between launches (no counters).
+- **Units.** In prefill, `exl3i_moe_units_kernel` turns `expert_offset` into (expert, row range) units once a launch and
+  zeroes the rows no expert owns; in decode (`rw == 16`), `exl3i_moe_gemm_kernel` (`MT == 1`) performs both in-kernel
+  (`moe_find_unit` + `moe_zero_unowned`) without launching `exl3i_moe_units_kernel`. An empty expert costs nothing, a
+  long run is several units. The scratch holds the unit table (prefill) and the rotated rows; nothing persists between
+  launches (no counters).
 - **Activations: f16** (the input rotated to fp16, f16 WMMA) -- the shared stock schema carries no activation key; the
   dense op's A8 path starts at 512 real rows of ONE weight; a routed run is rarely that long, so an A8 form for experts
   is its own design (open).

@@ -18,6 +18,7 @@
 //      (the 1/64 bound).
 //   G  glu: explicit "silu" is bit-identical to absent `glu`; "gelu_tanh" moves h and y and preserves the h_rot pair.
 #include "moe_fixture.h"
+#include "exl3i_moe_dev.h"
 
 using namespace moefx;
 
@@ -91,6 +92,14 @@ static void test_invariants(int m) {
     /* the zero rule, and every owned row written */
     const int64_t T = c.rt.T;
     long zbad = 0, wbad = 0, zrows = 0;
+    int64_t nu16 = 0;
+    for (int64_t e = 0; e < ne; ++e) {
+        const int64_t len = c.rt.off[(size_t)e + 1] - c.rt.off[(size_t)e];
+        if (len > 0) nu16 += (len + 15) / 16;
+    }
+    if (c.rt.off[0] > 0 || c.rt.off[ne] < T) {
+        if (nu16 >= exl3i_moe_max_units(T, ne, 16)) fail("B: owned < T must leave >= 1 idle block for decode zeroing");
+    }
     for (int64_t i = 0; i < T; ++i) {
         const bool zero = i < c.rt.off[0] || i >= c.rt.off[ne] || c.rt.sorted[i] < 0;
         zrows += zero;
@@ -501,6 +510,46 @@ static void test_refusals_up() {
     }
 }
 
+static void test_decode_unit_bounds() {
+    static_assert(EXL3I_MOE_MT > 1 && EXL3I_MOE_GU_MT > 1, "MT == 1 uniquely identifies decode");
+    long cases = 0;
+    auto check_off = [&](const std::vector<int32_t>& off, int64_t ne, int64_t T) {
+        int64_t nu = 0;
+        for (int64_t e = 0; e < ne; ++e) {
+            const int64_t len = off[(size_t)e + 1] - off[(size_t)e];
+            if (len > 0) nu += (len + 15) / 16;
+        }
+        const int64_t max_u = exl3i_moe_max_units(T, ne, 16);
+        const int64_t owned = off[(size_t)ne] - off[0];
+        if (nu > max_u) fail("J: nu > exl3i_moe_max_units");
+        if (owned < T && nu > max_u - 1) fail("J: owned < T but nu == max_units (no idle block)");
+        ++cases;
+    };
+    for (int64_t ne : { 1, 9, 128, 256, 512 }) {
+        for (int64_t T : { 1, 2, 3, 7, 15, 16, 17, 32, 64, 128, 256 }) {
+            check_off(std::vector<int32_t>((size_t)ne + 1, 0), ne, T);                   // all dropped
+            check_off(std::vector<int32_t>((size_t)ne + 1, (int32_t)T), ne, T);          // all protected
+            {   // single active expert with protect + tail drop
+                std::vector<int32_t> off((size_t)ne + 1, T > 2 ? 1 : 0);
+                for (int64_t e = ne / 2 + 1; e <= ne; ++e) off[(size_t)e] = (int32_t)(T > 3 ? T - 1 : T);
+                check_off(off, ne, T);
+            }
+            {   // all experts 1 token (up to min(ne, T))
+                std::vector<int32_t> off((size_t)ne + 1, 0);
+                int32_t pos = T > 1 ? 1 : 0;
+                for (int64_t e = 0; e < ne; ++e) { off[(size_t)e] = pos; if (pos < T) ++pos; }
+                off[(size_t)ne] = pos;
+                check_off(off, ne, T);
+            }
+        }
+        for (int ntok : { 1, 4, 16 }) {
+            Routing rt = make_routing(ntok, std::min<int64_t>(16, ne), ne, 1, ntok > 1 ? 2 : 0, 64, 2);
+            check_off(rt.off, ne, rt.T);
+        }
+    }
+    std::printf("J decode unit bounds: %ld routing cases across ne={1,9,128,256,512} verified\n", cases);
+}
+
 int main() {
     double worst[2] = {0, 0};
     const int rates[] = {32, 48, 64, 80, 96, 40, 66, 8, 122};   /* K 2, 3, 4, 5, 6, 2.5, 4.125, 0.5, 7.625 */
@@ -532,6 +581,7 @@ int main() {
     test_values_up(64, 384, 256, 4, 2, 3, up_worst, false); ++nu;   /* f16 input a, W = 384 (not % 256) */
     test_values_up(40, 384, 128, 5, 3, 4, up_worst, true); ++nu;
     test_refusals_up();
+    test_decode_unit_bounds();
     std::printf("H moe_exl3_up: %d cases + 3 Nemotron-H family shapes, max |err| / max |ref|: h %.3g, y %.3g (bound 1/64)\n",
                 nu, up_worst[0], up_worst[1]);
     std::printf(FAILS ? "FAIL (%d)\n" : "PASS\n", FAILS);

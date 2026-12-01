@@ -16,14 +16,16 @@
 //   * the weight is the exl3i record at any rate (R), not an integer-K uK plane with K a template int and three
 //     codebooks; the mad-only shortcuts of the dense decode form (DQ: grid indices into the WMMA) are NOT used here,
 //     so a codebook is exactly R::decode;
-//   * UNITS instead of find_run: a small kernel (exl3i_moe_units_kernel) turns expert_offset into a table of units
-//     (expert, row range of at most rw rows) once a launch, and zeroes the rows no expert owns; the GEMM's workgroup
-//     (column block, unit) reads its unit. That library scanned expert_offset in every workgroup (find_run) and later
-//     ran persistent launches with counters; neither is here (one more small dispatch instead, no cross-launch state);
-//   * two forms only: DECODE (a pass of <= 16 tokens: one 16-row tile a workgroup, the workgroup rotates its own rows
-//     into the shared region -- no prep dispatch) and PREFILL (EXL3I_MOE_MT tiles a workgroup, the rows rotated once by
-//     exl3i_moe_prep_kernel). Not ported: the fused gate_up_down, prep_gu / a_rot, the _mod4 (four-class) builds, the
-//     staged / stream K loops, the persistent (WGB / WGQ / PDN) launches, SwiGLU limit, classes of different width.
+//   * UNITS in prefill, IN-KERNEL unit discovery in decode: in prefill (MT > 1), a small kernel (exl3i_moe_units_kernel)
+//     turns expert_offset into a table of units (expert, row range of at most rw rows) once a launch and zeroes the
+//     rows no expert owns; in decode (MT == 1, rw == 16), exl3i_moe_units_prep_go skips both the units and prep
+//     dispatches, every GEMM workgroup finds its unit directly from expert_offset via moe_find_unit, and idle blocks
+//     (u >= nu) zero unowned rows via moe_zero_unowned (one dispatch per op, no cross-launch state);
+//   * two forms only: DECODE (a pass of <= 16 tokens: one 16-row tile a workgroup, the workgroup discovers its unit,
+//     rotates its own rows into the shared region, and zeroes unowned rows in idle blocks -- 1 dispatch per op) and
+//     PREFILL (EXL3I_MOE_MT tiles a workgroup, units built once and rows rotated once by exl3i_moe_prep_kernel). Not
+//     ported: the fused gate_up_down, prep_gu / a_rot, the _mod4 (four-class) builds, the staged / stream K loops,
+//     the persistent (WGB / WGQ / PDN) launches, SwiGLU limit, classes of different width.
 //
 // THE ARITHMETIC of a row is the dense linear's (exl3i_nt.hip.h nt_pass): the same rotate128, the same decode, one
 // WMMA a 16 k in ascending order from zero, epilogue_block. gate_up: EPI 1 (MATS 2); down: EPI 2 with EPIC.
@@ -170,6 +172,7 @@ extern "C" int exl3i_moe_units_prep_go(const Exl3iMoe* a, void* stream);
 extern "C" int exl3i_moe_units_prep_go(const Exl3iMoe* a, void* stream) {
   const Exl3r4dGemm& g = a->q.g;
   const bool gate_up = a->gate_up != 0, up = a->up != 0, decode = a->rw == 16, rot = a->rot != 0;
+  if (decode) return RAD_OK;
   const bool ch = a->chain != 0;
   Exl3iMoe q = *a;
   void* args[] = {&q};
@@ -292,6 +295,102 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
     epilogue_block<NPW, MATS, false, false, true, RELU2>(p, w, acc[t], col_local, 0, lane, cb, row[t], in_run[t], live[t], lds);
 }
 
+static_assert(EXL3I_MOE_MT > 1 && EXL3I_MOE_GU_MT > 1, "MT == 1 uniquely identifies decode");
+
+// Decode (MT == 1) in-kernel unit discovery: scans p.off[0..n_expert] in chunks of WV * WAVE32 experts using
+// (int*)lds (s_wave[WV] + s_found[4] <= 48 B at NPW = 2, inside >= 8192 B smem). Returns true iff block u < nu
+// and sets scalar-uniform (e_out, rc_out, r1_out); otherwise returns false and sets nu_out == nu (= base at end).
+template <int WV, int RW>
+static __device__ __forceinline__ bool moe_find_unit(const Exl3iMoe& q, int u, float* lds, int& e_out, int& rc_out,
+                                                     int& r1_out, int& nu_out) {
+  constexpr int BDIM = WV * WAVE32;
+  const Exl3r4dGemm& p = q.q.g;
+  const int tid = (int)threadIdx.x;
+  const int lane = tid % WAVE32;
+  const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
+  const int ne = p.n_expert;
+  if (ne <= 0) {
+    nu_out = 0;
+    return false;
+  }
+  int* s_wave = (int*)lds;
+  int* s_found = s_wave + WV;
+  if (tid == 0) s_found[0] = 0;
+
+  int base = 0;
+  for (int b = 0; b < ne; b += BDIM) {
+    const int e = b + tid;
+    int o0 = 0, o1 = 0, sum = 0;
+    if (e < ne) {
+      o0 = p.off[e];
+      o1 = p.off[e + 1];
+      const int len = o1 - o0;
+      if (len > 0) sum = (len + RW - 1) / RW;
+    }
+    int inc = sum;
+#pragma unroll
+    for (int off = 1; off < WAVE32; off <<= 1) {
+      const int prev = __shfl_up(inc, off, WAVE32);
+      if (lane >= off) inc += prev;
+    }
+    if (lane == WAVE32 - 1) s_wave[wave] = inc;
+    lds_barrier();
+
+    int wbase = 0, tot = 0;
+#pragma unroll
+    for (int w = 0; w < WV; w++) {
+      const int sw = s_wave[w];
+      if (w < wave) wbase += sw;
+      tot += sw;
+    }
+    const int my_base = base + wbase + inc - sum;
+    const int utot = __builtin_amdgcn_readfirstlane(tot);
+    if (u >= base && u < base + utot) {
+      if (sum > 0 && u >= my_base && u < my_base + sum) {
+        const int rc = o0 + (u - my_base) * RW;
+        s_found[0] = 1;
+        s_found[1] = e;
+        s_found[2] = rc;
+        s_found[3] = min(rc + RW, o1);
+      }
+      lds_barrier();
+      break;
+    }
+    base += utot;
+    lds_barrier();
+  }
+
+  const int found = __builtin_amdgcn_readfirstlane(s_found[0]);
+  if (found) {
+    e_out = __builtin_amdgcn_readfirstlane(s_found[1]);
+    rc_out = __builtin_amdgcn_readfirstlane(s_found[2]);
+    r1_out = __builtin_amdgcn_readfirstlane(s_found[3]);
+  } else {
+    nu_out = base;
+  }
+  lds_barrier();
+  return found != 0;
+}
+
+// Decode (MT == 1) idle-block unowned-row zeroing over [0, lo) U [hi, p.T) for column slice cb = blockIdx.x.
+// Whenever owned < p.T, nu <= max_units - 1 so n_idle = gridDim.y - nu >= 1 is guaranteed.
+template <int WV, int BUF>
+static __device__ __forceinline__ void moe_zero_unowned(const Exl3r4dGemm& p, int u, int nu, int n_idle, int cb,
+                                                        int tid) {
+  const int lo = max(0, min(p.off[0], p.T));
+  const int hi = max(lo, min(p.off[p.n_expert], p.T));
+  const int n_unowned = lo + (p.T - hi);
+  if (n_unowned <= 0) return;
+  const int wave = tid / WAVE32, lane = tid % WAVE32;
+  const int col = cb * 128 + 4 * lane;
+  const int stride = n_idle * WV;
+  for (int k = (u - nu) * WV + wave; k < n_unowned; k += stride) {
+    const int row = k < lo ? k : hi + (k - lo);
+    unsigned short* yr = (unsigned short*)p.y + (size_t)row * p.y_pitch + col;
+    st_row<BUF>(yr, (v2u)(0u));
+  }
+}
+
 template <class R, int NPW, int MATS, int MT, bool ROT, bool TOK_X = (MATS == 2), bool RELU2 = false, class CH = R4dUnchained>
 __global__ void __launch_bounds__(8 * MATS / NPW * WAVE32)
 __attribute__((amdgpu_waves_per_eu((MATS == 2 && MT > 1) ? 4 : 6, (MATS == 2 && MT > 1) ? 4 : 6)))
@@ -300,12 +399,27 @@ exl3i_moe_gemm_kernel(Exl3iMoe q) {
   extern __shared__ float lds[];
   const Exl3r4dGemm& p = q.q.g;
   const int u = (int)blockIdx.y;
-  if (u < __builtin_amdgcn_readfirstlane(q.units[0])) {
-    const int* un = q.units + EXL3I_MOE_UNIT_HEAD + 4 * u;
-    const int e = __builtin_amdgcn_readfirstlane(un[0]), rc = __builtin_amdgcn_readfirstlane(un[1]);
-    const int r1 = __builtin_amdgcn_readfirstlane(un[2]);
+  constexpr int WV = 8 * MATS / NPW;
+  int e = 0, rc = 0, r1 = 0, nu = 0;
+  bool active = false;
+  if constexpr (MT == 1) {
+    active = moe_find_unit<WV, 16>(q, u, lds, e, rc, r1, nu);
+  } else {
+    nu = __builtin_amdgcn_readfirstlane(q.units[0]);
+    active = u < nu;
+    if (active) {
+      const int* un = q.units + EXL3I_MOE_UNIT_HEAD + 4 * u;
+      e = __builtin_amdgcn_readfirstlane(un[0]);
+      rc = __builtin_amdgcn_readfirstlane(un[1]);
+      r1 = __builtin_amdgcn_readfirstlane(un[2]);
+    }
+  }
+  if (active) {
     const Planes w = planes_of(p, e);
     moe_pass<R, NPW, MATS, MT, ROT, TOK_X, RELU2>(p, w, (int)blockIdx.x, rc, r1, lds, q.q.m);
+  } else if constexpr (MT == 1) {
+    moe_zero_unowned<WV, (MATS == 2 || RELU2) ? kStH : kStY>(
+        p, u, nu, (int)gridDim.y - nu, (int)blockIdx.x, (int)threadIdx.x);
   }
   if constexpr (CH::on) r4d_chain_done();
 }

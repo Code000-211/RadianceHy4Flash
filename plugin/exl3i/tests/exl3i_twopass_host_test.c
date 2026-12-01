@@ -1284,6 +1284,313 @@ static void test_chain_prop(void) {
     printf("P chain prop: %d checks\n", CHECKS - n0);
 }
 
+/* ================================================================ Q: MoE decode form, rw selection & in-kernel units/zeroing */
+typedef struct { int e, rc, r1; } HostMoeUnit;
+
+static int host_moe_find_unit(const int32_t* off, int ne, int rw, int bdim, int u,
+                              int* e_out, int* rc_out, int* r1_out, int* nu_out) {
+    const int wv = bdim / 32;
+    int s_wave[16];
+    int s_found[4] = {0, 0, 0, 0};
+    int base = 0, b;
+    for (b = 0; b < ne; b += bdim) {
+        int tid, w, utot = 0;
+        int w_inc[16];
+        for (w = 0; w < wv; ++w) s_wave[w] = 0;
+        for (w = 0; w < wv; ++w) {
+            int run = 0;
+            int lane;
+            for (lane = 0; lane < 32; ++lane) {
+                const int e = b + w * 32 + lane;
+                int sum = 0;
+                if (e < ne) {
+                    const int len = off[e + 1] - off[e];
+                    if (len > 0) sum = (len + rw - 1) / rw;
+                }
+                run += sum;
+            }
+            s_wave[w] = run;
+            utot += run;
+            w_inc[w] = 0;
+        }
+        if (u >= base && u < base + utot) {
+            for (tid = 0; tid < bdim; ++tid) {
+                const int e = b + tid;
+                const int w = tid / 32;
+                int o0 = 0, o1 = 0, sum = 0;
+                int my_base = base;
+                int j;
+                for (j = 0; j < w; ++j) my_base += s_wave[j];
+                my_base += w_inc[w];
+                if (e < ne) {
+                    o0 = off[e];
+                    o1 = off[e + 1];
+                    if (o1 - o0 > 0) sum = (o1 - o0 + rw - 1) / rw;
+                }
+                w_inc[w] += sum;
+                if (sum > 0 && u >= my_base && u < my_base + sum) {
+                    const int rc = o0 + (u - my_base) * rw;
+                    s_found[0] = 1;
+                    s_found[1] = e;
+                    s_found[2] = rc;
+                    s_found[3] = rc + rw < o1 ? rc + rw : o1;
+                }
+            }
+            break;
+        }
+        base += utot;
+    }
+    if (s_found[0]) {
+        *e_out = s_found[1];
+        *rc_out = s_found[2];
+        *r1_out = s_found[3];
+    } else {
+        *nu_out = base;
+    }
+    return s_found[0];
+}
+
+static void host_moe_zero_unowned(uint16_t* y, int y_pitch, int y_cols, int T, const int32_t* off, int ne,
+                                  int u, int nu, int n_idle, int wv) {
+    const int lo0 = off[0] < T ? off[0] : T;
+    const int lo = lo0 > 0 ? lo0 : 0;
+    const int hi0 = off[ne] < T ? off[ne] : T;
+    const int hi = hi0 > lo ? hi0 : lo;
+    const int n_unowned = lo + (T - hi);
+    const int stride = n_idle * wv;
+    int cb, w, k;
+    if (n_unowned <= 0) return;
+    for (cb = 0; cb < y_cols / 128; ++cb) {
+        for (w = 0; w < wv; ++w) {
+            for (k = (u - nu) * wv + w; k < n_unowned; k += stride) {
+                const int row = k < lo ? k : hi + (k - lo);
+                int c;
+                for (c = 0; c < 128; ++c) y[(size_t)row * y_pitch + cb * 128 + c] = 0u;
+            }
+        }
+    }
+}
+
+static int verify_moe_unit_case(const int32_t* off, int ne, int T, int y_cols) {
+    const int rw = 16;
+    const int max_units = (int)exl3i_moe_max_units(T, ne, rw);
+    const int lo0 = off[0] < T ? off[0] : T;
+    const int lo = lo0 > 0 ? lo0 : 0;
+    const int hi0 = off[ne] < T ? off[ne] : T;
+    const int hi = hi0 > lo ? hi0 : lo;
+    const int owned = hi - lo;
+    HostMoeUnit ref[512];
+    int nu_ref = 0, e, bdim_i;
+    for (e = 0; e < ne; ++e) {
+        int r;
+        for (r = off[e]; r < off[e + 1]; r += rw) {
+            if (nu_ref < 512) {
+                ref[nu_ref].e = e;
+                ref[nu_ref].rc = r;
+                ref[nu_ref].r1 = r + rw < off[e + 1] ? r + rw : off[e + 1];
+            }
+            ++nu_ref;
+        }
+    }
+    if (nu_ref > max_units) return 0;
+    if (owned < T && nu_ref > max_units - 1) return 0;
+
+    for (bdim_i = 0; bdim_i < 2; ++bdim_i) {
+        const int bdim = bdim_i ? 256 : 128;
+        const int wv = bdim / 32;
+        uint16_t* y = (uint16_t*)malloc((size_t)(T * y_cols) * sizeof(uint16_t));
+        int u, row, col;
+        for (u = 0; u < T * y_cols; ++u) y[u] = 0x7FC0u;
+        for (u = 0; u < max_units; ++u) {
+            int fe = -1, frc = -1, fr1 = -1, fnu = -1;
+            const int found = host_moe_find_unit(off, ne, rw, bdim, u, &fe, &frc, &fr1, &fnu);
+            if (u < nu_ref) {
+                if (!found || fe != ref[u].e || frc != ref[u].rc || fr1 != ref[u].r1) { free(y); return 0; }
+            } else {
+                if (found || fnu != nu_ref) { free(y); return 0; }
+                host_moe_zero_unowned(y, y_cols, y_cols, T, off, ne, u, fnu, max_units - fnu, wv);
+            }
+        }
+        for (row = 0; row < T; ++row) {
+            const int is_unowned = (row < lo || row >= hi);
+            const uint16_t want = is_unowned ? 0u : 0x7FC0u;
+            for (col = 0; col < y_cols; ++col) {
+                if (y[(size_t)row * y_cols + col] != want) { free(y); return 0; }
+            }
+        }
+        free(y);
+    }
+    return 1;
+}
+
+static void test_moe_decode_invariants(void) {
+    const int n0 = CHECKS;
+    const RadKernelInfo* rgu = row_named("exl3i_moe_gate_up");
+    const RadKernelInfo* rdn = row_named("exl3i_moe_down");
+    const RadKernelInfo* rup = row_named("exl3i_moe_up");
+    const RadKernelInfo* rows[3] = { rgu, rdn, rup };
+    const int ops[3] = { EXL3I_MOE_GATE_UP, EXL3I_MOE_DOWN, EXL3I_MOE_UP };
+    const int64_t Ms[4] = { 1, 4, 16, 17 };
+    int oi, mi, ch;
+
+    check(EXL3I_MOE_MT > 1 && EXL3I_MOE_GU_MT > 1, "Q: EXL3I_MOE_MT > 1 && EXL3I_MOE_GU_MT > 1");
+
+    /* 1. moe.c rw selection (16 for decode M<=16, 32/64 for prefill M=17), chain=1 propagation, RAD_E_SCRATCH */
+    for (oi = 0; oi < 3; ++oi) {
+        const int op = ops[oi];
+        const Exl3iMoePos* at = exl3i_moe_positions(op);
+        const int64_t N = 256, K = 128, ne = 4, tk = 2;
+        const int64_t y_cols = (op == EXL3I_MOE_GATE_UP) ? N / 2 : N;
+        const int m = 64;
+        const int64_t rw_words = exl3i_row_words(K, m);
+        const int tok_in = (op == EXL3I_MOE_GATE_UP || op == EXL3I_MOE_UP);
+        for (mi = 0; mi < 4; ++mi) {
+            const int64_t M = Ms[mi], T = M * tk;
+            const int want_rw = (M <= 16) ? 16 : (16 * (op == EXL3I_MOE_GATE_UP ? EXL3I_MOE_GU_MT : EXL3I_MOE_MT));
+            RadTensor t[14];
+            void* x = amalloc((size_t)(T * K * 2));
+            void* y = amalloc((size_t)(T * y_cols * 2));
+            void* sorted = amalloc((size_t)(T * 4));
+            void* offset = amalloc((size_t)((ne + 1) * 4));
+            void* rec = amalloc((size_t)(ne * (N / 16) * rw_words * 4));
+            void* suh = amalloc((size_t)(ne * K * 2));
+            void* suh1 = amalloc((size_t)(ne * K * 2));
+            void* svh = amalloc((size_t)(ne * N * 2));
+            RadParam pm[11];
+            int np = 0;
+            memset(t, 0, sizeof t);
+            t[at->x].data = x; t[at->x].dtype = RAD_F16; t[at->x].rank = 2;
+            t[at->x].shape[0] = tok_in ? M : T; t[at->x].shape[1] = K; t[at->x].stride[0] = K; t[at->x].stride[1] = 1;
+            t[at->y].data = y; t[at->y].dtype = tok_in ? RAD_F16 : RAD_BF16; t[at->y].rank = 2;
+            t[at->y].shape[0] = T; t[at->y].shape[1] = y_cols; t[at->y].stride[0] = y_cols; t[at->y].stride[1] = 1;
+            t[at->sorted].data = sorted; t[at->sorted].dtype = RAD_I32; t[at->sorted].rank = 1;
+            t[at->sorted].shape[0] = T; t[at->sorted].stride[0] = 1;
+            t[at->offset].data = offset; t[at->offset].dtype = RAD_I32; t[at->offset].rank = 1;
+            t[at->offset].shape[0] = ne + 1; t[at->offset].stride[0] = 1;
+            t[at->plane[0][EXL3I_MP_RECORD]].data = rec; t[at->plane[0][EXL3I_MP_RECORD]].dtype = EXL3I_DT_TILES;
+            t[at->plane[0][EXL3I_MP_RECORD]].rank = 3;
+            t[at->plane[0][EXL3I_MP_RECORD]].shape[0] = ne;
+            t[at->plane[0][EXL3I_MP_RECORD]].shape[1] = N / 16;
+            t[at->plane[0][EXL3I_MP_RECORD]].shape[2] = rw_words;
+            t[at->plane[0][EXL3I_MP_RECORD]].stride[0] = (N / 16) * rw_words;
+            t[at->plane[0][EXL3I_MP_RECORD]].stride[1] = rw_words;
+            t[at->plane[0][EXL3I_MP_RECORD]].stride[2] = 1;
+            t[at->plane[0][EXL3I_MP_SUH]].data = suh; t[at->plane[0][EXL3I_MP_SUH]].dtype = RAD_F16;
+            t[at->plane[0][EXL3I_MP_SUH]].rank = 2; t[at->plane[0][EXL3I_MP_SUH]].shape[0] = ne;
+            t[at->plane[0][EXL3I_MP_SUH]].shape[1] = K; t[at->plane[0][EXL3I_MP_SUH]].stride[0] = K;
+            t[at->plane[0][EXL3I_MP_SUH]].stride[1] = 1;
+            if (at->plane[0][EXL3I_MP_SUH1] >= 0) {
+                t[at->plane[0][EXL3I_MP_SUH1]].data = suh1; t[at->plane[0][EXL3I_MP_SUH1]].dtype = RAD_F16;
+                t[at->plane[0][EXL3I_MP_SUH1]].rank = 2; t[at->plane[0][EXL3I_MP_SUH1]].shape[0] = ne;
+                t[at->plane[0][EXL3I_MP_SUH1]].shape[1] = K; t[at->plane[0][EXL3I_MP_SUH1]].stride[0] = K;
+                t[at->plane[0][EXL3I_MP_SUH1]].stride[1] = 1;
+            }
+            t[at->plane[0][EXL3I_MP_SVH]].data = svh; t[at->plane[0][EXL3I_MP_SVH]].dtype = RAD_F16;
+            t[at->plane[0][EXL3I_MP_SVH]].rank = 2; t[at->plane[0][EXL3I_MP_SVH]].shape[0] = ne;
+            t[at->plane[0][EXL3I_MP_SVH]].shape[1] = N; t[at->plane[0][EXL3I_MP_SVH]].stride[0] = N;
+            t[at->plane[0][EXL3I_MP_SVH]].stride[1] = 1;
+
+            pm[np++] = (RadParam)RAD_INT("M", M);
+            pm[np++] = (RadParam)RAD_INT("N", N);
+            pm[np++] = (RadParam)RAD_INT("K", K);
+            pm[np++] = (RadParam)RAD_INT("n_expert", ne);
+            pm[np++] = (RadParam)RAD_INT("top_k", tk);
+            pm[np++] = (RadParam)RAD_STR("dtype", "4");
+            pm[np++] = (RadParam)RAD_STR("codebook", "mad");
+            pm[np++] = (RadParam)RAD_INT("h_rot", 0);
+            if (op == EXL3I_MOE_GATE_UP) pm[np++] = (RadParam)RAD_INT("a_rot", 0);
+            if (op == EXL3I_MOE_UP) pm[np++] = (RadParam)RAD_STR("act", "relu2");
+
+            for (ch = 0; ch < 2; ++ch) {
+                RadArgs a;
+                void* scr;
+                memset(&a, 0, sizeof a);
+                pm[np] = (RadParam)RAD_INT("chain", ch);
+                a.p = pm; a.n_p = np + 1;
+                a.scratch_bytes = rows[oi]->scratch(&a);
+                scr = amalloc((size_t)a.scratch_bytes);
+                a.t = t; a.n_t = at->n_opd; a.scratch = scr; a.world_size = 1;
+                reset_calls();
+                check(rows[oi]->launch(&a, 0) == RAD_OK && n_moe == 1 &&
+                      last_moe.rw == want_rw && last_moe.chain == ch,
+                      "Q: moe.c rw (16 decode / 32|64 prefill) and chain propagation");
+                if (M == 4 && ch == 1) {
+                    a.scratch_bytes = exl3i_moe_unit_bytes(T, ne, 16) - 1;
+                    check(rows[oi]->launch(&a, 0) == RAD_E_SCRATCH, "Q: RAD_E_SCRATCH preserved in decode");
+                }
+                free(scr);
+            }
+            free(x); free(y); free(sorted); free(offset); free(rec); free(suh); free(suh1); free(svh);
+        }
+    }
+
+    /* 2. Host emulation of chunked moe_find_unit + moe_zero_unowned + nu <= max_units - 1 invariants */
+    {
+        const int nes[5] = { 1, 9, 128, 256, 512 };
+        int ni, T;
+        int unit_ok = 1;
+        for (ni = 0; ni < 5; ++ni) {
+            const int ne = nes[ni];
+            int32_t off[513];
+            for (T = 1; T <= 256; ++T) {
+                int e;
+                /* only sweep every T on representative nes or boundary Ts to keep runtime fast */
+                if (!(ne == 1 || ne == 9 || ne == 512 || T <= 33 || T == 64 || T == 128 || T == 256)) continue;
+
+                /* (a) all-dropped: off[0] == off[ne] == 0 */
+                for (e = 0; e <= ne; ++e) off[e] = 0;
+                unit_ok &= verify_moe_unit_case(off, ne, T, 256);
+
+                /* (b) all-protected: off[0] == off[ne] == T */
+                for (e = 0; e <= ne; ++e) off[e] = T;
+                unit_ok &= verify_moe_unit_case(off, ne, T, 128);
+
+                /* (c) single active expert (middle expert gets all rows, or partial with protect+tail) */
+                {
+                    const int prot = T > 2 ? 1 : 0;
+                    const int tail = T > 4 ? 1 : 0;
+                    const int act = ne / 2;
+                    for (e = 0; e <= act; ++e) off[e] = prot;
+                    for (e = act + 1; e <= ne; ++e) off[e] = T - tail;
+                    unit_ok &= verify_moe_unit_case(off, ne, T, 256);
+                }
+
+                /* (d) all experts 1 token (up to min(ne, T)) with optional protect=1 when T > 1 */
+                {
+                    const int prot = (T > 1 && (T & 1)) ? 1 : 0;
+                    int pos = prot;
+                    for (e = 0; e < ne; ++e) {
+                        off[e] = pos;
+                        if (pos < T) ++pos;
+                    }
+                    off[ne] = pos;
+                    unit_ok &= verify_moe_unit_case(off, ne, T, 128);
+                }
+
+                /* (e) random sparse with protect > 0, drop > 0, empty gaps */
+                {
+                    const int prot = T > 3 ? (int)(rnd() % (uint32_t)(T / 3 + 1)) : 0;
+                    const int tail = T > prot + 1 ? (int)(rnd() % (uint32_t)((T - prot) / 2 + 1)) : 0;
+                    int rem = T - prot - tail;
+                    int pos = prot;
+                    for (e = 0; e < ne; ++e) {
+                        off[e] = pos;
+                        if (rem > 0 && (rnd() & 3) != 0) {
+                            const int take = 1 + (int)(rnd() % (uint32_t)rem);
+                            pos += take;
+                            rem -= take;
+                        }
+                    }
+                    off[ne] = pos;
+                    unit_ok &= verify_moe_unit_case(off, ne, T, 256);
+                }
+            }
+        }
+        check(unit_ok, "Q: chunked moe_find_unit + moe_zero_unowned + nu <= max_units - 1 across ne={1,9,128,256,512} & T={1..256}");
+    }
+    printf("Q moe decode: %d checks\n", CHECKS - n0);
+}
+
 int main(void) {
     test_codebook();
     test_i8plane();
@@ -1298,6 +1605,7 @@ int main(void) {
     test_row_flags();
     test_nt_uneven_spans();
     test_chain_prop();
+    test_moe_decode_invariants();
     if (CHECKS == 0) { printf("EXL3I TWOPASS HOST TEST FAIL (0 checks)\n"); return 1; }
     printf("EXL3I TWOPASS HOST TEST %s (%d checks", FAILS ? "FAIL" : "PASS", CHECKS);
     if (FAILS) printf(", %d failed", FAILS);
