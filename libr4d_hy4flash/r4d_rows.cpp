@@ -10216,7 +10216,7 @@ extern "C" int rad_kernel_chain(int i) {
          * chained forms: LFM2 and LFM3 issue them, and with them chained the 3B LFM2's
          * step was 1% slower (11.31 to 11.44 ms on one R9700), the long bf16 GEMMs between them
          * losing more to the kernels launched ahead than the launch gaps returned. */
-        "rope_bf16", "sigmoid_bf16",
+        "rope_bf16", "rope_rows_bf16", "sigmoid_bf16",
         "attn_decode_h256_gqa4_i8", "attn_decode_h256_gqa4_bf16kv",
         "attn_decode_h256_gqa8_bf16kv", "attn_decode_h256_gqa8_i8",
         "attn_decode_h128_gqa8_bf16kv", "attn_decode_h128_gqa8_i8",
@@ -10226,7 +10226,7 @@ extern "C" int rad_kernel_chain(int i) {
          * delta net's convolution and recurrent update as two ops (the plain-bf16 plugins) have
          * no chained form: tried, Qwen3.5-0.8B's step gained 1.5% and Qwen3.8-27B's as bf16
          * lost 2.5% (47.4 to 48.6 ms), its long bf16 GEMMs slowed by what launches ahead. */
-        "moe_gather_bf16", "moe_gather_inv_bf16",
+        "moe_gather_bf16", "moe_gather_inv_bf16", "moe_gather_inv_i8g",
         /* a DFlash2 drafter's block: its windowed attention and merge at head_dim 128 and four
          * query heads a KV head, and the int8 cache's store */
         "attn_decode_h128_gqa4_i8", "attn_decode_h128_gqa4_bf16kv",
@@ -10241,7 +10241,7 @@ extern "C" int rad_kernel_chain(int i) {
          * SwiGLU, the Engram's ids / norm / gate, its E4M3 round trip's quantiser and
          * dequantiser and the n-gram table's gather, the f32-logits head and DFly2's table */
         "ihc_post_bf16", "gate_mul_bf16", "mla_attn_paged_sink_bf16", "mla_attn_sel_sink_bf16",
-        "idx_pool_gated_f32", "idx_pool_gated_fp8", "idx_pool_gated_i8", "idx_score_bf16",
+        "idx_pool_gated_f32", "idx_pool_gated_fp8", "idx_pool_gated_i8", "qsa_work_pool_tail_bf16", "idx_score_bf16",
         "gemm_nt_f32_bf16", "router_sigmoid_topk_f32", "router_sigmoid_topk_scatter_f32",
         "moe_scatter_i32", "moe_scatter_inv_i32", "swiglu_clamped_bf16",
         "engram_ids_i32", "engram_norm_bf16", "engram_gate_bf16", "embed_lookup_q_bf16",
@@ -10250,7 +10250,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* ...and the small rows of DFly2's draft pass (a launch-bound pass: 33 % idle): its index
          * and fill rows, the f32 narrowing, the layer scale and the draft cache's row scatter */
         "ar_gather_2rank", "iota", "fill_bf16", "fill_f32", "fill_i32", "cast_f32_bf16", "mul_weight_bf16",
-        "scatter_rows_u8", "scatter_rows_bf16",
+        "scatter_rows_u8", "scatter_rows_bf16", "cast_rowtopk_f32", "rowtopk_merge",
         /* the 128-group rotated int8 and E4M3 quantisers where the architecture asks for their chained
          * forms (`chained` 1): Hy4-flash's int8 trunk, every GEMM around them chained (gpu-mini
          * int8 decode 0.86 -> 0.75 ms a token at TP1) */

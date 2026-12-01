@@ -81,6 +81,7 @@ using r4d_moegather::gather_kernel16_q8;
 using r4d_moegather::kGatherCols;
 using r4d_moegather::r4dchain_moe_gather;
 using r4d_moegather::r4dchain_moe_gather16;
+using r4d_moegather::r4dchain_moe_gather16_q8;
 constexpr uint32_t kBlock = 128;          // the fp8 scale block, along K and along N
 /* Run-map entry that owns no expert: rows above `off[n_expert]` are dropped slots whose output must
  * be zeroed. Declared here because the GEMM reads it; the map is built further down. */
@@ -3799,6 +3800,7 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given, bool quant
         if (!form16) return R4D_NO(RAD_E_UNSUPPORTED);
         const unsigned gy = (unsigned)((n + 256 * kGatherCols - 1) / (256 * kGatherCols));
         const dim3 grid((unsigned)M, gy), blk(256);
+        const bool chain = r4d_geti_or(a, "chain", 0) != 0 && (self || given) && M <= 64;
 #define R4D_MGQ(...)                                                                             \
         hipLaunchKernelGGL((__VA_ARGS__), grid, blk, 0, (hipStream_t)s,                          \
                            (const uint16_t*)ye->data, (const void*)ew->data, inv,                \
@@ -3810,8 +3812,13 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given, bool quant
                            (uint32_t)sh_ld, (uint32_t)sg_ld, sig,                                \
                            (uint8_t*)q8->data, (float*)s8->data, (uint32_t)q_ld,                 \
                            (uint32_t)s_ld, (uint32_t)g8)
-        if (ew->dtype == RAD_F32) R4D_MGQ(gather_kernel16_q8<256, true>);
-        else                      R4D_MGQ(gather_kernel16_q8<256>);
+        if (ew->dtype == RAD_F32) {
+            if (chain) R4D_MGQ(r4dchain_moe_gather16_q8<256, true>);
+            else       R4D_MGQ(gather_kernel16_q8<256, true>);
+        } else {
+            if (chain) R4D_MGQ(r4dchain_moe_gather16_q8<256>);
+            else       R4D_MGQ(gather_kernel16_q8<256>);
+        }
 #undef R4D_MGQ
         R4D_MOE_CHK();
         return RAD_OK;

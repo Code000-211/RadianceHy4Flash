@@ -30,6 +30,7 @@
 
 #include "r4d.h"
 #include "r4d_args.h"
+#include "r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_idx_pool_body.h"
@@ -184,14 +185,16 @@ __device__ __forceinline__ void qsa_work_pool_tail_body(QSA_FRONT_PARAMS) {
                                       gain_bf16, (uint8_t*)0, (float*)0, 0, 0, 0.0f, 0);
 }
 
-template <int GPW, bool IMROPE>
+template <int GPW, bool IMROPE, class CH>
 __global__ __launch_bounds__(kThreads)
 void qsa_work_pool_tail_kernel(QSA_FRONT_PARAMS) {
+    if (CH::on) r4d_chain_wait();
     qsa_work_pool_tail_body<GPW, IMROPE>(k, pos, cu, state, sidx, bt, wv, wg, ape, gain, rope,
                                          page, bpos, nc, cache, T, n, ratio, ring, seqs, slots, W,
                                          rd, eps, theta, sec_h, sec_w, k_ld, s_slot, s_row,
                                          sidx_ld, bt_ld, bstep, rplane, cache_pitch, pages,
                                          gain_bf16);
+    if (CH::on) r4d_chain_done();
 }
 #undef QSA_FRONT_PARAMS
 
@@ -354,8 +357,9 @@ extern "C" int r4d_rad_qsa_work_pool_tail(const RadArgs* a, RadStream stream) {
     const bool wide = W >= kWideMinW;
     const int gpw = wide ? kWideGroups : 1;
     const unsigned grid = (unsigned)((W + gpw - 1) / gpw);
-#define R4D_QFRONT(G_, IM_)                                                                      \
-    R4D_EMIT(stream, (qsa_work_pool_tail_kernel<G_, IM_>), dim3(grid), dim3(kThreads), 0,        \
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && T <= 64;
+#define R4D_QFRONT_K(G_, IM_, CH_)                                                               \
+    R4D_EMIT(stream, (qsa_work_pool_tail_kernel<G_, IM_, CH_>), dim3(grid), dim3(kThreads), 0,   \
              (const uint16_t*)r4d_p(k), (const int32_t*)r4d_p(po), (const int32_t*)r4d_p(cu),    \
              (uint16_t*)r4d_wp(tl), (const int32_t*)r4d_p(sx), (const int32_t*)r4d_p(bt),        \
              (const float*)r4d_p(wv), (const float*)r4d_p(wg), (const float*)r4d_p(ap), r4d_p(gn), \
@@ -364,7 +368,10 @@ extern "C" int r4d_rad_qsa_work_pool_tail(const RadArgs* a, RadStream stream) {
              (int)seqs, (int)tl->shape[0], (int)W, (int)rd, eps_f, (double)theta_f, (int)sec_h,  \
              (int)sec_w, (int)kp, (int)tl->stride[0], (int)tl->stride[2], (int)sxp, (int)btp,    \
              (int)bstep, rp ? (int)rp->shape[1] : 0, (long)cache_pitch, (int)pages, gain_bf16)
+#define R4D_QFRONT(G_, IM_) \
+    (ch ? R4D_QFRONT_K(G_, IM_, r4dchain) : R4D_QFRONT_K(G_, IM_, R4dUnchained))
     if (wide) return imrope ? R4D_QFRONT(kWideGroups, true) : R4D_QFRONT(kWideGroups, false);
     return imrope ? R4D_QFRONT(1, true) : R4D_QFRONT(1, false);
 #undef R4D_QFRONT
+#undef R4D_QFRONT_K
 }

@@ -1706,7 +1706,7 @@ static int rope_launch(long qkv, long pos, int M, int head_dim, int n_rope_heads
      * (rope_rows_kernel, the same bytes). Decode rows keep a thread a (head, pair), which spreads a
      * single token over the card. Opt-in by op name (`rope_rows`): every other caller's launch is
      * the one it had. */
-    if (rows_form && M >= 64 && n_rope_heads >= 4 && rot / 2 <= (int)kThreads) {
+    if (rows_form && !chain && M >= 64 && n_rope_heads >= 4 && rot / 2 <= (int)kThreads) {
         const uint32_t rpb = kThreads / (uint32_t)(rot / 2);
         hipLaunchKernelGGL(rope_rows_kernel, dim3(((uint32_t)M + rpb - 1) / rpb), dim3(kThreads), 0,
                            (hipStream_t)stream, (uint16_t*)qkv, (const int32_t*)pos, (uint32_t)M,
