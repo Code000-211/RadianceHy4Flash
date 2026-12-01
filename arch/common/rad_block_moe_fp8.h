@@ -441,7 +441,7 @@ struct MoeFP8 {
     /* The caller's read writes the rotated pair (HyperConn::Config::rotate), so this block declares
      * no quantiser for it. Set before declare. */
     bool   hr_in = false;
-    rad_op op_gu = 0, op_dn = 0, op_gather = 0;
+    rad_op op_gu = 0, op_dn = 0, op_gud = 0, op_gather = 0;
     /* The routed arm's activations are int8: rotated codes with an f32 scale per (row, group),
      * which the grouped GEMMs meet with the iu8 WMMA (the `a8i8` and `i8a8h` dtypes). The
      * architecture asks for it by feeding `Wire::eff` int8 (ActFP8::q8_fed with q8_rot); int8
@@ -1974,48 +1974,77 @@ inline int MoeFP8::declare_exl3i(RadBuilder* b, Names& nm, int l) {
                 }
         }
     }
-    b_xih = decl_b(b, nm.f("blk.%d.moe_exl3i_h", l), RAD_F16, {c.rows * c.top_k, F});
-    if (!b_xih) return RAD_E_INVAL;
+    op_gud = op_gu = op_dn = 0;
+    b_xih = 0;
     std::vector<rad_weight> tab;
-    const auto tables = [&](bool first_proj) {
+    if (!ung && F <= EXL3I_MOE_FUSED_MAX_W && c.swiglu_limit <= 65504.0 &&
+        rad_op_declared(b, EXL3I_OP_MOE_GUD)) {
         tab.clear();
-        const int n_t = first_proj ? (ung ? 4 : 5) : 3;
-        const int own_t = first_proj ? (ung ? 3 : 4) : 3;
-        for (int q = 0; q < 2; ++q)
-            for (int t = 0; t < n_t; ++t) {
-                const std::vector<rad_weight>& run = first_proj ? (t < own_t ? xi_gu[t] : xi_dn[1]) : xi_dn[t];
-                for (int64_t i = 0; i < half; ++i) tab.push_back(run[(size_t)(q * half + i)]);
-            }
-    };
-    tables(true);
-    if (ung) {
-        std::vector<RadParam> gp = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", F), RAD_INT("K", D),
-                                     RAD_INT("n_expert", ne), RAD_INT("top_k", c.top_k),
-                                     RAD_STR("dtype", xi_rate[0]), RAD_STR("codebook", xi_cb[0]),
-                                     RAD_INT("N_odd", F), RAD_INT("K_odd", D), RAD_INT("h_rot", 1),
-                                     RAD_STR("act", "relu2") };
-        op_gu = rw(b, rad_decl_op(b, EXL3I_OP_MOE_UP, gp.data(), (int)gp.size(), tab.data(), (int)tab.size()),
-                   {w.h.x, w.sorted, w.eoff}, {b_xih});
-    } else {
-        std::vector<RadParam> gp = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", 2 * F), RAD_INT("K", D),
-                                     RAD_INT("n_expert", ne), RAD_INT("top_k", c.top_k),
-                                     RAD_STR("dtype", xi_rate[0]), RAD_STR("codebook", xi_cb[0]),
-                                     RAD_INT("N_odd", 2 * F), RAD_INT("K_odd", D), RAD_INT("h_rot", 1),
-                                     RAD_INT("a_rot", 0) };
+        tab.reserve((size_t)(7 * ne));
+        for (int q = 0; q < 2; ++q) {
+            for (int t = 0; t < 4; ++t)
+                for (int64_t i = 0; i < half; ++i) tab.push_back(xi_gu[t][(size_t)(q * half + i)]);
+            for (int t = 0; t < 3; ++t)
+                for (int64_t i = 0; i < half; ++i) tab.push_back(xi_dn[t][(size_t)(q * half + i)]);
+        }
+        std::vector<RadParam> gp = {
+            RAD_RANGE("M", 1, std::min<int64_t>(c.rows, EXL3I_MOE_GUD_MAX_M)),
+            RAD_INT("N", 2 * F), RAD_INT("K", D),
+            RAD_INT("n_expert", ne), RAD_INT("top_k", c.top_k),
+            RAD_STR("dtype", xi_rate[0]), RAD_STR("codebook", xi_cb[0]),
+            RAD_INT("N_odd", 2 * F), RAD_INT("K_odd", D),
+            RAD_INT("h_rot", 1), RAD_INT("a_rot", 0)
+        };
         if (c.swiglu_limit > 0) gp.push_back(RAD_F64("limit", c.swiglu_limit));
-        op_gu = rw(b, rad_decl_op(b, EXL3I_OP_MOE_GU, gp.data(), (int)gp.size(), tab.data(), (int)tab.size()),
-                   {w.h.x, w.sorted, w.eoff}, {b_xih});
+        gp.push_back(RAD_STR("dtype_dn", xi_rate[1]));
+        op_gud = rw(b, optional_op(b, rad_decl_op(b, EXL3I_OP_MOE_GUD, gp.data(), (int)gp.size(),
+                                                  tab.data(), (int)tab.size())),
+                    {w.h.x, w.sorted, w.eoff}, {w.edn});
     }
-    tables(false);
-    std::vector<RadParam> dp = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", D), RAD_INT("K", F),
-                                 RAD_INT("n_expert", ne), RAD_INT("top_k", c.top_k),
-                                 RAD_STR("dtype", xi_rate[1]), RAD_STR("codebook", xi_cb[1]),
-                                 RAD_INT("N_odd", D), RAD_INT("K_odd", F), RAD_INT("h_rot", 1) };
-    op_dn = rw(b, rad_decl_op(b, EXL3I_OP_MOE_DN, dp.data(), (int)dp.size(), tab.data(), (int)tab.size()),
-               {b_xih, w.sorted, w.eoff}, {w.edn});
-    if (!op_gu || !op_dn) return RAD_E_INVAL;
-    rad_note(b, "layer %d: EXL3-V3 experts %s k%s / down k%s (%s), %lld a rank, swiglu limit %g", l,
-             ung ? "up" : "gate_up", xi_rate[0], xi_rate[1], xi_cb[0], (long long)ne, c.swiglu_limit);
+    if (!op_gud || c.rows > EXL3I_MOE_GUD_MAX_M) {
+        b_xih = decl_b(b, nm.f("blk.%d.moe_exl3i_h", l), RAD_F16, {c.rows * c.top_k, F});
+        if (!b_xih) return RAD_E_INVAL;
+        const auto tables = [&](bool first_proj) {
+            tab.clear();
+            const int n_t = first_proj ? (ung ? 4 : 5) : 3;
+            const int own_t = first_proj ? (ung ? 3 : 4) : 3;
+            for (int q = 0; q < 2; ++q)
+                for (int t = 0; t < n_t; ++t) {
+                    const std::vector<rad_weight>& run = first_proj ? (t < own_t ? xi_gu[t] : xi_dn[1]) : xi_dn[t];
+                    for (int64_t i = 0; i < half; ++i) tab.push_back(run[(size_t)(q * half + i)]);
+                }
+        };
+        tables(true);
+        if (ung) {
+            std::vector<RadParam> gp = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", F), RAD_INT("K", D),
+                                         RAD_INT("n_expert", ne), RAD_INT("top_k", c.top_k),
+                                         RAD_STR("dtype", xi_rate[0]), RAD_STR("codebook", xi_cb[0]),
+                                         RAD_INT("N_odd", F), RAD_INT("K_odd", D), RAD_INT("h_rot", 1),
+                                         RAD_STR("act", "relu2") };
+            op_gu = rw(b, rad_decl_op(b, EXL3I_OP_MOE_UP, gp.data(), (int)gp.size(), tab.data(), (int)tab.size()),
+                       {w.h.x, w.sorted, w.eoff}, {b_xih});
+        } else {
+            std::vector<RadParam> gp = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", 2 * F), RAD_INT("K", D),
+                                         RAD_INT("n_expert", ne), RAD_INT("top_k", c.top_k),
+                                         RAD_STR("dtype", xi_rate[0]), RAD_STR("codebook", xi_cb[0]),
+                                         RAD_INT("N_odd", 2 * F), RAD_INT("K_odd", D), RAD_INT("h_rot", 1),
+                                         RAD_INT("a_rot", 0) };
+            if (c.swiglu_limit > 0) gp.push_back(RAD_F64("limit", c.swiglu_limit));
+            op_gu = rw(b, rad_decl_op(b, EXL3I_OP_MOE_GU, gp.data(), (int)gp.size(), tab.data(), (int)tab.size()),
+                       {w.h.x, w.sorted, w.eoff}, {b_xih});
+        }
+        tables(false);
+        std::vector<RadParam> dp = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", D), RAD_INT("K", F),
+                                     RAD_INT("n_expert", ne), RAD_INT("top_k", c.top_k),
+                                     RAD_STR("dtype", xi_rate[1]), RAD_STR("codebook", xi_cb[1]),
+                                     RAD_INT("N_odd", D), RAD_INT("K_odd", F), RAD_INT("h_rot", 1) };
+        op_dn = rw(b, rad_decl_op(b, EXL3I_OP_MOE_DN, dp.data(), (int)dp.size(), tab.data(), (int)tab.size()),
+                   {b_xih, w.sorted, w.eoff}, {w.edn});
+        if (!op_gu || !op_dn) return RAD_E_INVAL;
+    }
+    rad_note(b, "layer %d: EXL3-V3 experts %s k%s / down k%s (%s), %lld a rank, swiglu limit %g%s", l,
+             ung ? "up" : "gate_up", xi_rate[0], xi_rate[1], xi_cb[0], (long long)ne, c.swiglu_limit,
+             op_gud ? (c.rows > EXL3I_MOE_GUD_MAX_M ? ", fused<=16" : ", fused") : "");
     return RAD_OK;
 }
 
@@ -2023,16 +2052,21 @@ inline int MoeFP8::declare_exl3i(RadBuilder* b, Names& nm, int l) {
 inline void MoeFP8::issue_exl3i(RadCtx* c_, rad_op op_h, int op, int64_t rows, RadOperand in,
                                 RadOperand out) const {
     const Exl3iMoePos& at = *exl3i_moe_positions(op);
-    static const int slot_gu[5] = { EXL3I_MP_RECORD, EXL3I_MP_SUH, EXL3I_MP_SUH1, EXL3I_MP_SVH, EXL3I_MP_DN_SUH };
-    static const int slot_up[4] = { EXL3I_MP_RECORD, EXL3I_MP_SUH, EXL3I_MP_SVH, EXL3I_MP_DN_SUH };
-    static const int slot_dn[3] = { EXL3I_MP_RECORD, EXL3I_MP_SUH, EXL3I_MP_SVH };
+    static const int slot_gu[5]  = { EXL3I_MP_RECORD, EXL3I_MP_SUH, EXL3I_MP_SUH1, EXL3I_MP_SVH, EXL3I_MP_DN_SUH };
+    static const int slot_up[4]  = { EXL3I_MP_RECORD, EXL3I_MP_SUH, EXL3I_MP_SVH, EXL3I_MP_DN_SUH };
+    static const int slot_dn[3]  = { EXL3I_MP_RECORD, EXL3I_MP_SUH, EXL3I_MP_SVH };
+    static const int slot_gud[7] = { EXL3I_MP_RECORD, EXL3I_MP_SUH, EXL3I_MP_SUH1, EXL3I_MP_SVH,
+                                     EXL3I_MP_DN_RECORD, EXL3I_MP_DN_SUH, EXL3I_MP_DN_SVH };
     const bool gate_up = op == EXL3I_MOE_GATE_UP;
     const bool is_up = op == EXL3I_MOE_UP;
-    const int n_tabs = gate_up ? 5 : is_up ? 4 : 3;
-    const int* slots = gate_up ? slot_gu : is_up ? slot_up : slot_dn;
+    const bool is_gud = op == EXL3I_MOE_GUD;
+    const int n_tabs = is_gud ? 7 : gate_up ? 5 : is_up ? 4 : 3;
+    const int* slots = is_gud ? slot_gud : gate_up ? slot_gu : is_up ? slot_up : slot_dn;
     const int64_t ne = c.n_expert, half = ne / 2, k = c.top_k;
-    RadOperand opd[EXL3I_GU_N_OPD];
-    static_assert((int)EXL3I_GU_N_OPD >= (int)EXL3I_UP_N_OPD && (int)EXL3I_GU_N_OPD >= (int)EXL3I_DN_N_OPD,
+    RadOperand opd[EXL3I_GUD_N_OPD];
+    static_assert((int)EXL3I_GUD_N_OPD >= (int)EXL3I_GU_N_OPD &&
+                  (int)EXL3I_GUD_N_OPD >= (int)EXL3I_UP_N_OPD &&
+                  (int)EXL3I_GUD_N_OPD >= (int)EXL3I_DN_N_OPD,
                   "opd buffer must hold every MoE EXL3I op");
     for (RadOperand& o : opd) o = RAD_NONE;
     opd[at.x] = in;
@@ -2042,7 +2076,8 @@ inline void MoeFP8::issue_exl3i(RadCtx* c_, rad_op op_h, int op, int64_t rows, R
     for (int q = 0; q < 2; ++q)
         for (int t = 0; t < n_tabs; ++t) {
             const std::vector<rad_weight>& run =
-                (gate_up || is_up) ? (t < n_tabs - 1 ? xi_gu[t] : xi_dn[1]) : xi_dn[t];
+                is_gud ? (t < 4 ? xi_gu[t] : xi_dn[t - 4])
+                       : (gate_up || is_up) ? (t < n_tabs - 1 ? xi_gu[t] : xi_dn[1]) : xi_dn[t];
             opd[at.plane[q][slots[t]]] = RAD_WTAB(run[(size_t)(q * half)], half);
         }
     rad_issue(c_, op_h, opd, at.n_opd, rows);
@@ -2114,6 +2149,7 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
      * `router_fused_gate`) the shared gate in one launch. Otherwise the separate ops. */
     const bool rfused = op_router_fused && rows <= router_fused_rows;
     const bool sfused = op_sigmoid_scatter && rows <= sigmoid_scatter_rows;
+    const bool use_gud = c.expert_exl3i && op_gud && rows <= EXL3I_MOE_GUD_MAX_M;
     /* W2: the layer's control block where this pass takes the form (the router's fused launch
      * plans in it, the quantised GEMMs read it), else null. Only inside the routed GEMMs' decode
      * band (rad_w2_in_band): above it they run every expert on both launches (issue #324). */
@@ -2177,6 +2213,23 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
                     brow_slice(gin_q, r0, rows, g.n_embd),
                     brow_slice(gin_s, r0, rows, g.n_embd / gin_g));
 
+    if (use_gud) {
+        (void)rad_expert_prefetch_step(c_, layer);
+        issue_exl3i(c_, op_gud, EXL3I_MOE_GUD, rows,
+                    brow_slice(w.h.x, r0, rows, g.n_embd), brows(w.edn, rows * k));
+        if (shared) {
+            shared_up(c_, T, r0, rows,
+                      (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
+            if (!(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
+        }
+        if (side) {
+            side->at(0);
+            side->at(1);
+        }
+        (void)rad_expert_prefetch_mark(c_);
+        if (shared) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
+        if (side) side->at(2);
+    } else {
     /* The grouped GEMMs. Each table is the first handle of its run and its length; runs are
      * contiguous (see declare), so `w_gu[q] + i` is expert 2 * i + q, or 4 * i + q at four
      * classes, where class q holds ceil((n_reg - q) / 4). */
@@ -2323,6 +2376,7 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
     }
     if (shared && !sh_dn_first) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
     if (side && !side_dn_first) side->at(2);
+    }
     /* The calibration tap reads the GEMMs' operands and writes nothing they touch, so it does not
      * change the model's output. */
     if (op_gram_gu && !calib_done) {
