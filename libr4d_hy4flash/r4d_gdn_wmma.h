@@ -7,8 +7,13 @@
 #pragma once
 #include <hip/hip_runtime.h>
 
+#if defined(__clang__)
 typedef __bf16 v8bf __attribute__((ext_vector_type(8)));
 typedef float  v8f  __attribute__((ext_vector_type(8)));
+#else
+typedef __bf16 v8bf __attribute__((vector_size(16)));
+typedef float  v8f  __attribute__((vector_size(32)));
+#endif
 
 // Software f32 -> bf16 (gfx1201 has no convert). Round-half-away (u + 0x8000) is one add where
 // RTNE needs bfe + add3 + shift; they differ only when the discarded bits are exactly 0x8000.

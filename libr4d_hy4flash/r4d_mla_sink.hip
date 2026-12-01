@@ -60,6 +60,7 @@
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_gdn_wmma.h"
+#include "r4d_keyed.h"
 #include "r4d_rope.h"
 #include "r4d_row_i8.h"        /* the int8 row: decode16, kRotScale, its geometry */
 #include <algorithm>
@@ -88,6 +89,10 @@ constexpr int kShiftWindow = 6, kShiftFull = 7, kMaxSplits = 20;
 constexpr long kRowsWindow = 16, kRowsFull = 32, kRowsStableWindow = 48, kRowsStableFull = 48;
 /* Table entries a split reads through LDS: a selection split of 128 tokens at block size 1. */
 constexpr int kSpanPages = 160;
+/* L11 (G-3h): fuse merge_sink into the last-arriving split block for M <= 6 (at most 6 * 4 = 24
+ * (row, head-group) counters <= kMaxMlaSinkCtr). */
+constexpr int kMaxMlaSinkRows = 6;
+constexpr int kMaxMlaSinkCtr  = 64;
 
 struct SinkMeta {
     long qr, qh, rr, rh, kp, kt, bp, bc, lp, orr, oh, ss;
@@ -236,11 +241,11 @@ __device__ __forceinline__ void sink_spans(const SinkPro& p, const SinkMeta& m, 
  * the other forms' schedule. KB: key buffers in LDS (K-41's `kb` axis). 2 double-buffers the
  * fetched chunk so its store never waits for the chunk being read; 1 stores in place and costs a
  * third barrier a chunk, for half the LDS (a second workgroup a WGP). */
-template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, int KB = 2>
+template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, int KB = 2, bool LAST_REDUCE = false>
 __device__ __forceinline__ void mla_sink_rows_body(
     const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt, const int* used,
-    const int* cu, const int* len, const float* sinks, uint16_t* out, float* scratch, SinkMeta m,
-    SinkPro pro, int* span_pages) {
+    const int* cu, const int* len, const float* sinks, uint16_t* out, float* scratch,
+    unsigned* ctr, SinkMeta m, SinkPro pro, int* span_pages) {
     constexpr int NT = HG * 128;
     /* A staged piece is 16 bytes: eight bf16 columns of a bf16 row, or sixteen codes of an int8
      * one (its 656 bytes are 41 whole pieces, so a piece never straddles a part of the row). */
@@ -274,15 +279,17 @@ __device__ __forceinline__ void mla_sink_rows_body(
     }
     const int lo = pro.lo;
     const int begin = pro.begin, end = pro.end;
-    if (m.splits > 1 && begin >= end) {
+    const bool empty_slot = m.splits > 1 && begin >= end;
+    if (empty_slot) {
         /* An empty slot: the merge skips it by its denominator and reads nothing else. */
         if (mine && !quarter && lane < 16) {
             float* dst = scratch + (((long)r * m.heads + head) * m.splits + split) * PART;
             dst[D] = -INFINITY;
             dst[D + 1] = 0;
         }
-        return;
+        if constexpr (!LAST_REDUCE) return;
     }
+    if (!empty_slot) {
     /* The 16-token chunks from the slot's first key; a slot is a whole number of them, so the
      * fused form's walk from `lo` meets every slot boundary at a chunk boundary. */
     const int first = pro.first;
@@ -575,56 +582,139 @@ __device__ __forceinline__ void mla_sink_rows_body(
     /* The rotated epilogue's half-wave exchange reads the other half of the lane's block, which is
      * the partner lane's fold: publish the folds first. m.rot and FUSED are uniform in the block. */
     if (FUSED && m.rot) __syncthreads();
-    if (!mine) return;
-    if (FUSED) {
-        const float inv = sink_inv(acc_m, acc_d, sinks[(long)head * m.ss]);
-        uint16_t* const o = out + (long)r * m.orr + (long)head * m.oh;
-        if (m.rot) {
-            v8f v[8];
+    if (mine) {
+        if (FUSED) {
+            const float inv = sink_inv(acc_m, acc_d, sinks[(long)head * m.ss]);
+            uint16_t* const o = out + (long)r * m.orr + (long)head * m.oh;
+            if (m.rot) {
+                v8f v[8];
+#pragma unroll
+                for (int mt = 0; mt < 8; ++mt)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e)
+                        v[mt][e] = acc[quarter * 128 + mt * 16 + 8 * (lane >> 4) + e];
+                r4d_fwht_tile<8>(v, lane);
+                sink_out_rot(o, v, quarter, inv * r4d_row_i8::kRotScale, lane, acc_d > 0);
+            } else {
+#pragma unroll
+                for (int mt = 0; mt < 8; ++mt)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const int col = quarter * 128 + mt * 16 + 8 * (lane >> 4) + e;
+                        o[col] = f32_to_bf16(acc_d > 0 ? acc[col] * inv : 0.f);
+                    }
+            }
+        } else if (m.splits == 1) {
+            /* The sink joins the softmax once (sink_inv). One slot: the law's bytes as well. */
+            const float inv = sink_inv(run_max, run_den, sinks[(long)head * m.ss]);
+            uint16_t* const o = out + (long)r * m.orr + (long)head * m.oh;
+            if (m.rot) {
+                r4d_fwht_tile<8>(value, lane);
+                sink_out_rot(o, value, quarter, inv * r4d_row_i8::kRotScale, lane, true);
+            } else {
+#pragma unroll
+                for (int mt = 0; mt < 8; ++mt)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const int col = quarter * 128 + mt * 16 + 8 * (lane >> 4) + e;
+                        o[col] = f32_to_bf16(value[mt][e] * inv);
+                    }
+            }
+        } else {
+            float* dst = scratch + (((long)r * m.heads + head) * m.splits + split) * PART;
 #pragma unroll
             for (int mt = 0; mt < 8; ++mt)
 #pragma unroll
                 for (int e = 0; e < 8; ++e)
-                    v[mt][e] = acc[quarter * 128 + mt * 16 + 8 * (lane >> 4) + e];
-            r4d_fwht_tile<8>(v, lane);
-            sink_out_rot(o, v, quarter, inv * r4d_row_i8::kRotScale, lane, acc_d > 0);
-            return;
-        }
-#pragma unroll
-        for (int mt = 0; mt < 8; ++mt)
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const int col = quarter * 128 + mt * 16 + 8 * (lane >> 4) + e;
-                o[col] = f32_to_bf16(acc_d > 0 ? acc[col] * inv : 0.f);
+                    dst[quarter * 128 + mt * 16 + 8 * (lane >> 4) + e] = value[mt][e];
+            if (!quarter && lane < 16) {
+                dst[D] = run_max;
+                dst[D + 1] = run_den;
             }
-        return;
-    }
-    if (m.splits == 1) {
-        /* The sink joins the softmax once (sink_inv). One slot: the law's bytes as well. */
-        const float inv = sink_inv(run_max, run_den, sinks[(long)head * m.ss]);
-        uint16_t* const o = out + (long)r * m.orr + (long)head * m.oh;
-        if (m.rot) {
-            r4d_fwht_tile<8>(value, lane);
-            sink_out_rot(o, value, quarter, inv * r4d_row_i8::kRotScale, lane, true);
-            return;
         }
-#pragma unroll
-        for (int mt = 0; mt < 8; ++mt)
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const int col = quarter * 128 + mt * 16 + 8 * (lane >> 4) + e;
-                o[col] = f32_to_bf16(value[mt][e] * inv);
-            }
-        return;
     }
-    float* dst = scratch + (((long)r * m.heads + head) * m.splits + split) * PART;
+    } /* !empty_slot */
+    if constexpr (LAST_REDUCE) {
+        __shared__ bool s_last;
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) {
+            const int cidx = r * (int)gridDim.y + (int)blockIdx.y;
+            const unsigned prev = __hip_atomic_fetch_add(&ctr[cidx], 1u, __ATOMIC_ACQ_REL,
+                                                         __HIP_MEMORY_SCOPE_AGENT);
+            s_last = (prev + 1u == (unsigned)m.splits);
+        }
+        __syncthreads();
+        if (s_last) {
+            if (tid == 0) {
+                const int cidx = r * (int)gridDim.y + (int)blockIdx.y;
+#if defined(__HIP__)
+                __hip_atomic_store(&ctr[cidx], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+#else
+                __atomic_store_n(&ctr[cidx], 0u, __ATOMIC_RELEASE);
+#endif
+            }
+#if defined(__HIP__)
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
+            const int t = tid & 127;
+            for (int hh = 0; hh < 16; ++hh) {
+                const int h = (int)blockIdx.y * 16 * HG + group * 16 + hh;
+                if (h >= m.heads) break;
+                const float* src = scratch + ((long)r * m.heads + h) * m.splits * PART;
+                float4 val = make_float4(0, 0, 0, 0);
+                float rm = -INFINITY, rden = 0;
+                constexpr int kBatch = 4;
+                for (int s0 = 0; s0 < m.splits; s0 += kBatch) {
+                    float pm[kBatch], pd[kBatch];
+                    float4 pv[kBatch];
 #pragma unroll
-    for (int mt = 0; mt < 8; ++mt)
+                    for (int k = 0; k < kBatch; ++k) {
+                        const int s = s0 + k;
+                        if (s < m.splits) {
+                            pm[k] = src[s * PART + D];
+                            pd[k] = src[s * PART + D + 1];
+                            pv[k] = pd[k] > 0 ? *(const float4*)(src + s * PART + 4 * t)
+                                              : make_float4(0, 0, 0, 0);
+                        }
+                    }
 #pragma unroll
-        for (int e = 0; e < 8; ++e) dst[quarter * 128 + mt * 16 + 8 * (lane >> 4) + e] = value[mt][e];
-    if (!quarter && lane < 16) {
-        dst[D] = run_max;
-        dst[D + 1] = run_den;
+                    for (int k = 0; k < kBatch; ++k) {
+                        const int s = s0 + k;
+                        if (!(s < m.splits && pd[k] > 0)) continue;
+                        if (!(rden > 0)) {
+                            rm = pm[k];
+                            rden = pd[k];
+                            val = pv[k];
+                            continue;
+                        }
+                        const SinkFold f = sink_fold(rm, pm[k]);
+                        rden = fmaf(pd[k], f.b, rden * f.a);
+                        rm = f.m;
+                        val.x = fmaf(pv[k].x, f.b, val.x * f.a);
+                        val.y = fmaf(pv[k].y, f.b, val.y * f.a);
+                        val.z = fmaf(pv[k].z, f.b, val.z * f.a);
+                        val.w = fmaf(pv[k].w, f.b, val.w * f.a);
+                    }
+                }
+                const float inv = sink_inv(rm, rden, sinks[(long)h * m.ss]);
+                uint16_t* const o = out + (long)r * m.orr + (long)h * m.oh + 4 * t;
+                if (m.rot) {
+                    r4d_fwht_wave<128>((float*)&val, t & 31);
+                    const float vinv = inv * r4d_row_i8::kRotScale;
+                    o[0] = f32_to_bf16(val.x * vinv);
+                    o[1] = f32_to_bf16(val.y * vinv);
+                    o[2] = f32_to_bf16(val.z * vinv);
+                    o[3] = f32_to_bf16(val.w * vinv);
+                } else {
+                    o[0] = f32_to_bf16(val.x * inv);
+                    o[1] = f32_to_bf16(val.y * inv);
+                    o[2] = f32_to_bf16(val.z * inv);
+                    o[3] = f32_to_bf16(val.w * inv);
+                }
+            }
+        }
     }
 }
 
@@ -693,10 +783,11 @@ __device__ __forceinline__ void merge_sink_body(const float* scratch, const floa
  * is the vector-cache one; the paged form's range and table slice are read in front of it (K-29).
  * The int8 row's scales are read as the one 16-byte piece they are, from the address the row's
  * thread holds, and dequantised at the LDS stash; the audit's zero holds for that form too. */
-template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, class CH, int KB = 2>
+template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, class CH, int KB = 2, bool LAST_REDUCE = false>
 __global__ __launch_bounds__(HG * 128) void mla_sink_rows(
     const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt, const int* used,
-    const int* cu, const int* len, const float* sinks, uint16_t* out, float* scratch, SinkMeta m) {
+    const int* cu, const int* len, const float* sinks, uint16_t* out, float* scratch,
+    unsigned* ctr, SinkMeta m) {
     __shared__ int span_pages[kSpanPages];
     /* K-29: the paged form's prologue (the visible range, the table row, the slice's pages) in front
      * of the wait, which then covers its round trips; the selection form's stays behind it, because
@@ -708,8 +799,9 @@ __global__ __launch_bounds__(HG * 128) void mla_sink_rows(
         __syncthreads();
     }
     if (CH::on) r4d_chain_wait_vec();
-    mla_sink_rows_body<HG, WIDE, KV8, SEL, FUSED, KB>(q, qrot, kv, bt, used, cu, len, sinks, out,
-                                                      scratch, m, pro, span_pages);
+    mla_sink_rows_body<HG, WIDE, KV8, SEL, FUSED, KB, LAST_REDUCE>(q, qrot, kv, bt, used, cu, len,
+                                                                   sinks, out, scratch, ctr, m, pro,
+                                                                   span_pages);
     if (CH::on) r4d_chain_done();
 }
 
@@ -989,15 +1081,26 @@ int sink_body(const RadArgs* a, RadStream stream) {
     const auto* sp = (const float*)sk.data;
     auto* op = (uint16_t*)o.data;
     auto* scr = (float*)a->scratch;
+    const unsigned grid_y = (unsigned)((heads + 16 * hg - 1) / (16 * hg));
+    unsigned* ctr = nullptr;
+    bool last_reduce = false;
+    if (splits > 1 && !fused && rows <= kMaxMlaSinkRows && rows * (long)grid_y <= kMaxMlaSinkCtr) {
+        ctr = r4d::keyed_block(r4d::Keyed::MlaSink, (const void*)stream, (const void*)o.data,
+                               (size_t)kMaxMlaSinkCtr * sizeof(unsigned));
+        last_reduce = ctr != nullptr;
+    }
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && rows <= 64;   /* decode heights */
-#define SINK_EMIT4(HG, WD, K8, FU, CH, KB)                                                         \
-    R4D_EMIT(stream, (mla_sink_rows<HG, WD, K8, SEL, FU, CH, KB>),                                 \
+#define SINK_EMIT4(HG, WD, K8, FU, CH, KB, LR)                                                     \
+    R4D_EMIT(stream, (mla_sink_rows<HG, WD, K8, SEL, FU, CH, KB, LR>),                             \
              dim3((unsigned)rows, (unsigned)((heads + 16 * HG - 1) / (16 * HG)), (unsigned)splits), \
-             dim3(HG * 128), 0, qp, rp, kp, bp, up, cp, lp, sp, op, scr, m)
-#define SINK_EMIT3(HG, WD, K8, FU, KB)                                                             \
-    (chain ? SINK_EMIT4(HG, WD, K8, FU, r4dchain, KB) : SINK_EMIT4(HG, WD, K8, FU, R4dUnchained, KB))
+             dim3(HG * 128), 0, qp, rp, kp, bp, up, cp, lp, sp, op, scr, ctr, m)
+#define SINK_EMIT3(HG, WD, K8, FU, KB, LR)                                                         \
+    (chain ? SINK_EMIT4(HG, WD, K8, FU, r4dchain, KB, LR)                                          \
+           : SINK_EMIT4(HG, WD, K8, FU, R4dUnchained, KB, LR))
 #define SINK_EMIT2(HG, WD, K8, KB)                                                                 \
-    (fused ? SINK_EMIT3(HG, WD, K8, true, KB) : SINK_EMIT3(HG, WD, K8, false, KB))
+    (fused ? SINK_EMIT3(HG, WD, K8, true, KB, false)                                               \
+           : (last_reduce ? SINK_EMIT3(HG, WD, K8, false, KB, true)                                \
+                          : SINK_EMIT3(HG, WD, K8, false, KB, false)))
 /* `kb`: one key buffer (a second workgroup a WGP) or two (a barrier a chunk fewer). */
 #define SINK_EMIT(HG, WD, K8) (kb == 1 ? SINK_EMIT2(HG, WD, K8, 1) : SINK_EMIT2(HG, WD, K8, 2))
     int rc;
@@ -1015,7 +1118,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
 #undef SINK_EMIT2
 #undef SINK_EMIT3
 #undef SINK_EMIT4
-    if (rc == RAD_OK && splits > 1)
+    if (rc == RAD_OK && splits > 1 && !last_reduce)
         rc = chain ? R4D_EMIT(stream, (merge_sink<r4dchain>), dim3((unsigned)rows, (unsigned)heads),
                               dim3(128), 0, (const float*)scr, sp, op, m)
                    : R4D_EMIT(stream, (merge_sink<R4dUnchained>),

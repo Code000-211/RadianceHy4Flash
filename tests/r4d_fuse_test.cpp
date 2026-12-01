@@ -32,10 +32,11 @@ namespace {
 
 /* The fused op's operands, by index, as libr4d/r4d_rows.cpp lists them. */
 enum { kK = 0, kPos, kCu, kState, kSidx, kBt, kWv, kWg, kApe, kGain, kRope, kPage, kBpos, kNc,
-       kCache, kN_OPD };
+       kCache, kN_OPD, kKeyGain = kN_OPD, kN_NORM_OPD };
 
 /* Every operand but `rope`, which a gptj geometry may omit. */
 constexpr uint64_t kAllPresent = (1ull << kN_OPD) - 1;
+constexpr uint64_t kAllNormPresent = (1ull << kN_NORM_OPD) - 1;
 
 RadParam P(const char* k, long long v) { return RAD_INT(k, v); }
 /* RAD_RANGE, as the plugin declares M: the row's `M` is a range and the step's copy keeps its kind
@@ -290,6 +291,102 @@ TEST(shape_validators_reject_overflow_and_negative_dims) {
                             P("n_head_kv", 1LL << 15) };
         CHECK_EQ(r4d_shape_rope(p_rp, 4, 0, &d), RAD_E_UNSUPPORTED);
     }
+}
+
+namespace {
+
+int norm_chain(int (*fn)(const RadParam*, int, uint64_t, int, RadFuseStep*),
+               const Geo& g, uint64_t present, RadFuseStep* out, int cap) {
+    int n = 0;
+    for (int i = 0;; ++i) {
+        RadFuseStep s = {};
+        const int rc = fn(g(), g.n, present, i, &s);
+        if (rc != RAD_OK) return n;
+        if (n >= cap) return -1;
+        out[n++] = s;
+    }
+}
+
+}  // namespace
+
+TEST(qsa_norm_work_pool_tail_chains_for_all_M_and_precisions) {
+    struct Variant {
+        const char* pool_op;
+        int (*fn)(const RadParam*, int, uint64_t, int, RadFuseStep*);
+        bool fp8;
+    };
+    const Variant vs[] = {
+        { "idx_pool_gated", r4d_fuse_qsa_norm_work_pool_tail, false },
+        { "idx_pool_gated_fp8", r4d_fuse_qsa_norm_work_pool_tail_fp8, true },
+        { "idx_pool_gated_i8", r4d_fuse_qsa_norm_work_pool_tail_i8, true },
+    };
+    for (const Variant& v : vs) {
+        for (int64_t M : { 3, 20, 64 }) {
+            Geo g = Geo().decode();
+            for (int i = 0; i < g.n; ++i) {
+                if (!strcmp(g.p[i].key, "M")) g.p[i].ihi = M;
+                if (!strcmp(g.p[i].key, "mode")) g.p[i].sval = "imrope_gptj";
+            }
+            g.add(Ps("sections", "[24,20,20]")).add(Pf("key_eps", 1e-5));
+            RadFuseStep s[6];
+            CHECK_EQ(norm_chain(v.fn, g, kAllNormPresent, s, 6), 4);
+
+            CHECK_EQ(std::string(s[0].op), std::string("rmsnorm"));
+            CHECK_EQ(s[0].n_from, 3);
+            CHECK_EQ((int)s[0].from[0], (int)kK);
+            CHECK_EQ((int)s[0].from[1], (int)kKeyGain);
+            CHECK_EQ((int)s[0].from[2], (int)RAD_FUSE_TMP(0));
+            CHECK_EQ(ival(s[0], "M"), M);
+            CHECK_EQ(find(s[0], "eps")->dval, 1e-5);
+
+            CHECK_EQ(std::string(s[1].op), std::string("qsa_work"));
+            CHECK_EQ(s[1].n_from, 11);
+            CHECK_EQ((int)s[1].from[0], (int)RAD_FUSE_TMP(0));
+            CHECK_EQ((int)s[1].from[6], (int)kRope);
+            CHECK_EQ((int)s[1].from[7], (int)RAD_FUSE_TMP(1));
+
+            CHECK_EQ(std::string(s[2].op), std::string(v.pool_op));
+            CHECK_EQ(s[2].n_from, v.fp8 ? 10 : 9);
+            CHECK_EQ((int)s[2].from[0], (int)RAD_FUSE_TMP(1));
+            CHECK_EQ((int)s[2].from[7], (int)kCache);
+            CHECK_EQ((int)s[2].from[8], (int)RAD_FUSE_NONE);
+            if (v.fp8) CHECK_EQ((int)s[2].from[9], (int)RAD_FUSE_NONE);
+            CHECK_EQ(sval(s[2], "mode"), std::string("imrope_gptj"));
+            CHECK_EQ(sval(s[2], "sections"), std::string("[24,20,20]"));
+
+            CHECK_EQ(std::string(s[3].op), std::string("qsa_tail_store"));
+            CHECK_EQ(s[3].n_from, 5);
+            CHECK_EQ((int)s[3].from[0], (int)RAD_FUSE_TMP(0));
+
+            RadFuseStep past = {};
+            CHECK_EQ(v.fn(g(), g.n, kAllNormPresent, 4, &past), RAD_E_NOTFOUND);
+            /* Missing cache or key_gain declines cleanly. */
+            CHECK_EQ(v.fn(g(), g.n, kAllNormPresent & ~(1ull << kCache), 0, &past),
+                     RAD_E_UNSUPPORTED);
+            CHECK_EQ(v.fn(g(), g.n, kAllNormPresent & ~(1ull << kKeyGain), 0, &past),
+                     RAD_E_UNSUPPORTED);
+        }
+    }
+}
+
+TEST(qsa_norm_work_pool_tail_shapes_cover_bf16_and_fp8) {
+    Geo g = Geo().decode();
+    g.add(Pf("key_eps", 1e-5));
+    RadOpdDesc d[kN_NORM_OPD];
+    for (int i = 0; i < kN_NORM_OPD; ++i)
+        REQUIRE_EQ(r4d_shape_qsa_norm_work_pool_tail(g(), g.n, i, &d[i]), RAD_OK);
+    CHECK_EQ(d[kCache].dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(d[kCache].shape[3], 32);
+    CHECK_EQ(d[kKeyGain].rank, 1u);
+    CHECK_EQ(d[kKeyGain].dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(d[kKeyGain].shape[0], 128);
+
+    for (int i = 0; i < kN_NORM_OPD; ++i)
+        REQUIRE_EQ(r4d_shape_qsa_norm_work_pool_tail_fp8(g(), g.n, i, &d[i]), RAD_OK);
+    CHECK_EQ(d[kCache].dtype, (uint32_t)RAD_U8);
+    CHECK_EQ(d[kCache].shape[2], 4);
+    CHECK_EQ(d[kCache].shape[3], 34);
+    CHECK_EQ(d[kKeyGain].dtype, (uint32_t)RAD_F32);
 }
 
 RAD_TEST_MAIN()

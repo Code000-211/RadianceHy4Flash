@@ -656,6 +656,73 @@ extern "C" int r4d_fuse_qsa_work_pool_tail(const RadParam* p, int n_p, uint64_t 
 }
 
 /* ==========================================================================================
+ * qsa_norm_work_pool_tail{,_fp8,_i8} -- rmsnorm on k, qsa_work, idx_pool_gated*, qsa_tail_store
+ * across ALL M and ALL sequence lengths (F26).
+ *
+ * Operands: [0..14] as qsa_work_pool_tail, plus [15] key_gain.
+ *
+ * Two temporaries: TMP(0) is rmsnorm(k, key_gain) (read by both qsa_work and qsa_tail_store,
+ * leaving input `k` untouched), and TMP(1) is qsa_work's staged keys (read by idx_pool_gated*). */
+static int fuse_qsa_norm_work_pool_tail(const RadParam* p, int n_p, uint64_t present, int step,
+                                        RadFuseStep* out, const char* pool_op, bool fp8) {
+    if (!out) return RAD_E_INVAL;
+    const int64_t M = pi(p, n_p, "M"), r = pi(p, n_p, "ratio", 4),
+                  g = pi(p, n_p, "ring", r);
+    const int64_t W = pi(p, n_p, "work", 1);
+    const RadParam* ke = rad_param_find(p, n_p, "key_eps");
+    if (M <= 0 || r <= 0 || g < r || W <= 0 || !ke || ke->kind != RAD_P_F64)
+        return RAD_E_UNSUPPORTED;
+    if (!RAD_FUSE_HAS(present, 14) || !RAD_FUSE_HAS(present, 15)) return RAD_E_UNSUPPORTED;
+    switch (step) {
+    case 0: {
+        Step s(out, "rmsnorm");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").pf64("eps", ke->dval).mirror(p, n_p, "dtype");
+        return s.wire({ 0, 15, RAD_FUSE_TMP(0) });
+    }
+    case 1: {
+        Step s(out, "qsa_work");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "ratio")
+         .mirror(p, n_p, "ring").mirror(p, n_p, "seqs");
+        if (rad_param_find(p, n_p, "work")) s.mirror(p, n_p, "work");
+        else s.pint("work", W);
+        s.mirror(p, n_p, "dtype");
+        return s.wire({ RAD_FUSE_TMP(0), 1, 2, 3, 4, 5, opt_opd(present, 10), RAD_FUSE_TMP(1),
+                        11, 12, 13 });
+    }
+    case 2: {
+        Step s(out, pool_op);
+        s.pint("M", W).mirror(p, n_p, "n").mirror(p, n_p, "ratio")
+         .mirror(p, n_p, "rotary_dim").mirror(p, n_p, "eps").mirror(p, n_p, "theta")
+         .mirror(p, n_p, "mode").mirror_opt(p, n_p, "sections")
+         .mirror_opt(p, n_p, "block_size").mirror(p, n_p, "dtype");
+        if (fp8)
+            return s.wire({ RAD_FUSE_TMP(1), 6, 7, 8, 9, 12, 11, 14, RAD_FUSE_NONE, RAD_FUSE_NONE });
+        return s.wire({ RAD_FUSE_TMP(1), 6, 7, 8, 9, 12, 11, 14, RAD_FUSE_NONE });
+    }
+    case 3: {
+        Step s(out, "qsa_tail_store");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "ratio")
+         .mirror(p, n_p, "ring").mirror(p, n_p, "seqs").mirror(p, n_p, "dtype");
+        return s.wire({ RAD_FUSE_TMP(0), 1, 2, 3, 4 });
+    }
+    default:
+        return RAD_E_NOTFOUND;
+    }
+}
+extern "C" int r4d_fuse_qsa_norm_work_pool_tail(const RadParam* p, int n_p, uint64_t present,
+                                                 int step, RadFuseStep* out) {
+    return fuse_qsa_norm_work_pool_tail(p, n_p, present, step, out, "idx_pool_gated", false);
+}
+extern "C" int r4d_fuse_qsa_norm_work_pool_tail_fp8(const RadParam* p, int n_p, uint64_t present,
+                                                     int step, RadFuseStep* out) {
+    return fuse_qsa_norm_work_pool_tail(p, n_p, present, step, out, "idx_pool_gated_fp8", true);
+}
+extern "C" int r4d_fuse_qsa_norm_work_pool_tail_i8(const RadParam* p, int n_p, uint64_t present,
+                                                    int step, RadFuseStep* out) {
+    return fuse_qsa_norm_work_pool_tail(p, n_p, present, step, out, "idx_pool_gated_i8", true);
+}
+
+/* ==========================================================================================
  * mla_expand_gate_had_quant_i8g -- the expansion, gate_mul over it, then had_quant_act_i8g (G-3c).
  * (row: mla_expand_gate_had_quant_i8g; kernel: libr4d/r4d_mla_kv_bf16.hip, kv_expand_gate_quant)
  *

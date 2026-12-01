@@ -308,6 +308,9 @@ int r4d_rad_qsa_tail_store  (const RadArgs*, RadStream);
 int r4d_rad_qsa_work        (const RadArgs*, RadStream);
 int r4d_rad_idx_pool_gated  (const RadArgs*, RadStream);
 int r4d_rad_qsa_work_pool_tail(const RadArgs*, RadStream);   /* K-24: work + pool + the tail rows */
+int r4d_rad_qsa_norm_work_pool_tail(const RadArgs*, RadStream);
+int r4d_rad_qsa_norm_work_pool_tail_fp8(const RadArgs*, RadStream);
+int r4d_rad_qsa_norm_work_pool_tail_i8(const RadArgs*, RadStream);
 int r4d_rad_idx_pool_gated_fp8(const RadArgs*, RadStream);
 int r4d_rad_idx_pool_gated_i8(const RadArgs*, RadStream);
 int r4d_rad_idx_score       (const RadArgs*, RadStream);
@@ -645,6 +648,8 @@ int r4d_shape_kv_resolve         (const RadParam*, int, int operand, RadOpdDesc*
 int r4d_shape_qsa_tail_store     (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_qsa_work           (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_qsa_work_pool_tail (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_qsa_norm_work_pool_tail(const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_qsa_norm_work_pool_tail_fp8(const RadParam*, int, int operand, RadOpdDesc*);
 
 /* -- declared fusions (r4d_fuse.cpp, pure host) --
  *
@@ -670,6 +675,9 @@ int r4d_fuse_add_rmsnorm(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_mla_expand_gate(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_mla_expand_gate_had_quant_i8g(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_qsa_work_pool_tail (const RadParam*, int, uint64_t, int, RadFuseStep*);
+int r4d_fuse_qsa_norm_work_pool_tail(const RadParam*, int, uint64_t, int, RadFuseStep*);
+int r4d_fuse_qsa_norm_work_pool_tail_fp8(const RadParam*, int, uint64_t, int, RadFuseStep*);
+int r4d_fuse_qsa_norm_work_pool_tail_i8(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_ar_rmsnorm_quant_fp8(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_ar_gather_hc_write  (const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_rmsnorm_ihc_junction (const RadParam*, int, uint64_t, int, RadFuseStep*);

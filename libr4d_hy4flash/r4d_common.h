@@ -38,6 +38,7 @@ __device__ __forceinline__ int r4d_q_seq(const int* cu_q, int num_seqs, int q_le
 // whose speed rests on a register budget states it here. `n` may depend on template arguments.
 #define R4D_WAVES(n) __attribute__((amdgpu_waves_per_eu((n), (n))))
 
+#if defined(__clang__)
 typedef short    v8s __attribute__((ext_vector_type(8)));
 typedef float    v8f __attribute__((ext_vector_type(8)));
 typedef float    v2f __attribute__((ext_vector_type(2)));   // what cvt_pk_f32_fp8 actually returns
@@ -48,6 +49,12 @@ typedef float    v2f __attribute__((ext_vector_type(2)));   // what cvt_pk_f32_f
  * promoted to registers. Loaded and stored whole only. r4d_dflash_conv_body.h declares the same
  * type for a source also compiled without this header. */
 typedef unsigned int r4d_u32x4 __attribute__((ext_vector_type(4)));
+#else
+typedef short    v8s __attribute__((vector_size(16)));
+typedef float    v8f __attribute__((vector_size(32)));
+typedef float    v2f __attribute__((vector_size(8)));
+typedef unsigned int r4d_u32x4 __attribute__((vector_size(16)));
+#endif
 
 // exp2 with the hardware transcendental.
 

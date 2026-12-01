@@ -167,8 +167,10 @@ static void fill_tensor(Opd& o, int64_t salt) {
 
 enum {
     O_K = 0, O_POS, O_CU, O_STATE, O_SIDX, O_BT, O_WV, O_WG, O_APE, O_GAIN, O_ROPE, O_STAGE,
-    O_PAGE, O_BPOS, O_NC, O_CACHE, O_POOL_OUT, O_COUNT
+    O_PAGE, O_BPOS, O_NC, O_CACHE, O_POOL_OUT, O_KEY_GAIN, O_KNORM, O_COUNT
 };
+
+enum class NormMode { Off, Bf16, Fp8, I8 };
 
 struct Sc {
     const char* what = "";
@@ -179,6 +181,8 @@ struct Sc {
     bool imrope = false;
     bool cache = true;
     bool tail_op = false;        /* the plugin also issues qsa_tail_store after the fused op */
+    NormMode norm = NormMode::Off;
+    bool key_gain_bf16 = false;
 };
 
 struct Call {
@@ -221,13 +225,18 @@ static std::vector<Opd> build(const Sc& s) {
     o[O_BPOS]  = opd(RAD_I32, s.imrope ? std::vector<int64_t>{ W, 3 } : std::vector<int64_t>{ W },
                      OUT);
     o[O_NC]    = opd(RAD_I32, { s.seqs }, OUT);
-    o[O_CACHE] = opd(RAD_BF16, { s.cache ? s.pages : 0, 1, kRatio, kN / kRatio }, OUT);
+    const bool packed_u8 = (s.norm == NormMode::Fp8 || s.norm == NormMode::I8);
+    o[O_CACHE] = packed_u8
+                     ? opd(RAD_U8, { s.cache ? s.pages : 0, 1, kRatio, 34 }, OUT)
+                     : opd(RAD_BF16, { s.cache ? s.pages : 0, 1, kRatio, kN / kRatio }, OUT);
     /* The pool needs one of `cache`/`out` to write; with no key pages the fixture hands it `out`
      * and the case checks the work list alone. The fused op has no such operand, so neither side
      * is compared on it. */
     o[O_POOL_OUT] = opd(RAD_BF16, { s.cache ? 0 : W, kN }, SKIP);
+    o[O_KEY_GAIN] = opd(s.key_gain_bf16 ? RAD_BF16 : RAD_F32, { s.norm != NormMode::Off ? kN : 0 });
+    o[O_KNORM]    = opd(RAD_BF16, { s.norm != NormMode::Off ? T : 0, kN }, SKIP);
     for (int i = 0; i < O_COUNT; ++i)
-        if (i != O_PAGE && i != O_BPOS && i != O_NC)
+        if (i != O_PAGE && i != O_BPOS && i != O_NC && i != O_KNORM)
             fill_tensor(o[i], 11 + i);
     /* The page, the position and the count buffers start as stale bytes: an op must write every
      * work item and every sequence, not only the live ones. */
@@ -285,29 +294,45 @@ static std::vector<RadParam> key_params(const Sc& s, bool fused) {
     }
     p.push_back(pi("block_size", kRatio));
     p.push_back(ps("dtype", "bf16"));
-    (void)fused;
+    if (s.norm != NormMode::Off && fused) p.push_back(pf("key_eps", 1e-5));
     return p;
 }
 
 static std::vector<Call> unfused(const Sc& s) {
     std::vector<Call> v;
+    const int k_src = s.norm != NormMode::Off ? O_KNORM : O_K;
+    if (s.norm != NormMode::Off) {
+        int64_t T = 0;
+        for (int64_t q : s.qlen) T += q;
+        Call rn;
+        rn.fn = r4d_rad_rmsnorm;
+        rn.ix = { O_K, O_KEY_GAIN, O_KNORM };
+        rn.p = { pi("M", T), pi("n", kN), pf("eps", 1e-5), ps("dtype", "bf16") };
+        v.push_back(rn);
+    }
     Call w;
     w.fn = r4d_rad_qsa_work;
-    w.ix = { O_K, O_POS, O_CU, O_STATE, O_SIDX, O_BT, s.imrope ? O_ROPE : -1, O_STAGE, O_PAGE,
+    w.ix = { k_src, O_POS, O_CU, O_STATE, O_SIDX, O_BT, s.imrope ? O_ROPE : -1, O_STAGE, O_PAGE,
              O_BPOS, O_NC };
     w.p = key_params(s, false);
     v.push_back(w);
     Call p;
-    p.fn = r4d_rad_idx_pool_gated;
+    p.fn = s.norm == NormMode::Fp8 ? r4d_rad_idx_pool_gated_fp8
+         : s.norm == NormMode::I8  ? r4d_rad_idx_pool_gated_i8
+                                   : r4d_rad_idx_pool_gated;
     /* The pool takes `page` and `cache` together or neither (its entry's rule): with no key
      * pages there is nothing to select. */
-    p.ix = { O_STAGE, O_WV, O_WG, O_APE, O_GAIN, O_BPOS, s.cache ? O_PAGE : -1,
-             s.cache ? O_CACHE : -1, s.cache ? -1 : O_POOL_OUT };
+    if (s.norm == NormMode::Fp8 || s.norm == NormMode::I8)
+        p.ix = { O_STAGE, O_WV, O_WG, O_APE, O_GAIN, O_BPOS, s.cache ? O_PAGE : -1,
+                 s.cache ? O_CACHE : -1, -1, -1 };
+    else
+        p.ix = { O_STAGE, O_WV, O_WG, O_APE, O_GAIN, O_BPOS, s.cache ? O_PAGE : -1,
+                 s.cache ? O_CACHE : -1, s.cache ? -1 : O_POOL_OUT };
     p.p = key_params(s, false);
     v.push_back(p);
     Call t;
     t.fn = r4d_rad_qsa_tail_store;
-    t.ix = { O_K, O_POS, O_CU, O_STATE, O_SIDX };
+    t.ix = { k_src, O_POS, O_CU, O_STATE, O_SIDX };
     t.p = key_params(s, false);
     v.push_back(t);
     return v;
@@ -316,12 +341,21 @@ static std::vector<Call> unfused(const Sc& s) {
 static std::vector<Call> fused(const Sc& s) {
     std::vector<Call> v;
     Call f;
-    f.fn = r4d_rad_qsa_work_pool_tail;
-    f.ix = { O_K, O_POS, O_CU, O_STATE, O_SIDX, O_BT, O_WV, O_WG, O_APE, O_GAIN,
-             s.imrope ? O_ROPE : -1, O_PAGE, O_BPOS, O_NC, s.cache ? O_CACHE : -1 };
+    if (s.norm == NormMode::Off) {
+        f.fn = r4d_rad_qsa_work_pool_tail;
+        f.ix = { O_K, O_POS, O_CU, O_STATE, O_SIDX, O_BT, O_WV, O_WG, O_APE, O_GAIN,
+                 s.imrope ? O_ROPE : -1, O_PAGE, O_BPOS, O_NC, s.cache ? O_CACHE : -1 };
+    } else {
+        f.fn = s.norm == NormMode::Fp8 ? r4d_rad_qsa_norm_work_pool_tail_fp8
+             : s.norm == NormMode::I8  ? r4d_rad_qsa_norm_work_pool_tail_i8
+                                       : r4d_rad_qsa_norm_work_pool_tail;
+        f.ix = { O_K, O_POS, O_CU, O_STATE, O_SIDX, O_BT, O_WV, O_WG, O_APE, O_GAIN,
+                 s.imrope ? O_ROPE : -1, O_PAGE, O_BPOS, O_NC, s.cache ? O_CACHE : -1,
+                 O_KEY_GAIN };
+    }
     f.p = key_params(s, true);
     v.push_back(f);
-    if (s.tail_op) {
+    if (s.tail_op && s.norm == NormMode::Off) {
         Call t;
         t.fn = r4d_rad_qsa_tail_store;
         t.ix = { O_K, O_POS, O_CU, O_STATE, O_SIDX };
@@ -338,10 +372,16 @@ static RadTensor absent_tensor() {
 }
 
 static const char* op_name(RadLaunchFn fn) {
+    if (fn == r4d_rad_rmsnorm) return "rmsnorm";
     if (fn == r4d_rad_qsa_work) return "qsa_work";
     if (fn == r4d_rad_idx_pool_gated) return "idx_pool_gated";
+    if (fn == r4d_rad_idx_pool_gated_fp8) return "idx_pool_gated_fp8";
+    if (fn == r4d_rad_idx_pool_gated_i8) return "idx_pool_gated_i8";
     if (fn == r4d_rad_qsa_tail_store) return "qsa_tail_store";
     if (fn == r4d_rad_qsa_work_pool_tail) return "qsa_work_pool_tail";
+    if (fn == r4d_rad_qsa_norm_work_pool_tail) return "qsa_norm_work_pool_tail";
+    if (fn == r4d_rad_qsa_norm_work_pool_tail_fp8) return "qsa_norm_work_pool_tail_fp8";
+    if (fn == r4d_rad_qsa_norm_work_pool_tail_i8) return "qsa_norm_work_pool_tail_i8";
     return "an op";
 }
 
@@ -465,6 +505,19 @@ int main(int argc, char** argv) {
     /* A ring wider than the step's window (a larger speculative window). */
     check({ "decode, ring 12", 2, 12, 4, 8, 128, { 1, 1 }, { 22, 23 }, { 0, 1 }, false, true,
             false });
+
+    /* F26: qsa_norm_work_pool_tail{,_fp8,_i8} with zero separate qsa_tail_store even past
+     * ring - ratio + 1 (decode, prefill, wide W >= 16, mixed short+long, imrope, bf16 key_gain). */
+    for (NormMode nm : { NormMode::Bf16, NormMode::Fp8, NormMode::I8 }) {
+        const char* tag = nm == NormMode::Fp8 ? "fp8" : nm == NormMode::I8 ? "i8" : "bf16";
+        check({ tag, 1, 8, 2, 8, 128, { 1 }, { 11 }, { 1 }, false, true, false, nm, false });
+        check({ tag, 4, 8, 4, 8, 128, { 1, 1, 1, 1 }, { 10, 10, 10, 10 }, { 0, -1, 2, 3 },
+                false, true, false, nm, false });
+        check({ tag, 1, 8, 2, 8, 128, { 20 }, { 11 }, { 1 }, false, true, false, nm, false });
+        check({ tag, 1, 8, 2, 8, 128, { 64 }, { 8 }, { 1 }, false, true, false, nm, true });
+        check({ tag, 2, 8, 4, 8, 128, { 2, 20 }, { 6, 100 }, { 0, 1 }, false, true, false, nm, false });
+        check({ tag, 1, 8, 2, 8, 128, { 5 }, { 8 }, { 1 }, true, true, false, nm, false });
+    }
 
     std::printf("qsafront: %d cases, %d failed\n", g_cases, g_bad);
     return g_bad ? 1 : 0;

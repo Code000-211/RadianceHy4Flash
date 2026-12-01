@@ -1748,6 +1748,33 @@ static const RadOperandSpec oQsaWorkPoolTail[] = {
     { "nc",    RAD_OPD_OUT,    0 },
     { "cache", RAD_OPD_INOUT,  1 },
 };
+/* F26: qsa_work_pool_tail with on-the-fly rmsnorm of `k` (`key_gain`, `key_eps`) and full
+ * tail-store coverage across all M and T-S, plus fp8/i8 variants. */
+static const RadParamSpec pQsaNormWorkPoolTail[] = {
+    P_INT("M"), P_INT("n"), P_INT("ratio"), P_INT("ring"), P_INT("seqs"),
+    P_INT("rotary_dim"), P_F64("eps"), P_F64("theta"), P_STR("mode"), P_STRO("sections"),
+    P_INTO("block_size"), P_STR("dtype"),
+    { "work", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_CAPACITY },
+    P_F64("key_eps"),
+};
+static const RadOperandSpec oQsaNormWorkPoolTail[] = {
+    { "k",        RAD_OPD_IN,     0 },
+    { "pos",      RAD_OPD_IN,     0 },
+    { "cu",       RAD_OPD_IN,     0 },
+    { "state",    RAD_OPD_INOUT,  0 },
+    { "sidx",     RAD_OPD_IN,     0 },
+    { "bt",       RAD_OPD_IN,     0 },
+    { "wv",       RAD_OPD_WEIGHT, 0 },
+    { "wg",       RAD_OPD_WEIGHT, 0 },
+    { "ape",      RAD_OPD_WEIGHT, 0 },
+    { "gain",     RAD_OPD_WEIGHT, 0 },
+    { "rope",     RAD_OPD_IN,     1 },
+    { "page",     RAD_OPD_OUT,    0 },
+    { "bpos",     RAD_OPD_OUT,    0 },
+    { "nc",       RAD_OPD_OUT,    0 },
+    { "cache",    RAD_OPD_INOUT,  1 },
+    { "key_gain", RAD_OPD_WEIGHT, 0 },
+};
 static const RadParamSpec pIdxScore[] = {
     P_INT("M"), P_INT("n"), P_INT("heads"), P_INT("blocks"), P_INT("seqs"), P_STR("dtype"),
 };
@@ -4385,6 +4412,16 @@ static const RadOpSchema kSchemas[] = {
            "could write a row its own gather still has to read, so it is left to qsa_tail_store, "
            "which the caller issues under the same bound. The fp8 and int8 indexers and a tapped "
            "step keep the three ops, since they read qsa_work's staged keys."),
+    SCHEMA("qsa_norm_work_pool_tail", pQsaNormWorkPoolTail, oQsaNormWorkPoolTail,
+           "rmsnorm on `k` (`key_gain`, `key_eps`) folded into qsa_work_pool_tail, storing both "
+           "short and long sequence tails (via last-block arrival when grid > 1) for all M and "
+           "writing bf16 group keys to `cache`."),
+    SCHEMA("qsa_norm_work_pool_tail_fp8", pQsaNormWorkPoolTail, oQsaNormWorkPoolTail,
+           "qsa_norm_work_pool_tail writing packed E4M3 group keys ([pages, 1, 4, 34] u8) to "
+           "`cache` (idx_pool_gated_fp8)."),
+    SCHEMA("qsa_norm_work_pool_tail_i8", pQsaNormWorkPoolTail, oQsaNormWorkPoolTail,
+           "qsa_norm_work_pool_tail writing packed INT8 group keys ([pages, 1, 4, 34] u8) to "
+           "`cache` (idx_pool_gated_i8)."),
     SCHEMA("idx_pool_gated_i8", pIdxPoolGated, oIdxPoolGatedFp8,
            "idx_pool_gated_fp8's key (f32, no bf16 rounding, the 128-wide Hadamard times n^-0.5) as "
            "symmetric INT8 codes at an f32 scale max(amax, 1e-4) / 127, nearest even, clamped to "
@@ -9186,6 +9223,36 @@ static const RadKernelInfo kKernels[] = {
   ROW(cQsaWorkPoolTail), NOTUNE,
   nullptr, nullptr, r4d_rad_qsa_work_pool_tail, nullptr, nullptr, nullptr,
   r4d_shape_qsa_work_pool_tail, nullptr, r4d_fuse_qsa_work_pool_tail },
+{ "qsa_norm_work_pool_tail_bf16", "qsa_norm_work_pool_tail", "attn",
+  "the indexer's key side in one launch: on-the-fly rmsnorm on `k`, gather, bf16 pool and full "
+  "tail store for all M and sequence lengths",
+  "n 128, ratio 4, any even rotary_dim up to 128, mode gptj or imrope_gptj; any M and any "
+  "sequence length (last-block tail store when any sequence exceeds ring - ratio + 1 and grid > 1)",
+  "bf16 keys, key_gain, i32 positions/cu/bt/page/bpos/nc, bf16 tail in/out, bf16 cache",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cQsaWorkPoolTail), NOTUNE,
+  nullptr, nullptr, r4d_rad_qsa_norm_work_pool_tail, nullptr, nullptr, nullptr,
+  r4d_shape_qsa_norm_work_pool_tail, nullptr, r4d_fuse_qsa_norm_work_pool_tail },
+{ "qsa_norm_work_pool_tail_fp8", "qsa_norm_work_pool_tail_fp8", "attn",
+  "the FP8 indexer's key side in one launch: on-the-fly rmsnorm on `k`, gather, FP8 Hadamard pool "
+  "and full tail store for all M and sequence lengths",
+  "n 128, ratio 4, any even rotary_dim up to 128, mode gptj or imrope_gptj; any M and any "
+  "sequence length",
+  "bf16 keys, key_gain, i32 positions/cu/bt/page/bpos/nc, bf16 tail in/out, u8 packed fp8 cache",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cQsaWorkPoolTail), NOTUNE,
+  nullptr, nullptr, r4d_rad_qsa_norm_work_pool_tail_fp8, nullptr, nullptr, nullptr,
+  r4d_shape_qsa_norm_work_pool_tail_fp8, nullptr, r4d_fuse_qsa_norm_work_pool_tail_fp8 },
+{ "qsa_norm_work_pool_tail_i8", "qsa_norm_work_pool_tail_i8", "attn",
+  "the INT8 indexer's key side in one launch: on-the-fly rmsnorm on `k`, gather, INT8 Hadamard pool "
+  "and full tail store for all M and sequence lengths",
+  "n 128, ratio 4, any even rotary_dim up to 128, mode gptj or imrope_gptj; any M and any "
+  "sequence length",
+  "bf16 keys, key_gain, i32 positions/cu/bt/page/bpos/nc, bf16 tail in/out, u8 packed i8 cache",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cQsaWorkPoolTail), NOTUNE,
+  nullptr, nullptr, r4d_rad_qsa_norm_work_pool_tail_i8, nullptr, nullptr, nullptr,
+  r4d_shape_qsa_norm_work_pool_tail_fp8, nullptr, r4d_fuse_qsa_norm_work_pool_tail_i8 },
 
 /* The Hy4-flash indexer's score: 16 heads of relu(q . key) per group key, one wave a row against 16
  * keys on WMMA (heads as the tile's rows), summed in libref's order. */
@@ -10241,7 +10308,9 @@ extern "C" int rad_kernel_chain(int i) {
          * SwiGLU, the Engram's ids / norm / gate, its E4M3 round trip's quantiser and
          * dequantiser and the n-gram table's gather, the f32-logits head and DFly2's table */
         "ihc_post_bf16", "gate_mul_bf16", "mla_attn_paged_sink_bf16", "mla_attn_sel_sink_bf16",
-        "idx_pool_gated_f32", "idx_pool_gated_fp8", "idx_pool_gated_i8", "qsa_work_pool_tail_bf16", "idx_score_bf16",
+        "idx_pool_gated_f32", "idx_pool_gated_fp8", "idx_pool_gated_i8", "qsa_work_pool_tail_bf16",
+        "qsa_norm_work_pool_tail_bf16", "qsa_norm_work_pool_tail_fp8", "qsa_norm_work_pool_tail_i8",
+        "idx_score_bf16",
         "gemm_nt_f32_bf16", "router_sigmoid_topk_f32", "router_sigmoid_topk_scatter_f32",
         "moe_scatter_i32", "moe_scatter_inv_i32", "swiglu_clamped_bf16",
         "engram_ids_i32", "engram_norm_bf16", "engram_gate_bf16", "embed_lookup_q_bf16",

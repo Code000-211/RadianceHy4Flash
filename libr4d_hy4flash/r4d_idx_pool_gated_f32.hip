@@ -40,7 +40,7 @@ namespace {
 template <int GPW, bool IMROPE, bool FP8>
 __device__ __forceinline__ void idx_pool_gated_body(IDX_POOL_PARAMS) {
 
-    __shared__ float xs[GPW][kRatio][kN];
+    __shared__ __align__(16) float xs[GPW][kRatio][kN];
     __shared__ int32_t ps[GPW][3];
     __shared__ int32_t pw[GPW];
     __shared__ int closed;

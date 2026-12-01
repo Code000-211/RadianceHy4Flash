@@ -28,6 +28,7 @@
 #include <vector>
 
 extern "C" void r4d_mla_sink_pin_form(int form);
+extern const char* emu_last_kernel;
 
 namespace {
 
@@ -1045,6 +1046,28 @@ int main(int argc, char** argv) {
         p.kb = 3;
         std::vector<uint16_t> o;
         report("kb 3 refused (RAD_E_SHAPE)", launch(p, false, 0, o) == RAD_E_SHAPE);
+    }
+    /* L11 (G-3h): for M <= 6 with splits > 1, mla_sink_rows fuses merge_sink via last-block
+     * reduction (no merge_sink launch), matching the fused form and M >= 7 bit for bit across
+     * bf16/i8, none/wht128, window 0/512, sel/paged, and partial head groups (heads=8, 24). */
+    for (int heads : { 8, 24, 32 }) {
+        for (int rows : { 1, 6, 7 }) {
+            for (bool rot : { false, true }) {
+                Problem p;
+                make_paged(p, { rows }, { 520 }, heads, 4, rot ? 0 : 512, true, rng);
+                p.rot = rot;
+                if (rot) make_i8(p);
+                std::vector<uint16_t> rule, fused;
+                const int rc0 = launch(p, false, 0, rule, 1);
+                const bool merged_inline = std::strstr(emu_last_kernel, "mla_sink_rows") != nullptr;
+                const bool merged_2k = std::strstr(emu_last_kernel, "merge_sink") != nullptr;
+                const int rc1 = launch(p, false, 6, fused, 1);
+                report("L11 H" + std::to_string(heads) + " M" + std::to_string(rows) +
+                           (rot ? " i8/wht128" : " bf16"),
+                       rc0 == RAD_OK && rc1 == RAD_OK && rule == fused &&
+                           (rows <= 6 ? merged_inline : merged_2k));
+            }
+        }
     }
     std::printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail ? 1 : 0;
