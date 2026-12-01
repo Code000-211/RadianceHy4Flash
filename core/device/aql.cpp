@@ -667,6 +667,7 @@ struct Stream {
     hsa_signal_t    ride{};                   /* rad_ride: the next dispatch's completion signal */
     bool            agent_only = false;       /* rad_xp_stream_create: never a system-scope acquire */
     bool            high = false;             /* created or last reused at high priority */
+    bool            profiler = false;         /* HSA CP profiling enabled on `q` */
     std::atomic<int> gates{0};                /* closed gates (rad_stream_gate) on this queue */
     std::atomic<int> fault{0};
     char*           bounce = nullptr;         /* pinned, for pageable copies */
@@ -2011,6 +2012,37 @@ std::atomic<int64_t> g_pageable_bytes{0};
 
 }  // namespace
 
+/* CP profiling is off by default on AQL queues so normal inference pays zero timestamp overhead.
+ * Enabled when --profile (set_profiling_enabled), RADIANCE_AQL_STAMP, or RADIANCE_AQL_PROFILE is set. */
+std::atomic<bool> g_cp_profiler{false};
+
+bool env_cp_profiler() {
+    static const bool on = [] {
+        const char* s = std::getenv("RADIANCE_AQL_STAMP");
+        if (s && std::atoi(s) > 0) return true;
+        const char* p = std::getenv("RADIANCE_AQL_PROFILE");
+        if (p && *p && std::strcmp(p, "0") != 0) return true;
+        return false;
+    }();
+    return on;
+}
+
+bool want_cp_profiler() {
+    return g_cp_profiler.load(std::memory_order_acquire) || env_cp_profiler();
+}
+
+void set_profiling_enabled(bool on) {
+    g_cp_profiler.store(on, std::memory_order_release);
+    const bool en = want_cp_profiler();
+    std::lock_guard<std::mutex> lk(G().streams_mu);
+    for (Stream* s : G().streams) {
+        if (s && s->q && s->profiler != en) {
+            hsa_amd_profiling_set_profiler_enabled(s->q, en ? 1 : 0);
+            s->profiler = en;
+        }
+    }
+}
+
 void set_next_fence(uint8_t f) { t_next_fence = f; }
 
 }  // namespace aql
@@ -2087,6 +2119,11 @@ int a_stream_create(RadStream* out, int high_priority) {
                 g_queue_id_at[slot].store(r->id, std::memory_order_release);
                 g_queue_by_id[slot].store(r->q, std::memory_order_release);
             }
+            const bool prof = want_cp_profiler();
+            if (r->profiler != prof) {
+                hsa_amd_profiling_set_profiler_enabled(r->q, prof ? 1 : 0);
+                r->profiler = prof;
+            }
             *out = (RadStream)r;
             return RAD_OK;
         }
@@ -2101,7 +2138,10 @@ int a_stream_create(RadStream* out, int high_priority) {
         return RAD_E_DEVICE;
     }
     s->mask = s->q->size - 1;
-    hsa_amd_profiling_set_profiler_enabled(s->q, 1);
+    if (want_cp_profiler()) {
+        hsa_amd_profiling_set_profiler_enabled(s->q, 1);
+        s->profiler = true;
+    }
     if (high_priority) hsa_amd_queue_set_priority(s->q, HSA_AMD_QUEUE_PRIORITY_HIGH);
     void* ka = nullptr;
     hsa_amd_memory_pool_t kpool = d.host_kargs ? G().host_fine : d.vram;
@@ -5594,6 +5634,7 @@ hipError_t hipPeekAtLastError(void) {
 namespace rad {
 namespace aql {
 /* A build without the AQL backend hands out no ride and launches no chain. */
+void set_profiling_enabled(bool) {}
 bool ride_reusable(void*) { return false; }
 int chain_probe(void*, unsigned*, unsigned*, unsigned, unsigned) { return RAD_E_UNSUPPORTED; }
 int chain_marks(void*, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }
