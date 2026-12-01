@@ -3977,17 +3977,24 @@ TEST(dfly2_coupled_draws_each_chain_step_from_its_shortlist_law) {
             const auto& is = ps[2]->issues;
             for (int k = 0; k < depth; ++k) {
                 const auto& S = df.steps[(size_t)k];
-                size_t at_top = SIZE_MAX, at_c = SIZE_MAX, at_tok = SIZE_MAX, at_merge = SIZE_MAX;
+                CHECK(S.op_tok == 0 && S.op_prev == 0);
+                size_t at_top = SIZE_MAX, at_c = SIZE_MAX, at_merge = SIZE_MAX;
                 for (size_t i = 0; i < is.size(); ++i) {
                     if (is[i].op == (S.op_ctopk ? S.op_ctopk : S.op_topk)) at_top = i;
                     if (is[i].op == S.op_merge && S.op_merge) at_merge = i;
                     if (is[i].op == S.op_couple) at_c = i;
-                    if (is[i].op == S.op_tok) at_tok = i;
                 }
-                REQUIRE(at_top != SIZE_MAX && at_c != SIZE_MAX && at_tok != SIZE_MAX);
-                CHECK(at_top < at_c && at_c < at_tok);
+                REQUIRE(at_top != SIZE_MAX && at_c != SIZE_MAX);
+                CHECK(at_top < at_c);
                 if (world > 1) { REQUIRE(at_merge != SIZE_MAX); CHECK(at_merge < at_c); }
                 CHECK_EQ(is[at_c].n, 2);
+                REQUIRE_EQ(is[at_c].opd.size(), (size_t)7);
+                CHECK_EQ(is[at_c].opd[5].handle, df.tokens);
+                CHECK_EQ(is[at_c].opd[5].offset, (int64_t)k);
+                if (k + 1 < depth)
+                    CHECK_EQ(is[at_c].opd[6].handle, df.prev);
+                else
+                    CHECK_EQ(is[at_c].opd[6].kind, (int)RAD_OPK_NONE);
             }
         }
     /* sabotaged: the ids before the draw, no fill of the proposals after it */
@@ -4277,6 +4284,24 @@ struct Replay {
             for (int64_t r = 0; r < v[2].rows; ++r)
                 for (int64_t c = 0; c < v[2].cols; ++c)
                     put(v[2], r, c, add(v[0].get(r, c), v[1].get(r, c)));
+        } else if (o.op == "mtp_couple_propose") {
+            /* Modelled: updates idx[0], state, and optional tokens/prev outputs with the same token. */
+            uint64_t h = tag(o.op);
+            for (const auto& p : o.p)
+                if (p.key != "M") h = mix(mix(h, tag(p.key + "=" + p.sval)), (uint64_t)p.ival);
+            for (size_t k = 0; k < 5 && k < v.size(); ++k)
+                if (!v[k].written || in(o.reads, is.opd[k].handle)) h = mix(h, fold(v[k].all()));
+            if (v.size() > 4 && v[4].buf && v[4].written)
+                for (size_t i = 0; i < v[4].at.size(); ++i)
+                    *v[4].at[i] = mix(mix(h, (uint64_t)4), (uint64_t)i);
+            if (!v.empty() && v[0].buf && v[0].written) {
+                for (int64_t r = 0; r < v[0].rows; ++r) {
+                    const uint64_t tok = mix(mix(h, (uint64_t)r), (uint64_t)0);
+                    put(v[0], r, 0, tok);
+                    if (v.size() > 5 && v[5].buf && v[5].written) put(v[5], r, 0, tok);
+                    if (v.size() > 6 && v[6].buf && v[6].written) put(v[6], r, 0, tok);
+                }
+            }
         } else {
             /* Opaque: each output cell a function of the op, its fixed parameters and everything
              * it reads (an operand it only writes is not read). */
@@ -4402,14 +4427,14 @@ TEST(dfly2_chain_rounds_compute_the_headers_chain_at_every_served_shape) {
             for (int64_t i = 0; i < rounds; ++i) {
                 const auto& st = df.steps[(size_t)i];
                 if (is.op == st.op_head) dg = Replay::mix(dg, Replay::fold(rp.rows_of(df.logits, n)));
-                if (is.op == st.op_tok) {   /* the round's proposal, as it left the shortlist */
+                if (is.op == (coupled ? st.op_couple : st.op_tok)) {   /* the round's proposal, as it left the shortlist */
                     const Replay::View t = rp.view(*b.op_of(is.op), is.opd[0]);
                     dg = Replay::mix(dg, Replay::fold(rp.rows_of(df.cidx, n)));
                     dg = Replay::mix(dg, Replay::fold(rp.rows_of(df.cval, n)));
+                    const Replay::View o = rp.view(*b.op_of(is.op), is.opd[coupled ? 5 : 1]);
                     for (int64_t s = 0; s < n; ++s) {
                         prev[(size_t)s] = t.get(s, 0);
                         /* ... and where the core reads it: column i of the proposals */
-                        const Replay::View o = rp.view(*b.op_of(is.op), is.opd[1]);
                         wrong += o.get(s, 0) != rp.rows_of(df.tokens, n)[(size_t)(s * depth + i)];
                     }
                 }
@@ -4500,9 +4525,16 @@ TEST(dfly2_chain_launches_each_shared_step_once_a_pass) {
                         CHECK_EQ(hn->n, rounds * n);
                         CHECK_EQ(hn->opd[2].cols, E);
                         CHECK_EQ(hn->opd[2].offset, (int64_t)0);
-                        /* one row-index launch a round, each into its own rows of the plane */
-                        int64_t r = 0;
-                        for (const auto& is : c->issues)
+                        /* one row-index launch at n == 1 (op_rowk_1), else one a round */
+                        int64_t r = 0, r1 = 0;
+                        for (const auto& is : c->issues) {
+                            if (is.op == df.op_rowk_1) {
+                                CHECK_EQ(is.n, rounds);
+                                CHECK_EQ(is.opd[0].handle, df.rowk);
+                                CHECK_EQ(is.opd[0].offset, (int64_t)0);
+                                CHECK_EQ(is.opd[0].rows, rounds);
+                                ++r1;
+                            }
                             for (int64_t k = 0; k < rounds; ++k) {
                                 const auto& st = df.steps[(size_t)k];
                                 if (is.op != (blk == 6 ? st.op_rowk : st.op_rowk_lo)) continue;
@@ -4511,17 +4543,23 @@ TEST(dfly2_chain_launches_each_shared_step_once_a_pass) {
                                 CHECK_EQ(is.opd[0].rows, n);
                                 ++r;
                             }
-                        CHECK_EQ(r, rounds);
+                        }
+                        CHECK_EQ(r1, n == 1 ? (int64_t)1 : (int64_t)0);
+                        CHECK_EQ(r, n == 1 ? (int64_t)0 : rounds);
                         /* the embeddings: the block's once, then one a round after the first */
                         CHECK_EQ(named("embed_lookup"), rounds);
-                        /* the proposal copies: tokens every round, prev where a round follows */
+                        /* the proposal copies: absent when coupled (mtp_couple_propose writes directly) */
                         int64_t tok = 0, prev = 0;
                         for (int64_t k = 0; k < rounds; ++k) {
                             tok += count(df.steps[(size_t)k].op_tok);
                             prev += count(df.steps[(size_t)k].op_prev);
                         }
-                        CHECK_EQ(tok, rounds);
-                        CHECK_EQ(prev, rounds - 1);
+                        CHECK_EQ(tok, coupled ? (int64_t)0 : rounds);
+                        CHECK_EQ(prev, coupled ? (int64_t)0 : rounds - 1);
+                        if (i8 && df.steps[0].op_gated) {
+                            CHECK_EQ(count(df.steps[0].op_gcp), (int64_t)0);
+                            CHECK_EQ(count(df.steps[0].op_ucp), (int64_t)0);
+                        }
                         /* gate and up of a round read that round's rows of the shared input */
                         if (!i8) {
                             int64_t g = 0;
@@ -4573,7 +4611,12 @@ TEST(dfly2_chain_launches_each_shared_step_once_a_pass) {
                         const int64_t tp = world > 1 ? 1 : 0;
                         /* D-04: no cast of the logits where the fused shortlist is served */
                         const int64_t lcast = df.steps[0].op_ctopk ? 0 : 1;
-                        const int64_t a_round = 14 + lcast + (i8 ? 2 : 0) + 3 * tp + coupled;
+                        const int64_t rowk_r = (n == 1) ? 0 : 1;
+                        const int64_t gcp_ucp = df.steps[0].op_gated ? 0 : 2;
+                        const int64_t c_g_q = i8 ? 1 : 0;
+                        const int64_t c_d_q = (i8 && !df.steps[0].op_gated) ? 1 : 0;
+                        const int64_t prop_r = coupled ? 1 : 2;   /* op_couple vs op_tok + op_prev */
+                        const int64_t a_round = 9 + rowk_r + gcp_ucp + c_g_q + c_d_q + lcast + 3 * tp + prop_r;
                         const int64_t fixed = (int64_t)c->issues.size() - rounds * a_round;
                         if (blk == 6) {
                             Query* q4 = nullptr;
@@ -4633,7 +4676,7 @@ TEST(dfly2_draft_layers_use_the_trunks_fused_producers) {
         if (off == 1)   /* the fused producers off: the plain chain, and sharing still on */
             env = std::make_unique<DflyOff>(std::initializer_list<std::pair<const char*, const char*>>{
                 { "RADIANCE_HY4_FUSED_QUANT", "0" }, { "RADIANCE_HY4_FUSE_EXPAND_QUANT", "0" },
-                { "RADIANCE_HY4_CACHE_ROW", "0" } });
+                { "RADIANCE_HY4_CACHE_ROW", "0" }, { "RADIANCE_HY4_EXPAND_GATE", "0" } });
         DeclDfly d(5, dfly_fused_meta(), 1, 0, dfly_fused_encs, refuse);
         CHECK_EQ(d.rc, RAD_OK);
         if (!d.df().served) fprintf(stderr, "%s\n", d.df().why.c_str());
@@ -4689,7 +4732,7 @@ TEST(dfly2_draft_layers_use_the_trunks_fused_producers) {
     run(0, {}, on);
     run(1, {}, off_by_switch);
     run(2, { "rmsnorm_had_quant_i8g", "mla_row_norm_rope_store", "mla_expand_gate_had_quant_i8g",
-             "gated_had_quant_i8g", "add_rmsnorm" }, off_by_library);
+             "mla_expand_gate", "gated_had_quant_i8g", "add_rmsnorm" }, off_by_library);
     for (const char* nm : fused_ops) CHECK_EQ(on.n[nm], 1);
     for (const char* nm : plain_ops) CHECK_EQ(on.n[nm], 0);
     /* the switches off: the five switch-gated families fall back and the pass stays lint clean.
@@ -4726,10 +4769,10 @@ TEST(dfly2_a_block_taller_than_the_fused_expansion_keeps_its_plain_chain) {
     REQUIRE(df.served);
     CHECK(df.Md > 64);   /* Hy4Attn::kFuseRows, the expansion's row range */
     const auto& L = df.lay[0];
-    CHECK(L.op_expand_q != 0 && L.op_expand != 0 && L.op_gmul != 0);
-    /* 8 sequences of 6 rows fit the expansion; 12 do not */
-    struct Case { int64_t n, block, exp, gmul, exp_q; };
-    for (const Case& k : { Case{ 8, 6, 0, 0, 1 }, Case{ 12, 6, 1, 1, 0 } }) {
+    CHECK(L.op_expand_q != 0 && L.op_expand_gate != 0 && L.op_expand != 0 && L.op_gmul != 0);
+    /* 8 sequences of 6 rows fit mla_expand_gate_had_quant_i8g; 12 fall back to mla_expand_gate */
+    struct Case { int64_t n, block, exp, gmul, exp_gate, exp_q; };
+    for (const Case& k : { Case{ 8, 6, 0, 0, 0, 1 }, Case{ 12, 6, 0, 0, 1, 0 } }) {
         auto trunk = kit(d.b, std::vector<int>(2, 6), {});
         trunk->b.positions_h = trunk->pos.data();
         auto ctxp = context_pass(d.b, *trunk);
@@ -4737,19 +4780,234 @@ TEST(dfly2_a_block_taller_than_the_fused_expansion_keeps_its_plain_chain) {
         auto ps = run_passes(d.b, hyv4flash::step, { trunk.get(), ctxp.get(), qp.k.get() }, 0, 1);
         CHECK_PASSES(d.b, ps);
         CHECK_LINT(d.b, ps[2].get());
-        int exp = 0, gmul = 0, exp_q = 0, quant = 0;
+        int exp = 0, gmul = 0, exp_gate = 0, exp_q = 0, quant = 0;
         for (const auto& s : ps[2]->issues) {
             exp += s.op == L.op_expand;
             gmul += s.op == L.op_gmul;
+            exp_gate += s.op == L.op_expand_gate;
             exp_q += s.op == L.op_expand_q;
             quant += s.op == L.p_out.lin.op_q;
         }
         CHECK_EQ(exp, k.exp);
         CHECK_EQ(gmul, k.gmul);
+        CHECK_EQ(exp_gate, k.exp_gate);
         CHECK_EQ(exp_q, k.exp_q);
         CHECK_EQ(quant, k.exp_q == 0 ? 1 : 0);   /* o_proj quantises where the expansion did not */
     }
+    /* RADIANCE_HY4_EXPAND_GATE=0 falls back to plain mla_project_kv + gate_mul when M > kFuseRows */
+    {
+        DflyOff eg_off({ { "RADIANCE_HY4_EXPAND_GATE", "0" } });
+        DeclDfly d_off(5, dfly_fused_meta(), 1, 0, dfly_fused_encs, {}, /*max_seqs=*/64);
+        REQUIRE_EQ(d_off.rc, RAD_OK);
+        const auto& L_off = d_off.df().lay[0];
+        CHECK(L_off.op_expand_gate == 0);
+        auto trunk = kit(d_off.b, std::vector<int>(2, 6), {});
+        trunk->b.positions_h = trunk->pos.data();
+        auto ctxp = context_pass(d_off.b, *trunk);
+        Query qp(d_off.b, 12, 6, 5);
+        auto ps = run_passes(d_off.b, hyv4flash::step, { trunk.get(), ctxp.get(), qp.k.get() }, 0, 1);
+        CHECK_PASSES(d_off.b, ps);
+        CHECK_LINT(d_off.b, ps[2].get());
+        int exp = 0, gmul = 0, exp_q = 0, quant = 0;
+        for (const auto& s : ps[2]->issues) {
+            exp += s.op == L_off.op_expand;
+            gmul += s.op == L_off.op_gmul;
+            exp_q += s.op == L_off.op_expand_q;
+            quant += s.op == L_off.p_out.lin.op_q;
+        }
+        CHECK_EQ(exp, 1);
+        CHECK_EQ(gmul, 1);
+        CHECK_EQ(exp_q, 0);
+        CHECK_EQ(quant, 1);
+    }
     g3_fusions = false;
+}
+
+TEST(dfly2_folds_q_rope_into_mla_attn_sel_sink_unless_disabled) {
+    DeclDfly d;
+    REQUIRE_EQ(d.rc, RAD_OK);
+    const auto& df = d.df();
+    REQUIRE(df.served);
+    const auto& L = df.lay[0];
+    const RecOp* attn_op = d.b.op_of(L.op_attn);
+    REQUIRE(attn_op != nullptr);
+    CHECK_EQ(pstr(attn_op, "rope_mode"), std::string("gptj"));
+    CHECK(param(attn_op, "rope_theta") != nullptr);
+    CHECK(param(attn_op, "rope_scale") != nullptr);
+
+    auto run = [&](const char* fold_val) {
+        std::unique_ptr<DflyOff> env;
+        if (fold_val) env = std::make_unique<DflyOff>(
+            std::initializer_list<std::pair<const char*, const char*>>{
+                { "RADIANCE_HY4_FOLD_QROPE", fold_val } });
+        auto trunk = kit(d.b, std::vector<int>(2, 6), {});
+        trunk->b.positions_h = trunk->pos.data();
+        auto ctxp = context_pass(d.b, *trunk);
+        Query qp(d.b, 2, 6, 5);
+        auto ps = run_passes(d.b, hyv4flash::step, { trunk.get(), ctxp.get(), qp.k.get() }, 0, 1);
+        CHECK_PASSES(d.b, ps);
+        CHECK_LINT(d.b, ps[2].get());
+        int qrope_cnt = 0, attn_cnt = 0;
+        bool has_rpos = false;
+        for (const auto& s : ps[2]->issues) {
+            qrope_cnt += (s.op == L.op_q_rope);
+            if (s.op == L.op_attn) {
+                ++attn_cnt;
+                CHECK_EQ(s.opd.size(), (size_t)8);
+                if (s.opd.size() == 8) {
+                    has_rpos = (s.opd[7].kind != RAD_OPK_NONE);
+                    if (has_rpos) CHECK(s.opd[7].raw == (const void*)qp.k->b.positions);
+                }
+            }
+        }
+        CHECK_EQ(attn_cnt, 1);
+        return std::pair<int, bool>{ qrope_cnt, has_rpos };
+    };
+    const auto on = run(nullptr);
+    CHECK_EQ(on.first, 0);
+    CHECK(on.second);
+    const auto off = run("0");
+    CHECK_EQ(off.first, 1);
+    CHECK(!off.second);
+}
+
+TEST(dfly2_chain_fuses_gate_had_quant_i8g_and_falls_back_cleanly) {
+    /* Active on rotated i8 c_d: gate_had_quant_i8g with act="silu", inputs=(cg, cup), no gcp/ucp */
+    {
+        DeclDfly d(5, dfly_meta(1, true, 256), 1, 0, dfly_i8_encs);
+        REQUIRE_EQ(d.rc, RAD_OK);
+        const auto& df = d.df();
+        REQUIRE(df.served);
+        const auto& st0 = df.steps[0];
+        REQUIRE(st0.op_gated != 0);
+        const RecOp* gop = d.b.op_of(st0.op_gated);
+        REQUIRE(gop != nullptr);
+        CHECK_EQ(gop->op, std::string("gate_had_quant_i8g"));
+        CHECK_EQ(pstr(gop, "act"), std::string("silu"));
+        REQUIRE_EQ(gop->reads.size(), (size_t)2);
+        CHECK_EQ(gop->reads[0], df.cg);
+        CHECK_EQ(gop->reads[1], df.cup);
+        auto trunk = kit(d.b, std::vector<int>(2, 6), {});
+        trunk->b.positions_h = trunk->pos.data();
+        auto ctxp = context_pass(d.b, *trunk);
+        Query qp(d.b, 2, 6, 5);
+        auto ps = run_passes(d.b, hyv4flash::step, { trunk.get(), ctxp.get(), qp.k.get() }, 0, 1);
+        CHECK_PASSES(d.b, ps);
+        CHECK_LINT(d.b, ps[2].get());
+        int gated = 0, gcp = 0, ucp = 0, silu = 0, cdq = 0;
+        for (const auto& s : ps[2]->issues) {
+            for (const auto& st : df.steps) {
+                gated += (s.op == st.op_gated);
+                gcp += (s.op == st.op_gcp);
+                ucp += (s.op == st.op_ucp);
+                silu += (s.op == st.op_silu);
+            }
+            cdq += (s.op == df.c_d.lin.op_q);
+        }
+        CHECK_EQ(gated, 5);
+        CHECK_EQ(gcp, 0);
+        CHECK_EQ(ucp, 0);
+        CHECK_EQ(silu, 0);
+        CHECK_EQ(cdq, 0);
+    }
+    /* Fallback when gate_had_quant_i8g is refused by the kernel library or RADIANCE_HY4_FUSED_QUANT=0 */
+    for (int mode : { 0, 1 }) {
+        std::unique_ptr<DflyOff> env;
+        if (mode == 0)
+            env = std::make_unique<DflyOff>(
+                std::initializer_list<std::pair<const char*, const char*>>{
+                    { "RADIANCE_HY4_FUSED_QUANT", "0" } });
+        DeclDfly d(5, dfly_meta(1, true, 256), 1, 0, dfly_i8_encs,
+                   mode == 1 ? std::vector<const char*>{ "gate_had_quant_i8g" }
+                             : std::vector<const char*>{});
+        REQUIRE_EQ(d.rc, RAD_OK);
+        const auto& df = d.df();
+        CHECK_EQ(df.steps[0].op_gated, (rad_op)0);
+        auto trunk = kit(d.b, std::vector<int>(2, 6), {});
+        trunk->b.positions_h = trunk->pos.data();
+        auto ctxp = context_pass(d.b, *trunk);
+        Query qp(d.b, 2, 6, 5);
+        auto ps = run_passes(d.b, hyv4flash::step, { trunk.get(), ctxp.get(), qp.k.get() }, 0, 1);
+        CHECK_PASSES(d.b, ps);
+        CHECK_LINT(d.b, ps[2].get());
+        int gcp = 0, ucp = 0, silu = 0, cdq = 0;
+        for (const auto& s : ps[2]->issues) {
+            for (const auto& st : df.steps) {
+                gcp += (s.op == st.op_gcp);
+                ucp += (s.op == st.op_ucp);
+                silu += (s.op == st.op_silu);
+            }
+            cdq += (s.op == df.c_d.lin.op_q);
+        }
+        CHECK_EQ(gcp, 5);
+        CHECK_EQ(ucp, 5);
+        CHECK_EQ(silu, 5);
+        CHECK_EQ(cdq, 5);
+    }
+}
+
+TEST(dfly2_shares_attn_in_quantiser_on_partial_and_nonrot_mixes) {
+    /* Case 1: p_qa + p_kva rotated i8, p_gate bf16 */
+    {
+        DeclDfly d(5, dfly_fused_meta(), 1, 0, [](RadBuilder* b) {
+            bf16_encs(b);
+            b->encs.insert(b->encs.begin(), {
+                { "dfly.blk.0.attn_q_a.weight", enc_i8(true) },
+                { "dfly.blk.0.attn_kv_a.weight", enc_i8(true) },
+            });
+        });
+        REQUIRE_EQ(d.rc, RAD_OK);
+        const auto& L = d.df().lay[0];
+        CHECK(L.p_qa.q && L.p_kva.q && !L.p_gate.q);
+        CHECK_EQ(L.p_kva.lin.q8, L.p_qa.lin.q8);
+        CHECK(L.p_kva.lin.fed);
+        CHECK_EQ(L.p_kva.lin.op_q, (rad_op)0);
+    }
+    /* Case 2: p_kva + p_gate rotated i8, p_qa bf16 */
+    {
+        DeclDfly d(5, dfly_fused_meta(), 1, 0, [](RadBuilder* b) {
+            bf16_encs(b);
+            b->encs.insert(b->encs.begin(), {
+                { "dfly.blk.0.attn_kv_a.weight", enc_i8(true) },
+                { "dfly.blk.0.attn_gate.weight", enc_i8(true) },
+            });
+        });
+        REQUIRE_EQ(d.rc, RAD_OK);
+        const auto& L = d.df().lay[0];
+        CHECK(!L.p_qa.q && L.p_kva.q && L.p_gate.q);
+        CHECK_EQ(L.p_gate.lin.q8, L.p_kva.lin.q8);
+        CHECK(L.p_gate.lin.fed);
+        CHECK_EQ(L.p_gate.lin.op_q, (rad_op)0);
+    }
+    /* Case 3: non-rotated i8 across all three */
+    {
+        DeclDfly d(5, dfly_fused_meta(), 1, 0, [](RadBuilder* b) {
+            bf16_encs(b);
+            b->encs.insert(b->encs.begin(), {
+                { "dfly.blk.0.attn_q_a.weight", enc_i8(false) },
+                { "dfly.blk.0.attn_kv_a.weight", enc_i8(false) },
+                { "dfly.blk.0.attn_gate.weight", enc_i8(false) },
+            });
+        });
+        REQUIRE_EQ(d.rc, RAD_OK);
+        const auto& L = d.df().lay[0];
+        CHECK_EQ(L.op_attn_norm_q, (rad_op)0);
+        CHECK_EQ(L.p_kva.lin.q8, L.p_qa.lin.q8);
+        CHECK_EQ(L.p_gate.lin.q8, L.p_qa.lin.q8);
+        CHECK(L.p_kva.lin.fed && L.p_gate.lin.fed);
+        CHECK_EQ(L.p_kva.lin.op_q, (rad_op)0);
+        CHECK_EQ(L.p_gate.lin.op_q, (rad_op)0);
+        auto trunk = kit(d.b, std::vector<int>(2, 6), {});
+        trunk->b.positions_h = trunk->pos.data();
+        auto ctxp = context_pass(d.b, *trunk);
+        Query qp(d.b, 2, 6, 5);
+        auto ps = run_passes(d.b, hyv4flash::step, { trunk.get(), ctxp.get(), qp.k.get() }, 0, 1);
+        CHECK_PASSES(d.b, ps);
+        CHECK_LINT(d.b, ps[2].get());
+        int q_cnt = 0;
+        for (const auto& s : ps[2]->issues) q_cnt += (s.op == L.p_qa.lin.op_q);
+        CHECK_EQ(q_cnt, 1);
+    }
 }
 
 /* §3.2 / P-09: a dense trunk step clears the snapshot's counts with the one fill over the

@@ -329,8 +329,8 @@ struct Dfly {
         rad_op op_tab = 0, op_attn_norm = 0, op_qa_norm = 0, op_qn = 0,
                op_qr = 0, op_q_rope = 0, op_kv_norm = 0, op_k_rope = 0, op_store = 0,
                op_store_stream = 0, op_resolve = 0, op_absorb = 0, op_attn = 0,
-               op_expand = 0, op_gmul = 0, op_post = 0, op_add1 = 0, op_ffn_norm = 0,
-               op_silu = 0, op_add2 = 0;
+               op_expand = 0, op_expand_gate = 0, op_gmul = 0, op_post = 0, op_add1 = 0,
+               op_ffn_norm = 0, op_silu = 0, op_add2 = 0;
         /* D-01: the trunk's fused producers, each byte-identical to the chain of separate
          * launches it replaces (docs/OPS.md), hence 0 where the pair is kept: the norm that
          * writes its readers' codes (rmsnorm_had_quant_i8g), the expansion with the gate and the
@@ -383,7 +383,7 @@ struct Dfly {
     struct ChainCodes { int64_t k = 0, g8 = 0; rad_buf q8 = 0, s8 = 0; };
     std::vector<ChainCodes> chain_codes;
     Proj p_fuse, c_g, c_u, c_d;   /* the fusion and the correction's three linears */
-    rad_op op_zk = 0, op_hn = 0;   /* D-02: every round's z rows and their norm, one launch each */
+    rad_op op_rowk_1 = 0, op_zk = 0, op_hn = 0;   /* D-02: every round's z rows and their norm, one launch each */
     rad_op op_embed = 0, op_row0 = 0, op_ea = 0, op_th = 0, op_fen = 0, op_fhn = 0,
            op_fgate = 0, op_fadd = 0, op_scatter = 0, op_final = 0, op_sabotage = 0;
     rad_op op_final_add = 0;   /* D-01: the last add with the final norm in one launch */
@@ -723,13 +723,13 @@ struct Dfly {
              * q_a, kv_a and gate still share the one quantiser of xn that q_a issues. */
             const CodeForm f_qa = code_form(b, (ln + ".attn_q_a.weight").c_str());
             const CodeForm f_kva = code_form(b, (ln + ".attn_kv_a.weight").c_str());
-            const CodeForm f_gate = code_form(b, (ln + ".attn_gate.weight").c_str());
             const CodeForm f_qb = code_form(b, (ln + ".attn_q_b.weight").c_str());
-            const bool share_in = f_qa.i8 && f_qa.rot && f_qa.same(f_kva) && f_qa.same(f_gate) &&
-                                  E % f_qa.g8 == 0;
-            if (share_in) {
+            if (f_qa.i8) {
                 d.p_qa.lin.lead = "dfly_attn_in";
                 d.p_kva.lin.feed = d.p_gate.lin.feed = &d.p_qa.lin;
+            } else if (f_kva.i8) {
+                d.p_kva.lin.lead = "dfly_attn_in";
+                d.p_gate.lin.feed = &d.p_kva.lin;
             }
             /* the q residual's norm writes q_b's codes and reads q_a's output, so q_a writes the
              * norm's input and the norm writes `qa` */
@@ -834,18 +834,39 @@ struct Dfly {
                      { d.kv_b }, { q_nope }, { q_lat })
                 : proj("absorb", q_nope, q_lat);
             d.op_resolve = kv_resolve_declare(b, g, kvg, d.tab, d.cnt, W);
-            d.op_attn = mk(b, "mla_attn_sel_sink",
-                           { RAD_RANGE("M", 1, Md), RAD_INT("heads", H), RAD_INT("latent_dim", L),
-                             RAD_INT("rope_dim", RO), RAD_INT("blocks", W),
-                             RAD_INT("block_size", s.ix_pool), RAD_F64("scale", scale),
-                             RAD_STR("dtype", "bf16"),
-                             RAD_STR("kv_dtype", s.kv_i8 ? "i8" : "bf16"),
-                             RAD_STR("kv_rot", s.kv_i8 ? "wht128" : "none") },
-                           { d.sinks }, { q_lat, q_rope, d.tab, d.len }, { lat });
+            {
+                std::vector<RadParam> attn_ps = {
+                    RAD_RANGE("M", 1, Md), RAD_INT("heads", H), RAD_INT("latent_dim", L),
+                    RAD_INT("rope_dim", RO), RAD_INT("blocks", W),
+                    RAD_INT("block_size", s.ix_pool), RAD_F64("scale", scale),
+                    RAD_STR("dtype", "bf16"),
+                    RAD_STR("kv_dtype", s.kv_i8 ? "i8" : "bf16"),
+                    RAD_STR("kv_rot", s.kv_i8 ? "wht128" : "none"),
+                    RAD_F64("rope_theta", s.theta_sparse),
+                    RAD_F64("rope_scale", 1.0),
+                };
+                if (sec && *sec) {
+                    attn_ps.push_back(RAD_STR("rope_mode", "imrope_gptj"));
+                    attn_ps.push_back(RAD_STR("rope_sections", sec));
+                } else {
+                    attn_ps.push_back(RAD_STR("rope_mode", "gptj"));
+                }
+                d.op_attn = mk_list(b, "mla_attn_sel_sink", attn_ps, { d.sinks },
+                                    { q_lat, q_rope, d.tab, d.len }, { lat });
+            }
             d.op_expand = proj("expand", lat, ao);
             d.op_gmul = mk(b, "gate_mul",
                            { RAD_RANGE("M", 1, Md), RAD_INT("n", H * VD), RAD_STR("dtype", "bf16") },
                            {}, { ao, gt }, { ag });
+            const char* eg = std::getenv("RADIANCE_HY4_EXPAND_GATE");
+            if (!(eg && !std::strcmp(eg, "0")) && rad_op_declared(b, "mla_expand_gate")) {
+                d.op_expand_gate = mk(b, "mla_expand_gate",
+                                      { RAD_RANGE("M", 1, Md), RAD_INT("heads", H), RAD_INT("k_dim", N),
+                                        RAD_INT("v_dim", VD), RAD_INT("latent_dim", L),
+                                        RAD_STR("dtype", "bf16") },
+                                      { d.kv_b }, { lat, gt }, { ag });
+                d.op_expand_gate = optional_op(b, d.op_expand_gate);
+            }
             RAD_ARCH_TRY(linear(d.p_out, ln + ".attn_output", gi, Md, E, H * VD, d.out, ag, o,
                                 RAD_SHARD_COL, {}));
             /* The expansion with its gate and o_proj's quantiser in one launch
@@ -994,6 +1015,9 @@ struct Dfly {
         RAD_ARCH_TRY(linear(c_d, "dfly.correct_down", gtop, S, E, Ew, c_down, cff, cd, RAD_SHARD_COL, {}, true));
         /* Every round's rows of z (declared in the order they are issued: the rows, the gather,
          * the norm, then the rounds). */
+        op_rowk_1 = mk(b, "iota", { RAD_RANGE("M", 1, depth), RAD_INT("start", 1), RAD_INT("step", 1) },
+                       {}, {}, { rowk });
+        HY4_NEED(op_rowk_1, "iota");
         for (int64_t k = 0; k < depth; ++k) {
             Step& st = steps[(size_t)k];
             st.rowk = rowk;
@@ -1020,15 +1044,16 @@ struct Dfly {
             st.op_ucp = decl_copy(b, S, Ew, RAD_BF16, cup, cgu);
             st.op_silu = mk(b, "silu_mul", { RAD_RANGE("M", 1, S), RAD_INT("n", Ew), RAD_STR("dtype", "bf16") },
                             {}, { cgu }, { cff });
-            /* Fuse correction silu_mul + c_d's quantiser into gated_had_quant_i8g (saves 5 launches). */
+            /* Fuse correction gate + up + silu_mul + c_d's quantiser into 2-input
+             * gate_had_quant_i8g (saves 2*depth cast + silu_mul + c_d.op_q launches). */
             if (fused_quant_on() && calib_dir() == nullptr && qplans(c_d) &&
                 c_d.lin.form.rot && Ew % c_d.lin.g8 == 0 &&
-                rad_op_declared(b, "gated_had_quant_i8g")) {
-                st.op_gated = mk(b, "gated_had_quant_i8g",
+                rad_op_declared(b, "gate_had_quant_i8g")) {
+                st.op_gated = mk(b, "gate_had_quant_i8g",
                                  { RAD_RANGE("M", 1, S), RAD_INT("n", Ew),
                                    RAD_INT("group", c_d.lin.g8), RAD_STR("dtype", "bf16"),
                                    RAD_STR("act", "silu") },
-                                 {}, { cgu }, { c_d.lin.q8, c_d.lin.s8 });
+                                 {}, { cg, cup }, { c_d.lin.q8, c_d.lin.s8 });
                 st.op_gated = optional_op(b, st.op_gated);
             }
             st.op_add = add(S, zk, cd, zc);
@@ -1109,21 +1134,31 @@ struct Dfly {
                                     {}, {}, { cidx });
                     HY4_NEED(st.op_csab, "iota (period)");
                 }
-                st.op_couple = mk(b, "mtp_couple_propose",
-                                  { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", s.n_vocab),
-                                    RAD_INT("round", k + 1), RAD_INT("max_rounds", depth),
-                                    RAD_F64("q_temp", q_temp) },
-                                  {}, { cidx, cval, couple_draws }, { cidx, couple_state });
+                if (k + 1 < depth)
+                    st.op_couple = mk(b, "mtp_couple_propose",
+                                      { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", s.n_vocab),
+                                        RAD_INT("round", k + 1), RAD_INT("max_rounds", depth),
+                                        RAD_F64("q_temp", q_temp) },
+                                      {}, { cidx, cval, couple_draws },
+                                      { cidx, couple_state, tokens, prev });
+                else
+                    st.op_couple = mk(b, "mtp_couple_propose",
+                                      { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", s.n_vocab),
+                                        RAD_INT("round", k + 1), RAD_INT("max_rounds", depth),
+                                        RAD_F64("q_temp", q_temp) },
+                                      {}, { cidx, cval, couple_draws },
+                                      { cidx, couple_state, tokens });
                 HY4_NEED(st.op_couple, "mtp_couple_propose");
+            } else {
+                st.op_tok = decl_copy(b, S, 1, RAD_I32, cidx, tokens);
+                st.op_prev = decl_copy(b, S, 1, RAD_I32, cidx, prev);
             }
-            st.op_tok = decl_copy(b, S, 1, RAD_I32, cidx, tokens);
-            st.op_prev = decl_copy(b, S, 1, RAD_I32, cidx, prev);
             HY4_NEED(k == 0 || st.op_pe, "embed_lookup");
             HY4_NEED(st.op_en, "rmsnorm");
             HY4_NEED(c_g.ok() && c_u.ok() && c_d.ok() && st.op_add && st.op_silu,
                      "gemm_nt / silu_mul / add");
             HY4_NEED(st.op_head, "logits_gemm");
-            HY4_NEED(st.op_tok && st.op_prev && st.op_gcp && st.op_ucp, "cast");
+            HY4_NEED((coupled || (st.op_tok && st.op_prev)) && st.op_gcp && st.op_ucp, "cast");
             HY4_NEED(st.op_ctopk || (st.op_lcast && st.op_topk), "cast and row_topk (bf16)");
         }
         if (sabotage && !coupled) {
@@ -1292,7 +1327,8 @@ struct Dfly {
             qr.cols = RO;
             RAD_ISSUE_N(c, d.op_qn, M, qn, brows(q_nope, M));
             RAD_ISSUE_N(c, d.op_qr, M, qr, brows(q_rope, M));
-            RAD_ISSUE_N(c, d.op_q_rope, M, brows(q_rope, M), rpos);
+            const bool fold_qr = fuse_on("RADIANCE_HY4_FOLD_QROPE");
+            if (!fold_qr) RAD_ISSUE_N(c, d.op_q_rope, M, brows(q_rope, M), rpos);
             run(c, d.p_kva, xn, row, M, ac && d.p_kva.lin.q8 == d.p_qa.lin.q8);
             /* Every row of the block into trunk layer Lkv's cache before any row attends. The
              * row's norm, rotary and store are one launch where it is declared (and the cache
@@ -1344,16 +1380,20 @@ struct Dfly {
                 kv_resolve_issue(c, d.op_resolve, S, brows(d.tab, M), brows(d.cnt, M), kvg, d.kvl, M);
             }
             RAD_ISSUE_N(c, d.op_attn, M, brows(q_lat, M), brows(q_rope, M), kv_cache(kvg, d.kvl),
-                        brows(d.tab, M), brows(d.len, M), RAD_W(d.sinks), brows(lat, M));
+                        brows(d.tab, M), brows(d.len, M), RAD_W(d.sinks), brows(lat, M),
+                        fold_qr ? rpos : RAD_NONE);
             if (break_store_late && !kb->stream)
                 RAD_ISSUE_N(c, d.op_store, M, bcol(row, 0, half, M), bcol(row, half, half, M), slots,
                             kv_cache(kvg, d.kvl));
             /* the fused expansion takes at most kFuseRows rows: a taller block of drafts keeps
-             * the plain expansion and o_proj's own quantiser */
+             * mla_expand_gate (when served) or the plain expansion and o_proj's own quantiser */
             const bool xq = d.op_expand_q && M <= kFuseRows;
             if (xq) {
                 RAD_ISSUE_N(c, d.op_expand_q, M, brows(lat, M), RAD_W(d.kv_b), brows(gt, M),
                             brows(d.p_out.lin.q8, M), brows(d.p_out.lin.s8, M));
+            } else if (d.op_expand_gate) {
+                RAD_ISSUE_N(c, d.op_expand_gate, M, brows(lat, M), RAD_W(d.kv_b), brows(gt, M),
+                            brows(ag, M));
             } else {
                 RAD_ISSUE_N(c, d.op_expand, M, brows(lat, M), RAD_W(d.kv_b), brows(ao, M));
                 RAD_ISSUE_N(c, d.op_gmul, M, brows(ao, M), brows(gt, M), brows(ag, M));
@@ -1409,9 +1449,13 @@ struct Dfly {
         /* F. Every round's rows of z and their norm first, one launch each over rounds * n rows
          * (D-02), round k at rows [k * n, (k + 1) * n). */
         const int64_t RN = rounds * n;
-        for (int64_t k = 0; k < rounds; ++k) {
-            const Step& st = steps[(size_t)k];
-            RAD_ISSUE_N(c, blk == block ? st.op_rowk : st.op_rowk_lo, n, brow_slice(rowk, k * n, n, 1));
+        if (n == 1) {
+            RAD_ISSUE_N(c, op_rowk_1, rounds, brows(rowk, rounds));
+        } else {
+            for (int64_t k = 0; k < rounds; ++k) {
+                const Step& st = steps[(size_t)k];
+                RAD_ISSUE_N(c, blk == block ? st.op_rowk : st.op_rowk_lo, n, brow_slice(rowk, k * n, n, 1));
+            }
         }
         RAD_ISSUE_N(c, op_zk, RN, brows(z, M), brows(rowk, RN), brows(zk, RN));
         RAD_ISSUE_N(c, op_hn, RN, brows(zk, RN), RAD_W(c_hnorm), bcol(ccat, 0, E, RN));
@@ -1440,13 +1484,14 @@ struct Dfly {
             RAD_ISSUE_N(c, st.op_en, n, brows(pe, n), RAD_W(c_enorm), bcol_at(ccat, r0, 2 * E, E, E, n));
             corr(c_g, r0, cg, false);
             corr(c_u, r0, cup, up_fed);
-            RAD_ISSUE_N(c, st.op_gcp, n, brows(cg, n), bcol(cgu, 0, Ew, n));
-            RAD_ISSUE_N(c, st.op_ucp, n, brows(cup, n), bcol(cgu, Ew, Ew, n));
-            if (st.op_gated)
-                RAD_ISSUE_N(c, st.op_gated, n, brows(cgu, n), brows(c_d.lin.q8, n),
-                            brows(c_d.lin.s8, n));
-            else
+            if (st.op_gated) {
+                RAD_ISSUE_N(c, st.op_gated, n, brows(cg, n), brows(cup, n),
+                            brows(c_d.lin.q8, n), brows(c_d.lin.s8, n), RAD_NONE);
+            } else {
+                RAD_ISSUE_N(c, st.op_gcp, n, brows(cg, n), bcol(cgu, 0, Ew, n));
+                RAD_ISSUE_N(c, st.op_ucp, n, brows(cup, n), bcol(cgu, Ew, Ew, n));
                 RAD_ISSUE_N(c, st.op_silu, n, brows(cgu, n), brows(cff, n));
+            }
             run(c, c_d, cff, cd, n, st.op_gated != 0);
             issue_all_reduce(c, op_ar_c, cd, n, E);
             RAD_ISSUE_N(c, st.op_add, n, brow_slice(zk, r0, n, E), brows(cd, n), brows(zc, n));
@@ -1471,11 +1516,14 @@ struct Dfly {
                 if (st.op_csab) RAD_ISSUE_N(c, st.op_csab, n * R, bcol_at(cidx, 0, R, 0, R, n));
                 RAD_ISSUE_N(c, st.op_couple, n, brows(cidx, n), brows(cval, n),
                             praw(batch->seq_ids, RAD_I32, batch->n_seq),
-                            brows(couple_draws, n), RAD_B(couple_state));
+                            brows(couple_draws, n), RAD_B(couple_state),
+                            bcol(tokens, k, 1, n),
+                            (k + 1 < rounds) ? brows(prev, n) : RAD_NONE);
+            } else {
+                RAD_ISSUE_N(c, st.op_tok, n, bcol(cidx, 0, 1, n), bcol(tokens, k, 1, n));
+                /* The next round's embedding reads `prev`; the last round has no reader. */
+                if (k + 1 < rounds) RAD_ISSUE_N(c, st.op_prev, n, bcol(cidx, 0, 1, n), brows(prev, n));
             }
-            RAD_ISSUE_N(c, st.op_tok, n, bcol(cidx, 0, 1, n), bcol(tokens, k, 1, n));
-            /* The next round's embedding reads `prev`; the last round has no reader. */
-            if (k + 1 < rounds) RAD_ISSUE_N(c, st.op_prev, n, bcol(cidx, 0, 1, n), brows(prev, n));
         }
         if (op_sabotage) RAD_ISSUE_N(c, op_sabotage, n, brows(tokens, n));
         t_tokens.step(c, brows(tokens, n), n);
