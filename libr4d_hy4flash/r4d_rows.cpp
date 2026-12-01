@@ -10290,6 +10290,8 @@ extern "C" int rad_kernel_collective(int i) {
      * 1. */
     static const RadLaunchFn kReleasing[] = {
         r4d_rad_ar_hc_write, r4d_rad_ar_gather_hc_write,
+        r4d_rad_ar_gather_2rank,
+        r4d_rad_ar_rmsnorm_ihc_junction, r4d_rad_ar_rmsnorm_ihc_junction_4rank,
         r4d_rad_ar_oneshot_4rank_exact, r4d_rad_ar_twoshot_4rank_exact,
         r4d_rad_ar_twoshot_4rank_ti8, r4d_rad_ar_gather_4rank,
         r4d_rad_ar_hc_write_4rank, r4d_rad_ar_gather_hc_write_4rank,

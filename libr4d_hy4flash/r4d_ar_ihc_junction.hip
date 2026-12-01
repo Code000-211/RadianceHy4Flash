@@ -160,7 +160,8 @@ template <int HC, bool POST, bool TAIL, bool ADD, bool CODED, class CH>
 __global__ __launch_bounds__(kThreads) void ar_ihc_junction_2rank_kernel(
     R4D_ARIJ_ROWPARAMS, int4* peer_base, const int4* my_base, unsigned int* peer_flags,
     unsigned int* my_flags, unsigned int* seq_ctrs, int slot_stride16, int drain, int acq,
-    unsigned int nbw, long stage, JuncSplit* jsplit, int parts) {
+    unsigned int nbw, long stage, JuncSplit* jsplit, int parts,
+    long long* gate, unsigned int* gate_ctr) {
     if (CH::on) r4d_chain_wait();
     R4D_DYN_LDS(uint4, jbuf);
     __shared__ JuncLds<HC, POST> L;
@@ -183,6 +184,7 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_2rank_kernel(
     /* K-13: every block advances parity via r4d_ar_seq_take so s_slot stays in lockstep,
      * while pno > 0 blocks take 0 handshake steps and skip the P2P push/flag handshake/fold. */
     const bool do_p2p = (parts == 1 || pno == 0);
+    const long long gate_word = do_p2p ? r4d_ar_link_word(gate, (unsigned int)tid) : 0LL;
     r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot, do_p2p ? 1u : 0u);   /* device-resident, replay-safe */
 
     if (do_p2p) {
@@ -229,6 +231,9 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_2rank_kernel(
                 else h += r4d_archk_u4(r4d_archk_keep(&ms[k], md), 4u * (unsigned)k);
             }
         });
+        /* Release engine PCIe link hold as soon as all P2P pushes have landed, before local fold+iHC. */
+        r4d_ar_link_landed(gate, gate_word, gate_ctr,
+                           (unsigned int)(parts > 1 ? nb / parts : nb), (unsigned int)tid);
         if (!CODED) ms = r4d_archk_moved(ms, md);
 
         /* the fold into `a`, each thread its own words */
@@ -280,7 +285,7 @@ template <int HC, bool POST, bool TAIL, bool ADD, class CH>
 __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
     R4D_ARIJ_ROWPARAMS, ArijPeers pa, const int4* __restrict__ my_base,
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs, int slot_stride16,
-    int rank, int drain, int acq, int pub) {
+    int rank, int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr) {
     constexpr int WS = 4, NPEERS = WS - 1;
     if (CH::on) r4d_chain_wait();
     R4DArWidePeers<int4, NPEERS> peers;
@@ -299,6 +304,7 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
     const int k0 = r0 * wpr, k1 = r1 * wpr;
     int4* const a4 = (int4*)a;
 
+    const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
     r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
     const unsigned int s = s_seq;
     const int parity = (int)s_slot;
@@ -317,6 +323,7 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
         for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
     }
     r4d_ar_handshake<WS>(peers, my_flags, bk, rank, 2u * s, drain, acq, pub);
+    r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
 
     const int4* src4[WS];
 #pragma unroll
@@ -345,7 +352,8 @@ inline int arij_off_cliff(int nb) {
 extern "C" int r4d_ar_ihc_junction_2rank(long peer_scratch, long my_scratch, long peer_flags,
                                          long my_flags, long seq_ctrs, long slot_stride16,
                                          long jparts, const void* jv, long stream, int nblocks,
-                                         int drain, int acq, long stage, int chain, int coded) {
+                                         int drain, int acq, long stage, int chain, int coded,
+                                         long gate, long gate_ctr) {
     const R4dIhcJunction& j = *(const R4dIhcJunction*)jv;
     if (!peer_scratch || !my_scratch || !peer_flags || !my_flags || !seq_ctrs) return -1;
     if (j.ap != (long long)j.r.n) return -2;                         /* the message is tight */
@@ -376,7 +384,8 @@ extern "C" int r4d_ar_ihc_junction_2rank(long peer_scratch, long my_scratch, lon
              (uint64_t)j.pp, (uint64_t)j.hp, (uint64_t)j.xnp, (uint64_t)j.yp, (uint64_t)j.xp,       \
              (int64_t)M, (int4*)peer_scratch, (const int4*)my_scratch, (unsigned int*)peer_flags,              \
              (unsigned int*)my_flags, (unsigned int*)seq_ctrs, (int)slot_stride16, drain, acq,    \
-             (unsigned)nbw, stage, (JuncSplit*)(uintptr_t)jparts, parts)
+             (unsigned)nbw, stage, (JuncSplit*)(uintptr_t)jparts, parts,                          \
+             (long long*)gate, (unsigned int*)gate_ctr)
 #define R4D_ARIJ2_C(HC_, PO_, TA_, AD_)                                                            \
     (coded ? (ch ? R4D_ARIJ2_K(HC_, PO_, TA_, AD_, true, r4dchain)                                 \
                  : R4D_ARIJ2_K(HC_, PO_, TA_, AD_, true, R4dUnchained))                            \
@@ -407,7 +416,7 @@ extern "C" int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
                                          long peer_flags2, long my_scratch, long my_flags,
                                          long seq_ctrs, long slot_stride16, const void* jv,
                                          int rank, long stream, int nblocks, int drain, int acq,
-                                         int pub, int chain) {
+                                         int pub, int chain, long gate, long gate_ctr) {
     constexpr int WS = 4, NPEERS = WS - 1;
     const R4dIhcJunction& j = *(const R4dIhcJunction*)jv;
     const long ps[NPEERS] = { peer_scratch0, peer_scratch1, peer_scratch2 };
@@ -451,7 +460,7 @@ extern "C" int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
              dim3((uint32_t)nb), dim3(kThreads), lds, j.a, j.b, j.r, (uint64_t)j.bp,               \
              (uint64_t)j.pp, (uint64_t)j.hp, (uint64_t)j.xnp, (uint64_t)j.yp, (uint64_t)j.xp,       \
              (int64_t)M, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (unsigned int*)seq_ctrs,     \
-             (int)slot_stride16, rank, drain, acq, pub)
+             (int)slot_stride16, rank, drain, acq, pub, (long long*)gate, (unsigned int*)gate_ctr)
 #define R4D_ARIJ4_C(HC_, PO_, TA_, AD_)                                                            \
     (ch ? R4D_ARIJ4_K(HC_, PO_, TA_, AD_, r4dchain) : R4D_ARIJ4_K(HC_, PO_, TA_, AD_, R4dUnchained))
 #define R4D_ARIJ4_A(HC_, PO_, TA_)                                                                 \

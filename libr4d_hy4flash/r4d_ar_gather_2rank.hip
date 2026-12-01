@@ -61,8 +61,9 @@ __device__ __forceinline__ void r4d_ar_gather_2rank_body(
     const int4* __restrict__ in4, int4* peer_base, const int4* my_base, int4* __restrict__ out4,
     unsigned int* peer_flags, unsigned int* my_flags, unsigned int* seq_ctrs,
     int n16, int slot_stride16, int rank, int row16, int dp16, int sp16, int drain, int acq,
-    unsigned int nbw, long stage) {
+    unsigned int nbw, long stage, long long* gate, unsigned int* gate_ctr) {
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+  const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
   __shared__ unsigned int s_seq, s_slot;
   r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);   // device-resident, replay-safe
   const unsigned int s = s_seq;
@@ -113,6 +114,7 @@ __device__ __forceinline__ void r4d_ar_gather_2rank_body(
     // bytes as the peer's.
     while (r4d_ar_seq_behind(r4d_g_load_acq(&my_flags[b]), s)) {
       if (++z > R4D_AR_GATHER_SPIN_MAX) __builtin_trap();
+      __builtin_amdgcn_s_sleep(1);
     }
   }
   __syncthreads();
@@ -121,6 +123,7 @@ __device__ __forceinline__ void r4d_ar_gather_2rank_body(
     for (int k = start + tid; k < end; k += nt)
       h += r4d_archk_u4(r4d_archk_keep(&ms[k], md), 4u * (unsigned)k);
   });
+  r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
   ms = r4d_archk_moved(ms, md);
 
   // Place the peer's slice, now staged in this rank's scratch.
@@ -143,18 +146,20 @@ __global__ void r4d_ar_gather_2rank_kernel(
     const int4* __restrict__ in4, int4* peer_base, const int4* my_base, int4* __restrict__ out4,
     unsigned int* peer_flags, unsigned int* my_flags, unsigned int* seq_ctrs,
     int n16, int slot_stride16, int rank, int row16, int dp16, int sp16, int drain, int acq,
-    unsigned int nbw, long stage) {
+    unsigned int nbw, long stage, long long* gate, unsigned int* gate_ctr) {
   r4d_ar_gather_2rank_body(in4, peer_base, my_base, out4, peer_flags, my_flags, seq_ctrs, n16,
-                           slot_stride16, rank, row16, dp16, sp16, drain, acq, nbw, stage);
+                           slot_stride16, rank, row16, dp16, sp16, drain, acq, nbw, stage, gate,
+                           gate_ctr);
 }
 __global__ void r4dchain_ar_gather_2rank(
     const int4* __restrict__ in4, int4* peer_base, const int4* my_base, int4* __restrict__ out4,
     unsigned int* peer_flags, unsigned int* my_flags, unsigned int* seq_ctrs,
     int n16, int slot_stride16, int rank, int row16, int dp16, int sp16, int drain, int acq,
-    unsigned int nbw, long stage) {
+    unsigned int nbw, long stage, long long* gate, unsigned int* gate_ctr) {
   r4d_chain_wait();
   r4d_ar_gather_2rank_body(in4, peer_base, my_base, out4, peer_flags, my_flags, seq_ctrs, n16,
-                           slot_stride16, rank, row16, dp16, sp16, drain, acq, nbw, stage);
+                           slot_stride16, rank, row16, dp16, sp16, drain, acq, nbw, stage, gate,
+                           gate_ctr);
   r4d_chain_done();
 }
 
@@ -162,7 +167,7 @@ void r4d_ar_gather_2rank(long peer_scratch, long my_scratch, long peer_flags, lo
                          long seq_ctrs, long slot_stride16, long inp, long out, long n_elem,
                          long dtype, long rank, long row_elems, long stream_i, long nblocks,
                          long nthreads, long drain, long acq, long dpitch, long spitch,
-                         long stage, long chain) {
+                         long stage, long chain, long gate, long gate_ctr) {
   hipStream_t st = (hipStream_t)stream_i;
   const int esize = (dtype == 2) ? 4 : 2;
   const long nbytes = (long)n_elem * esize;
@@ -203,5 +208,6 @@ void r4d_ar_gather_2rank(long peer_scratch, long my_scratch, long peer_flags, lo
   (chain ? r4dchain_ar_gather_2rank : r4d_ar_gather_2rank_kernel)<<<nb, nt, 0, st>>>(
       (const int4*)inp, (int4*)peer_scratch, (const int4*)my_scratch, (int4*)out,
       (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n16,
-      (int)slot_stride16, (int)rank, row16, dp16, sp16, (int)drain, (int)acq, nbw, stage);
+      (int)slot_stride16, (int)rank, row16, dp16, sp16, (int)drain, (int)acq, nbw, stage,
+      (long long*)gate, (unsigned int*)gate_ctr);
 }

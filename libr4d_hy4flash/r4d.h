@@ -336,7 +336,8 @@ void r4d_ar_gather_2rank(long peer_scratch, long my_scratch, long peer_flags, lo
                          long seq_ctrs, long slot_stride16, long inp, long out, long n_elem,
                          long dtype, long rank, long row_elems, long stream, long nblocks,
                          long nthreads, long drain, long acq, long dpitch,
-                         long spitch, long stage = 0, long chain = 0);
+                         long spitch, long stage = 0, long chain = 0,
+                         long gate = 0, long gate_ctr = 0);
 
 // ---- all-reduce: one-shot, push, 4 or 8 ranks over P2P -------------------------------------
 // The same algorithm at width (r4d_ar_oneshot_Nrank_exact.hip). Peer arguments are in ascending
@@ -844,12 +845,14 @@ int  r4d_ar_rmsnorm_had_quant_i8g(long peer_scratch, long my_scratch, long peer_
  * (r4d_ihc.h's R4dIhcJunction, from r4d_ihc_junction_args). 0 or a negative code. */
 int  r4d_ar_ihc_junction_2rank(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
                                long seq_ctrs, long slot_stride16, long jparts, const void* j, long stream,
-                               int nblocks, int drain, int acq, long stage, int chain, int coded);
+                               int nblocks, int drain, int acq, long stage, int chain, int coded,
+                               long gate = 0, long gate_ctr = 0);
 int  r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                long peer_flags0, long peer_flags1, long peer_flags2,
                                long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
                                const void* j, int rank, long stream, int nblocks, int drain,
-                               int acq, int pub, int chain);
+                               int acq, int pub, int chain,
+                               long gate = 0, long gate_ctr = 0);
 int  r4d_ar_rmsnorm_quant_i8(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
                              long seq_ctrs, long slot_stride16, long x, long res, long w, long wp,
                              long sc, int sc_f32, long y, long q, long s, int M, int n, float eps,

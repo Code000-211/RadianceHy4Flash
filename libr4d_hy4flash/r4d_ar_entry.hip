@@ -866,13 +866,14 @@ extern "C" int r4d_rad_ar_gather_2rank(const RadArgs* a, RadStream s) {
     long long row = 0, dpitch = 0, spitch = 0;
     int rc = ar_gather_wide_setup(a, 2, &in, &c, &row, &dpitch, &spitch);
     if (rc != RAD_OK) return rc;
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
     R4D_TRY("ar_gather_2rank",
         r4d_ar_gather_2rank(in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags,
                             in->my_seq, in->slot16, c.inp, c.out, c.numel, in->dtype, in->rank,
                             (long)row, (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain,
                             c.acq, (long)dpitch, (long)spitch, in->my_stage,
-                            ar_chain(a, c.numel)));
-    return RAD_OK;
+                            ar_chain(a, c.numel), early, early ? in->gate_ctr : 0L));
+    return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
 extern "C" int r4d_rad_ar_gather_3rank(const RadArgs* a, RadStream s) {
@@ -1737,11 +1738,14 @@ extern "C" int r4d_rad_ar_rmsnorm_ihc_junction(const RadArgs* a, RadStream s) {
             if (j.M * b <= (long long)cap) { parts = b; break; }
         if (parts > 1) nblocks = (int)(j.M * (long long)parts);
     }
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
     const int e = r4d_ar_ihc_junction_2rank(in->peer_scratch[0], in->my_scratch, in->peer_flags[0],
                                             in->my_flags, in->my_seq, in->slot16, in->jparts, &j,
                                             (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq,
-                                            in->my_stage, chain, coded ? 1 : 0);
-    return e == 0 ? RAD_OK : RAD_E_SHAPE;
+                                            in->my_stage, chain, coded ? 1 : 0,
+                                            early, early ? in->gate_ctr : 0L);
+    if (e != 0) return RAD_E_SHAPE;
+    return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
 /* Four ranks, on the wide one-shot (r4d_rad_ar_hc_wide_init's instance, shared with
@@ -1757,12 +1761,14 @@ extern "C" int r4d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs* a, RadStream
     const int rc = ar_ihc_junction_common(a, in, &j, &cfgv, &nblocks);
     if (rc != RAD_OK) return rc;
     const int chain = r4d_geti_or(a, "chain", 0) != 0 && j.M <= 64 ? 1 : 0;
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
     const int e = r4d_ar_ihc_junction_4rank(
         in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2], in->peer_flags[0],
         in->peer_flags[1], in->peer_flags[2], in->my_scratch, in->my_flags, in->my_seq,
         in->slot16, &j, (int)in->rank, (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq,
-        cfgv.pub, chain);
-    return e == 0 ? RAD_OK : RAD_E_SHAPE;
+        cfgv.pub, chain, early, early ? in->gate_ctr : 0L);
+    if (e != 0) return RAD_E_SHAPE;
+    return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
 /* The all-reduce with the gated residual write: `all_reduce` of `y`, then `hc_write` of the reduced
