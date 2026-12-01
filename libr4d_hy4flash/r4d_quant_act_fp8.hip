@@ -32,6 +32,8 @@ namespace {
 constexpr uint32_t kWave = 32;
 constexpr uint32_t kThreads = 256;
 constexpr uint32_t kWaves = kThreads / kWave;
+constexpr uint32_t kMaxWaves = 16;
+constexpr uint32_t kMaxThreads = kMaxWaves * kWave;
 constexpr uint32_t kGroup = 128;
 
 // One block per row; a wave owns one 128-column group, a lane four consecutive columns (one dword
@@ -82,17 +84,30 @@ __device__ __forceinline__ void quant_act_fp8_body(
     }
     const size_t xrow = (size_t)row * x_ld;
     const size_t qrow = (size_t)row * q_ld;
+    const bool x_vec = (((uintptr_t)(x + xrow) & 7u) == 0u);
+    const uint32_t nwaves = blockDim.x / kWave;
 
-    for (uint32_t kb = wave; kb < nkb; kb += kWaves) {
+    for (uint32_t kb = wave; kb < nkb; kb += nwaves) {
         float v[SUB][4];
         float m = 0.0f;
 #pragma unroll
         for (uint32_t h = 0; h < SUB; ++h) {
             const uint32_t c0 = (kb * SUB + h) * kGroup + lane * 4u;
+            if (c0 < K) {
+                if (x_vec) {
+                    const uint2 xv = *(const uint2*)(x + xrow + c0);
+                    v[h][0] = __uint_as_float((xv.x & 0xFFFFu) << 16);
+                    v[h][1] = __uint_as_float(xv.x & 0xFFFF0000u);
+                    v[h][2] = __uint_as_float((xv.y & 0xFFFFu) << 16);
+                    v[h][3] = __uint_as_float(xv.y & 0xFFFF0000u);
+                } else {
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t c = c0 + (uint32_t)j;
-                v[h][j] = c < K ? __uint_as_float((uint32_t)x[xrow + c] << 16) : 0.0f;
+                    for (int j = 0; j < 4; ++j)
+                        v[h][j] = __uint_as_float((uint32_t)x[xrow + c0 + (uint32_t)j] << 16);
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) v[h][j] = 0.0f;
             }
             // The rotated launcher requires K % 128 == 0: a partial block would rotate real values
             // with padding zeros, and the weight has no matching block.
@@ -137,11 +152,11 @@ __device__ __forceinline__ void quant_act_fp8_body(
     float* __restrict__ s, uint32_t K, uint32_t nkb, uint32_t x_ld, uint32_t q_ld, uint32_t s_ld,  \
     uint32_t m_rows
 template <bool ROT, bool I8 = false, uint32_t SUB = 1>
-__global__ __launch_bounds__(kThreads) void quant_act_fp8_kernel(R4D_QAF_PARAMS) {
+__global__ __launch_bounds__(kMaxThreads) void quant_act_fp8_kernel(R4D_QAF_PARAMS) {
     quant_act_fp8_body<ROT, I8, false, SUB>(x, q, s, K, nkb, x_ld, q_ld, s_ld, m_rows);
 }
 template <bool ROT, bool I8 = false, uint32_t SUB = 1>
-__global__ __launch_bounds__(kThreads) void r4dchain_quant_act_fp8(R4D_QAF_PARAMS) {
+__global__ __launch_bounds__(kMaxThreads) void r4dchain_quant_act_fp8(R4D_QAF_PARAMS) {
     quant_act_fp8_body<ROT, I8, true, SUB>(x, q, s, K, nkb, x_ld, q_ld, s_ld, m_rows);
 }
 #undef R4D_QAF_PARAMS
@@ -170,18 +185,22 @@ static int quant_act_fp8_launch(long a, long q, long s, int M, int K,
     const int grp = wide ? 2 * (int)kGroup : (int)kGroup;
     const int nkb = (K + grp - 1) / grp;
     if (!s_ld) s_ld = nkb;
-    /* One block a row has kWaves wavefronts, so a launch of M rows is in the full-card window
-     * (r4d_common.h) at M 256 and its multiples; r4d_cliff_rows steps past it with rows that return
-     * at once. */
-    const unsigned rows = r4d_cliff_rows((uint32_t)M, 1u, kWaves);
+    /* K-22/K-57: size waves to the row's groups (capped at kMaxWaves=16), picking 12 waves for
+     * multiples of 12 (e.g. K=1536 -> 12 groups in 1 pass, K=3072 -> 24 groups in 2 balanced passes)
+     * so no waves sit idle; r4d_cliff_rows steps past the full-card window for the chosen wave count. */
+    uint32_t nw = (uint32_t)nkb;
+    if (nw > kMaxWaves) nw = (nkb % 12 == 0 && nkb % (int)kMaxWaves != 0) ? 12u : kMaxWaves;
+    if (nw < 1u) nw = 1u;
+    const uint32_t thr = nw * kWave;
+    const unsigned rows = r4d_cliff_rows((uint32_t)M, 1u, nw);
     /* The chained form at decode heights, where the row resolved with `chain`. */
     const bool ch = chain && M <= 64;
 #define R4D_QA(ROT_, I8_, SUB_)                                                               \
     (ch ? R4D_EMIT(stream, (r4dchain_quant_act_fp8<ROT_, I8_, SUB_>), dim3(rows),             \
-                   dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K,  \
-                   (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld, (uint32_t)M)  \
-        : R4D_EMIT(stream, (quant_act_fp8_kernel<ROT_, I8_, SUB_>), dim3(rows),                 \
-                   dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K,  \
+                   dim3(thr), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K,     \
+                   (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld, (uint32_t)M)\
+        : R4D_EMIT(stream, (quant_act_fp8_kernel<ROT_, I8_, SUB_>), dim3(rows),               \
+                   dim3(thr), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K,     \
                    (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld, (uint32_t)M))
     if (wide)    emit_rc = rot ? R4D_QA(true, true, 2u) : R4D_QA(false, true, 2u);
     else if (i8) emit_rc = rot ? R4D_QA(true, true, 1u) : R4D_QA(false, true, 1u);

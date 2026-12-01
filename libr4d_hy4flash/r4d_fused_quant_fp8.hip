@@ -282,6 +282,8 @@ __device__ __forceinline__ void gated_quant_fp8_body(R4D_GQ_PARAMS) {
     const uint16_t* __restrict__ gr = gu + (size_t)row * gu_ld;
     uint16_t* __restrict__ yr = y ? y + (size_t)row * y_ld : nullptr;
     uint8_t*  __restrict__ qr = q + (size_t)row * q_ld;
+    const bool gu_vec = (((uintptr_t)gr & 7u) == 0u) && ((n & 3u) == 0u);
+    const bool y_vec  = yr && (((uintptr_t)yr & 7u) == 0u);
 
     for (uint32_t kb = wave; kb < nkb; kb += blockDim.x / kWave) {
         float v[SUB][4];
@@ -294,11 +296,21 @@ __device__ __forceinline__ void gated_quant_fp8_body(R4D_GQ_PARAMS) {
             // One branch for all four columns; see norm_quant_row.
             if (c0[b] < n) {
                 uint16_t gb[4], ub[4];
+                if (gu_vec) {
+                    const uint2 gv = *(const uint2*)(gr + c0[b]);
+                    const uint2 uv = *(const uint2*)(gr + n + c0[b]);
+                    gb[0] = (uint16_t)(gv.x & 0xFFFFu); gb[1] = (uint16_t)(gv.x >> 16);
+                    gb[2] = (uint16_t)(gv.y & 0xFFFFu); gb[3] = (uint16_t)(gv.y >> 16);
+                    ub[0] = (uint16_t)(uv.x & 0xFFFFu); ub[1] = (uint16_t)(uv.x >> 16);
+                    ub[2] = (uint16_t)(uv.y & 0xFFFFu); ub[3] = (uint16_t)(uv.y >> 16);
+                } else {
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    gb[j] = gr[c0[b] + j];
-                    ub[j] = gr[n + c0[b] + j];
+                    for (int j = 0; j < 4; ++j) {
+                        gb[j] = gr[c0[b] + j];
+                        ub[j] = gr[n + c0[b] + j];
+                    }
                 }
+                uint16_t hb[4];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     if constexpr (ACT == 3) {
@@ -306,16 +318,24 @@ __device__ __forceinline__ void gated_quant_fp8_body(R4D_GQ_PARAMS) {
                         // the up both ways, then the product rounded once.
                         const float g = fminf(bf2f(gb[j]), lim);
                         const float u = fminf(fmaxf(bf2f(ub[j]), -lim), lim);
-                        const uint16_t h = f2bf((g / (1.0f + expf(-g))) * u);
-                        if (yr) yr[c0[b] + j] = h;
-                        v[b][j] = bf2f(h);
+                        hb[j] = f2bf((g / (1.0f + expf(-g))) * u);
+                        v[b][j] = bf2f(hb[j]);
                         continue;
                     }
                     const float g = bf2f(gb[j]);
                     const float a = ACT == 0 ? g / (1.0f + expf(-g)) : 1.0f / (1.0f + expf(-g));
-                    const uint16_t h = f2bf(a * bf2f(ub[j]));
-                    if (yr) yr[c0[b] + j] = h;
-                    v[b][j] = bf2f(h);
+                    hb[j] = f2bf(a * bf2f(ub[j]));
+                    v[b][j] = bf2f(hb[j]);
+                }
+                if (yr) {
+                    if (y_vec) {
+                        *(uint2*)(yr + c0[b]) = make_uint2(
+                            (uint32_t)hb[0] | ((uint32_t)hb[1] << 16),
+                            (uint32_t)hb[2] | ((uint32_t)hb[3] << 16));
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) yr[c0[b] + j] = hb[j];
+                    }
                 }
             }
             // The rotated launcher requires n % 128 == 0, so no rotated group contains padding.
@@ -366,6 +386,9 @@ __device__ __forceinline__ void gate_quant_fp8_body(R4D_GTQ_PARAMS) {
     const uint16_t* __restrict__ xr = x + (size_t)row * x_ld;
     uint16_t* __restrict__ yr = y ? y + (size_t)row * y_ld : nullptr;
     uint8_t*  __restrict__ qr = q + (size_t)row * q_ld;
+    const bool g_vec = (((uintptr_t)gr & 7u) == 0u);
+    const bool x_vec = (((uintptr_t)xr & 7u) == 0u);
+    const bool y_vec = yr && (((uintptr_t)yr & 7u) == 0u);
 
     for (uint32_t kb = wave; kb < nkb; kb += blockDim.x / kWave) {
         float v[SUB][4];
@@ -378,11 +401,23 @@ __device__ __forceinline__ void gate_quant_fp8_body(R4D_GTQ_PARAMS) {
             // One branch for all four columns; see norm_quant_row.
             if (c0[b] < n) {
                 uint16_t gb[4], xb[4];
+                if (g_vec) {
+                    const uint2 gv = *(const uint2*)(gr + c0[b]);
+                    gb[0] = (uint16_t)(gv.x & 0xFFFFu); gb[1] = (uint16_t)(gv.x >> 16);
+                    gb[2] = (uint16_t)(gv.y & 0xFFFFu); gb[3] = (uint16_t)(gv.y >> 16);
+                } else {
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    gb[j] = gr[c0[b] + j];
-                    xb[j] = xr[c0[b] + j];
+                    for (int j = 0; j < 4; ++j) gb[j] = gr[c0[b] + j];
                 }
+                if (x_vec) {
+                    const uint2 xv = *(const uint2*)(xr + c0[b]);
+                    xb[0] = (uint16_t)(xv.x & 0xFFFFu); xb[1] = (uint16_t)(xv.x >> 16);
+                    xb[2] = (uint16_t)(xv.y & 0xFFFFu); xb[3] = (uint16_t)(xv.y >> 16);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) xb[j] = xr[c0[b] + j];
+                }
+                uint16_t hb[4];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     uint16_t h;
@@ -398,8 +433,18 @@ __device__ __forceinline__ void gate_quant_fp8_body(R4D_GTQ_PARAMS) {
                             f2bf(ACT == 0 ? gv / (1.0f + expf(-gv)) : 1.0f / (1.0f + expf(-gv)));
                         h = f2bf(bf2f(ab) * bf2f(xb[j]));
                     }
-                    if (yr) yr[c0[b] + j] = h;
+                    hb[j] = h;
                     v[b][j] = bf2f(h);
+                }
+                if (yr) {
+                    if (y_vec) {
+                        *(uint2*)(yr + c0[b]) = make_uint2(
+                            (uint32_t)hb[0] | ((uint32_t)hb[1] << 16),
+                            (uint32_t)hb[2] | ((uint32_t)hb[3] << 16));
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) yr[c0[b] + j] = hb[j];
+                    }
                 }
             }
             // The rotated launcher requires n % 128 == 0, so no rotated group contains padding.

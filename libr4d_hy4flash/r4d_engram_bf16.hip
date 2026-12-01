@@ -200,6 +200,8 @@ __device__ __forceinline__ void eg_w8(const WT* __restrict__ p, uint32_t i, floa
 }
 
 // One wave a (row, head), eight to a workgroup.
+// Cache the row's elements in registers on pass 1 (up to 512 elements/head) so host-PCIe Engram
+// buffers are read only once instead of twice.
 template <typename WT>
 __device__ __forceinline__ void engram_norm_body(
     const uint16_t* __restrict__ e, const WT* __restrict__ gain, uint16_t* __restrict__ y,
@@ -209,17 +211,24 @@ __device__ __forceinline__ void engram_norm_body(
     if (job >= (uint64_t)M * heads) return;
     const uint64_t m = job / heads, hd = job % heads;
     const uint16_t* __restrict__ er = e + m * ep + hd * n;
+    constexpr uint32_t kNormReg = 16;
+    float ev[kNormReg];
     float sq = 0.0f;
-    for (uint32_t i = lane; i < n; i += 32) {
+    uint32_t k = 0;
+    for (uint32_t i = lane; i < n; i += 32, ++k) {
         const float v = bf16_to_f32(er[i]);
+        if (k < kNormReg) ev[k] = v;
         sq += v * v;
     }
     sq = r4d_xor_sum<32>(sq);
     const float inv = 1.0f / sqrtf(sq / (float)n + eps);
     uint16_t* __restrict__ yr = y + m * yp + hd * n;
     const WT* __restrict__ gr = gain + hd * n;
-    for (uint32_t i = lane; i < n; i += 32)
-        yr[i] = f32_to_bf16(eg_w(gr, i) * bf16_to_f32(er[i]) * inv);
+    k = 0;
+    for (uint32_t i = lane; i < n; i += 32, ++k) {
+        const float v = (k < kNormReg) ? ev[k] : bf16_to_f32(er[i]);
+        yr[i] = f32_to_bf16(eg_w(gr, i) * v * inv);
+    }
 }
 
 template <typename WT, class CH>
