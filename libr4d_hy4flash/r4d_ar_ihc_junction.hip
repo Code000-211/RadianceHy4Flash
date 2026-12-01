@@ -180,57 +180,65 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_2rank_kernel(
     const int k0 = r0 * wpr, k1 = r1 * wpr;
     int4* const a4 = (int4*)a;
 
-    r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);   /* device-resident, replay-safe */
-    const unsigned int sq = s_seq;
-    int4* const ps = peer_base + (size_t)s_slot * slot_stride16;
-    const int4* ms = my_base + (size_t)s_slot * slot_stride16;
-    const long md = CODED ? 0 : r4d_archk_md(stage, my_base);   /* the host mailbox's mirror */
-    const int n16 = CODED ? M * wpr : 0;
+    /* K-13: every block advances parity via r4d_ar_seq_take so s_slot stays in lockstep,
+     * while pno > 0 blocks take 0 handshake steps and skip the P2P push/flag handshake/fold. */
+    const bool do_p2p = (parts == 1 || pno == 0);
+    r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot, do_p2p ? 1u : 0u);   /* device-resident, replay-safe */
 
-    /* the message: my rows (after the add), pushed */
-    unsigned int hck = 0u;
-    for (int k = k0 + tid; k < k1; k += kThreads) {
-        int4 v = a4[k];
-        if (ADD) {
-            const int kr = k / wpr, q = k - kr * wpr;
-            v = arij_add(v, b + (size_t)kr * bp + 8 * q);
-            a4[k] = v;
-        }
-        if (CODED) {
-            hck += r4d_arc2_put(r4d_arc2_at(ps, n16), k - lane, v);
-        } else {
-            ps[k] = v;
-            hck += r4d_archk_u4(v, 4u * (unsigned)k);
-        }
-    }
-    r4d_archk_put(hck, peer_flags, nbw, s_slot, (unsigned)bk, sq);
-    if (drain == 1) __threadfence_system();
-    else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
-    __syncthreads();
-    if (tid == 0) {
-        if (drain == 2) __threadfence_system();
-        arij_store_rel(&peer_flags[bk], sq);
-        unsigned long long z = 0, t0 = 0ull;
-        while (r4d_ar_seq_behind(arij_load_acq(&my_flags[bk]), sq))
-            if (++z > R4D_ARIJ_SPIN_MAX || r4d_ar_spin_late(z, t0)) __builtin_trap();
-    }
-    __syncthreads();
-    if (acq) __threadfence_system();
-    r4d_archk_wait(my_flags, nbw, s_slot, (unsigned)bk, sq, [&](unsigned int& h) {
+    if (do_p2p) {
+        const unsigned int sq = s_seq;
+        int4* const ps = peer_base + (size_t)s_slot * slot_stride16;
+        const int4* ms = my_base + (size_t)s_slot * slot_stride16;
+        const long md = CODED ? 0 : r4d_archk_md(stage, my_base);   /* the host mailbox's mirror */
+        const int n16 = CODED ? M * wpr : 0;
+
+        /* the message: my rows (after the add), pushed */
+        unsigned int hck = 0u;
         for (int k = k0 + tid; k < k1; k += kThreads) {
-            if (CODED) h += r4d_arc2_sum(r4d_arc2_at(ms, n16), k - lane);
-            else h += r4d_archk_u4(r4d_archk_keep(&ms[k], md), 4u * (unsigned)k);
+            int4 v = a4[k];
+            if (ADD) {
+                const int kr = k / wpr, q = k - kr * wpr;
+                v = arij_add(v, b + (size_t)kr * bp + 8 * q);
+                a4[k] = v;
+            }
+            if (CODED) {
+                hck += r4d_arc2_put(r4d_arc2_at(ps, n16), k - lane, v);
+            } else {
+                ps[k] = v;
+                hck += r4d_archk_u4(v, 4u * (unsigned)k);
+            }
         }
-    });
-    if (!CODED) ms = r4d_archk_moved(ms, md);
+        r4d_archk_put(hck, peer_flags, nbw, s_slot, (unsigned)bk, sq);
+        if (drain == 1) __threadfence_system();
+        else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
+        __syncthreads();
+        if (tid == 0) {
+            if (drain == 2) __threadfence_system();
+            arij_store_rel(&peer_flags[bk], sq);
+            unsigned long long z = 0, t0 = 0ull;
+            while (r4d_ar_seq_behind(arij_load_acq(&my_flags[bk]), sq)) {
+                if (++z > R4D_ARIJ_SPIN_MAX || r4d_ar_spin_late(z, t0)) __builtin_trap();
+                __builtin_amdgcn_s_sleep(1);
+            }
+        }
+        __syncthreads();
+        if (acq) __threadfence_system();
+        r4d_archk_wait(my_flags, nbw, s_slot, (unsigned)bk, sq, [&](unsigned int& h) {
+            for (int k = k0 + tid; k < k1; k += kThreads) {
+                if (CODED) h += r4d_arc2_sum(r4d_arc2_at(ms, n16), k - lane);
+                else h += r4d_archk_u4(r4d_archk_keep(&ms[k], md), 4u * (unsigned)k);
+            }
+        });
+        if (!CODED) ms = r4d_archk_moved(ms, md);
 
-    /* the fold into `a`, each thread its own words */
-    for (int k = k0 + tid; k < k1; k += kThreads) {
-        const int4 pv = CODED ? r4d_arc2_get(r4d_arc2_at(ms, n16), k - lane) : ms[k];
-        a4[k] = arij_fold2(a4[k], pv);
+        /* the fold into `a`, each thread its own words */
+        for (int k = k0 + tid; k < k1; k += kThreads) {
+            const int4 pv = CODED ? r4d_arc2_get(r4d_arc2_at(ms, n16), k - lane) : ms[k];
+            a4[k] = arij_fold2(a4[k], pv);
+        }
+        if (parts > 1) __threadfence();   /* K-13: my fold device-wide before my block publishes it */
+        __syncthreads();
     }
-    if (parts > 1) __threadfence();   /* K-13: my fold device-wide before my block publishes it */
-    __syncthreads();
     if (parts > 1) {
         /* K-13: the row's reduced bytes for the blocks that did not push it (agent scope: the
          * reduction is this rank's own memory). */
@@ -239,11 +247,13 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_2rank_kernel(
         } else {
             if (tid == 0) {
                 unsigned long long z = 0, t0 = 0ull;
-                while (arij_load_acq_ag(&jsplit->folded[s_slot][row]) != 1u)
+                while (arij_load_acq_ag(&jsplit->folded[s_slot][row]) != 1u) {
                     if (++z > R4D_ARIJ_SPIN_MAX || r4d_ar_spin_late(z, t0)) __builtin_trap();
+                    __builtin_amdgcn_s_sleep(1);
+                }
             }
             __syncthreads();
-            __threadfence();
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
         }
         arij_row_split<HC, POST, TAIL>(L, (uint16_t*)jbuf, a, r, row, wlo, whi, pp, hp, xnp, yp, xp,
                                        parts, jsplit->part[s_slot][row][0],
