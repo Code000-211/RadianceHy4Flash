@@ -339,6 +339,8 @@ struct Dfly {
          * (mla_row_norm_rope_store), and the residual add with the norm after it (add_rmsnorm). */
         rad_op op_attn_norm_q = 0, op_qa_norm_q = 0, op_ffn_norm_q = 0, op_row_q = 0,
                op_expand_q = 0, op_gated = 0, op_final_add = 0;
+        /* D-03: fused exact AR + residual add + next rmsnorm_had_quant_i8g (world == 2). */
+        rad_op op_ar_ffn_norm_q = 0, op_ar_next_norm_q = 0;
         bool ra = false;   /* whether q_a writes `qa_raw` (the fused q residual norm reads it) */
         rad_op op_tap_tab = 0;
         Tap t_in{}, t_qres{}, t_row{}, t_gate{}, t_oproj{}, t_out{}, t_mid{}, t_ffn_in{}, t_mlp{},
@@ -348,8 +350,8 @@ struct Dfly {
     struct Step {
         rad_buf rowk = 0;   /* the chain's one row-index plane (Dfly::rowk); round k fills rows k */
         rad_op op_rowk = 0, op_pe = 0, op_en = 0,
-               op_silu = 0, op_add = 0, op_head = 0, op_lcast = 0, op_topk = 0, op_ctopk = 0,
-               op_tok = 0, op_prev = 0, op_gcp = 0, op_ucp = 0;
+               op_silu = 0, op_gated = 0, op_add = 0, op_head = 0, op_lcast = 0, op_topk = 0,
+               op_ctopk = 0, op_tok = 0, op_prev = 0, op_gcp = 0, op_ucp = 0;
         rad_op op_rowk_lo = 0;   /* rowk at the short block's stride (rounds < block_lo - 1) */
         /* --draft-coupling: the sampled proposal (and, sabotaged, the shortlist's ids replaced
          * first) */
@@ -877,6 +879,18 @@ struct Dfly {
                 d.p_gu.lin.g8 == RAD_FP8_BLOCK && E % d.p_gu.lin.g8 == 0)
                 d.op_ffn_norm_q = decl_norm_codes(b, g, Md, E, s.eps, d.ffn_norm, x, xn,
                                                   d.p_gu.lin.q8, d.p_gu.lin.s8, d.p_gu.lin.g8);
+            /* D-03: when there is no post-norm on attention output, fuse AR + add1 + ffn_norm_q. */
+            if (!d.post && s.world == 2 && !taps_on() && calib_dir() == nullptr &&
+                d.op_ffn_norm_q && rad_op_declared(b, "ar_rmsnorm_had_quant_i8g")) {
+                d.op_ar_ffn_norm_q = mk(b, "ar_rmsnorm_had_quant_i8g",
+                                        { RAD_RANGE("M", 1, Md), RAD_INT("n", E),
+                                          RAD_F64("eps", s.eps), RAD_INT("group", d.p_gu.lin.g8),
+                                          RAD_INT("world_size", s.world), RAD_STR("dtype", "bf16"),
+                                          RAD_INT("wire", 0) },
+                                        { d.ffn_norm }, { o, x },
+                                        { o, x, d.p_gu.lin.q8, d.p_gu.lin.s8, xn });
+                d.op_ar_ffn_norm_q = optional_op(b, d.op_ar_ffn_norm_q);
+            }
             d.op_silu = mk(b, "silu_mul", { RAD_RANGE("M", 1, Md), RAD_INT("n", F), RAD_STR("dtype", "bf16") },
                            {}, { ffgu }, { ffo });
             RAD_ARCH_TRY(linear(d.p_down, ln + ".ffn_down", gi, Md, E, F, d.down, ffo, y, RAD_SHARD_COL, {}));
@@ -950,6 +964,25 @@ struct Dfly {
         HY4_NEED(op_final || op_final_add, "rmsnorm");
         RAD_ARCH_TRY(t_final.declare(b, nm, Md, "dfly.final", -1, RAD_BF16, E, z));
 
+        /* D-03: fuse MLP down's AR + add2 + next layer's attn_norm_q at world == 2. */
+        if (s.world == 2 && !taps_on() && calib_dir() == nullptr &&
+            rad_op_declared(b, "ar_rmsnorm_had_quant_i8g")) {
+            for (int64_t i = 0; i + 1 < layers; ++i) {
+                Layer& d = lay[(size_t)i];
+                Layer& nxt = lay[(size_t)(i + 1)];
+                if (!nxt.op_attn_norm_q) continue;
+                d.op_ar_next_norm_q = mk(b, "ar_rmsnorm_had_quant_i8g",
+                                         { RAD_RANGE("M", 1, Md), RAD_INT("n", E),
+                                           RAD_F64("eps", s.eps),
+                                           RAD_INT("group", nxt.p_qa.lin.g8),
+                                           RAD_INT("world_size", s.world),
+                                           RAD_STR("dtype", "bf16"), RAD_INT("wire", 0) },
+                                         { nxt.attn_norm }, { y, x },
+                                         { y, x, nxt.p_qa.lin.q8, nxt.p_qa.lin.s8, xn });
+                d.op_ar_next_norm_q = optional_op(b, d.op_ar_next_norm_q);
+            }
+        }
+
         /* F: the chain, one step a proposal. */
         steps.assign((size_t)depth, Step{});
         /* The correction's linears once, their ops issued by every step: gate and up by rows, down
@@ -987,6 +1020,17 @@ struct Dfly {
             st.op_ucp = decl_copy(b, S, Ew, RAD_BF16, cup, cgu);
             st.op_silu = mk(b, "silu_mul", { RAD_RANGE("M", 1, S), RAD_INT("n", Ew), RAD_STR("dtype", "bf16") },
                             {}, { cgu }, { cff });
+            /* Fuse correction silu_mul + c_d's quantiser into gated_had_quant_i8g (saves 5 launches). */
+            if (fused_quant_on() && calib_dir() == nullptr && qplans(c_d) &&
+                c_d.lin.form.rot && Ew % c_d.lin.g8 == 0 &&
+                rad_op_declared(b, "gated_had_quant_i8g")) {
+                st.op_gated = mk(b, "gated_had_quant_i8g",
+                                 { RAD_RANGE("M", 1, S), RAD_INT("n", Ew),
+                                   RAD_INT("group", c_d.lin.g8), RAD_STR("dtype", "bf16"),
+                                   RAD_STR("act", "silu") },
+                                 {}, { cgu }, { c_d.lin.q8, c_d.lin.s8 });
+                st.op_gated = optional_op(b, st.op_gated);
+            }
             st.op_add = add(S, zk, cd, zc);
             RAD_ARCH_TRY(st.t_corr.declare(b, nm, S, "dfly.corrected", ki, RAD_BF16, E, zc));
             st.op_head = mk(b, "logits_gemm",
@@ -1210,7 +1254,9 @@ struct Dfly {
         if (op_ident) RAD_ISSUE_N(c, op_ident, n * ident_w, bcol_at(ident, 0, ident_w, 0, ident_w, n));
         /* C, D */
         const int64_t half = (L + RO) / 2;
-        for (const Layer& d : lay) {
+        bool attn_norm_done = false;
+        for (size_t li = 0; li < lay.size(); ++li) {
+            const Layer& d = lay[li];
             const Snap* sn = snap_of(d.ixl);
             RAD_ISSUE_N(c, d.op_tab, M, brow_slice(snap_sel, sn->base, snap_t, sn->width),
                         brow_slice(snap_nsel, sn->base, snap_t, 1), src, bt, pos, cu,
@@ -1221,11 +1267,14 @@ struct Dfly {
                             bcol_at(ident, 0, ident_w, 0, ident_w, n), pos, cu,
                             brows(d.tap_tab, M), brows(d.t_len.buf, M), RAD_NONE);
             }
-            if (d.op_attn_norm_q)
-                RAD_ISSUE_N(c, d.op_attn_norm_q, M, brows(x, M), RAD_NONE, RAD_W(d.attn_norm),
-                            brows(d.p_qa.lin.q8, M), brows(d.p_qa.lin.s8, M), brows(xn, M));
-            else
-                RAD_ISSUE_N(c, d.op_attn_norm, M, brows(x, M), RAD_W(d.attn_norm), brows(xn, M));
+            if (!attn_norm_done) {
+                if (d.op_attn_norm_q)
+                    RAD_ISSUE_N(c, d.op_attn_norm_q, M, brows(x, M), RAD_NONE, RAD_W(d.attn_norm),
+                                brows(d.p_qa.lin.q8, M), brows(d.p_qa.lin.s8, M), brows(xn, M));
+                else
+                    RAD_ISSUE_N(c, d.op_attn_norm, M, brows(x, M), RAD_W(d.attn_norm), brows(xn, M));
+            }
+            attn_norm_done = false;
             d.t_in.step(c, brows(xn, M), M);
             const rad_buf qa_in = d.ra ? qa_raw : qa;
             const bool ac = d.op_attn_norm_q != 0;
@@ -1310,19 +1359,25 @@ struct Dfly {
                 RAD_ISSUE_N(c, d.op_gmul, M, brows(ao, M), brows(gt, M), brows(ag, M));
             }
             run(c, d.p_out, ag, o, M, xq);
-            issue_all_reduce(c, op_ar_o, o, M, E);
-            d.t_oproj.step(c, brows(o, M), M);
-            const rad_buf ab = d.post ? y : o;
-            if (d.post) RAD_ISSUE_N(c, d.op_post, M, brows(o, M), RAD_W(d.post_norm), brows(y, M));
-            d.t_out.step(c, brows(ab, M), M);
-            RAD_ISSUE_N(c, d.op_add1, M, brows(x, M), brows(ab, M), brows(x, M));
-            d.t_mid.step(c, brows(x, M), M);
-            if (kb->stream) kv_stage_next(c, kvg, d.kvl);
-            if (d.op_ffn_norm_q)
-                RAD_ISSUE_N(c, d.op_ffn_norm_q, M, brows(x, M), RAD_NONE, RAD_W(d.ffn_norm),
+            if (d.op_ar_ffn_norm_q) {
+                RAD_ISSUE_N(c, d.op_ar_ffn_norm_q, M, brows(o, M), brows(x, M), RAD_W(d.ffn_norm),
                             brows(d.p_gu.lin.q8, M), brows(d.p_gu.lin.s8, M), brows(xn, M));
-            else
-                RAD_ISSUE_N(c, d.op_ffn_norm, M, brows(x, M), RAD_W(d.ffn_norm), brows(xn, M));
+                if (kb->stream) kv_stage_next(c, kvg, d.kvl);
+            } else {
+                issue_all_reduce(c, op_ar_o, o, M, E);
+                d.t_oproj.step(c, brows(o, M), M);
+                const rad_buf ab = d.post ? y : o;
+                if (d.post) RAD_ISSUE_N(c, d.op_post, M, brows(o, M), RAD_W(d.post_norm), brows(y, M));
+                d.t_out.step(c, brows(ab, M), M);
+                RAD_ISSUE_N(c, d.op_add1, M, brows(x, M), brows(ab, M), brows(x, M));
+                d.t_mid.step(c, brows(x, M), M);
+                if (kb->stream) kv_stage_next(c, kvg, d.kvl);
+                if (d.op_ffn_norm_q)
+                    RAD_ISSUE_N(c, d.op_ffn_norm_q, M, brows(x, M), RAD_NONE, RAD_W(d.ffn_norm),
+                                brows(d.p_gu.lin.q8, M), brows(d.p_gu.lin.s8, M), brows(xn, M));
+                else
+                    RAD_ISSUE_N(c, d.op_ffn_norm, M, brows(x, M), RAD_W(d.ffn_norm), brows(xn, M));
+            }
             d.t_ffn_in.step(c, brows(xn, M), M);
             run(c, d.p_gu, xn, ffgu, M, d.op_ffn_norm_q != 0);
             if (d.op_gated)
@@ -1331,11 +1386,19 @@ struct Dfly {
             else
                 RAD_ISSUE_N(c, d.op_silu, M, brows(ffgu, M), brows(ffo, M));
             run(c, d.p_down, ffo, y, M, d.op_gated != 0);
-            issue_all_reduce(c, op_ar_y, y, M, E);
-            d.t_mlp.step(c, brows(y, M), M);
-            if (d.op_add2)   /* 0 where the last layer's add moved into the final norm (D-01) */
-                RAD_ISSUE_N(c, d.op_add2, M, brows(x, M), brows(y, M), brows(x, M));
-            d.t_resid.step(c, brows(x, M), M);
+            if (d.op_ar_next_norm_q && li + 1 < lay.size()) {
+                const Layer& nxt = lay[li + 1];
+                RAD_ISSUE_N(c, d.op_ar_next_norm_q, M, brows(y, M), brows(x, M),
+                            RAD_W(nxt.attn_norm), brows(nxt.p_qa.lin.q8, M),
+                            brows(nxt.p_qa.lin.s8, M), brows(xn, M));
+                attn_norm_done = true;
+            } else {
+                issue_all_reduce(c, op_ar_y, y, M, E);
+                d.t_mlp.step(c, brows(y, M), M);
+                if (d.op_add2)   /* 0 where the last layer's add moved into the final norm (D-01) */
+                    RAD_ISSUE_N(c, d.op_add2, M, brows(x, M), brows(y, M), brows(x, M));
+                d.t_resid.step(c, brows(x, M), M);
+            }
         }
         /* E */
         if (op_final_add)
@@ -1379,8 +1442,12 @@ struct Dfly {
             corr(c_u, r0, cup, up_fed);
             RAD_ISSUE_N(c, st.op_gcp, n, brows(cg, n), bcol(cgu, 0, Ew, n));
             RAD_ISSUE_N(c, st.op_ucp, n, brows(cup, n), bcol(cgu, Ew, Ew, n));
-            RAD_ISSUE_N(c, st.op_silu, n, brows(cgu, n), brows(cff, n));
-            run(c, c_d, cff, cd, n);
+            if (st.op_gated)
+                RAD_ISSUE_N(c, st.op_gated, n, brows(cgu, n), brows(c_d.lin.q8, n),
+                            brows(c_d.lin.s8, n));
+            else
+                RAD_ISSUE_N(c, st.op_silu, n, brows(cgu, n), brows(cff, n));
+            run(c, c_d, cff, cd, n, st.op_gated != 0);
             issue_all_reduce(c, op_ar_c, cd, n, E);
             RAD_ISSUE_N(c, st.op_add, n, brow_slice(zk, r0, n, E), brows(cd, n), brows(zc, n));
             st.t_corr.step(c, brows(zc, n), n);
