@@ -1262,7 +1262,7 @@ TEST(op_vocabulary) {
         /* Hy4-flash: independent hyper-connections, sink attention, the compressed indexer, Engram. */
         "ihc_pre", "ihc_post", "mla_project_kv", "mla_attn_paged_sink", "mla_attn_sel_sink",
         "mla_kv_split", "attn_kv_sink", "gate_mul", "mla_expand_gate", "swiglu_clamped_had_quant_i8g", "mla_expand_gate_had_quant_i8g", "idx_pool_gated", "idx_score", "engram_ids",
-        "engram_norm", "engram_gate", "idx_pool_gated_fp8", "idx_pool_gated_i8", "dsa_query_i8", "dfly_sel", "rmsnorm_ihc_junction",
+        "engram_norm", "engram_gate", "engram_ids_multi", "engram_gate_ihc_attn", "idx_pool_gated_fp8", "idx_pool_gated_i8", "dsa_query_i8", "dfly_sel", "rmsnorm_ihc_junction",
         "kda_update", "ssd_update",
         "layernorm", "add", "mul", "mul_weight", "silu_mul", "gelu_mul", "act_mul", "seg_mean",
         "seg_softmax_pool",
@@ -11135,8 +11135,14 @@ std::vector<Geo> geometries() {
         G("idx_score", "M", 4, a.i("M", R).i("n", 8).i("heads", 2).i("blocks", 3).i("seqs", 2)
                                   .s("dtype", "f32")),
         G("engram_ids", "M", 4, a.i("M", R).i("heads", 4).i("ngram", 3).i("pad", 2).i("map_size", 50)),
+        G("engram_ids_multi", "M", 4, a.i("M", R).i("heads", 4).i("ngram", 3).i("pad", 2)
+                                       .i("map_size", 50).i("n_layers", 2)),
         G("engram_norm", "M", 3, a.i("M", R).i("heads", 2).i("n", 4).d("eps", 1e-6).s("dtype", "f32")),
         G("engram_gate", "M", 3, a.i("M", R).i("n", 8).i("hc", 2).d("eps", 1e-6).s("dtype", "f32")),
+        G("engram_gate_ihc_attn", "M", 3, a.i("M", R).i("n", 8).i("hc", 2).i("rows", 4)
+                                           .d("engram_eps", 1e-6).d("eps", 1e-6)
+                                           .d("ihc_eps", 1e-5).d("hc_eps", 1e-6)
+                                           .d("post_mag", 2.0).s("dtype", "bf16")),
         G("dsa_score", "M", 4, a.i("M", R).i("n", 8).i("heads", 2).i("blocks", 3).i("seqs", 2)
                                .s("dtype", "fp8_e4m3")),
         G("dsa_pool", "M", 3, a.i("M", R).i("n", 8).i("ratio", 4).s("dtype", "bf16")),

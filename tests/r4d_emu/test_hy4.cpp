@@ -766,6 +766,183 @@ static void ihc_junction() {
     }
 }
 
+static void engram_ids_multi_emu() {
+    const int64_t heads = 6, ngram = 3, pad = 2, msize = 100, image = 5, video = 7, n_layers = 3;
+    for (int form = 0; form < 4; ++form) {
+        const bool decode = form & 1, wtab = form & 2, adv = form != 3;
+        const int64_t A = decode ? 0 : 2;
+        const int64_t S = 2, W = decode ? 4 : 2;
+        const std::vector<int64_t> Ts = decode ? std::vector<int64_t>{ 2, 1 } : std::vector<int64_t>{ 3, 2 };
+        int64_t M = 0;
+        for (int64_t t : Ts) M += t;
+        Rng rng((uint32_t)(100 + form));
+        std::vector<int32_t> tok((size_t)(M + A)), st0((size_t)(3 * W)), cu{ 0 }, pos((size_t)M),
+            nacc{ 1, 2 }, sidx{ 2, 0 };
+        for (int64_t t : Ts) cu.push_back(cu.back() + (int)t);
+        for (int64_t i = 0; i < M + A; ++i) tok[(size_t)i] = (int32_t)rng.r(80);
+        for (int64_t i = 0; i < (int64_t)st0.size(); ++i) st0[(size_t)i] = (int32_t)rng.r(80);
+        for (int64_t i = 0; i < M; ++i) pos[(size_t)i] = (int32_t)(i + 1);
+        std::vector<int32_t> maps((size_t)(n_layers * msize));
+        std::vector<int64_t> mults((size_t)(n_layers * ngram)), vszs((size_t)(n_layers * heads)),
+            offs((size_t)(n_layers * heads));
+        for (auto& v : maps) v = (int32_t)rng.r(60);
+        for (auto& v : mults) v = (int64_t)(1000003 + rng.r(997));
+        for (int64_t i = 0; i < n_layers * heads; ++i) {
+            vszs[(size_t)i] = 1009 + 7 * i;
+            offs[(size_t)i] = i * 503;
+        }
+        std::vector<const void*> mp((size_t)n_layers), mlp((size_t)n_layers), vp((size_t)n_layers),
+            op((size_t)n_layers);
+        for (int64_t l = 0; l < n_layers; ++l) {
+            mp[(size_t)l] = maps.data() + l * msize;
+            mlp[(size_t)l] = mults.data() + l * ngram;
+            vp[(size_t)l] = vszs.data() + l * heads;
+            op[(size_t)l] = offs.data() + l * heads;
+        }
+        /* Sequential reference via engram_ids */
+        auto st_ref = st0;
+        std::vector<int32_t> ids_ref((size_t)(n_layers * M * heads), 0), mask_ref((size_t)M, 0),
+            ah_ref((size_t)(n_layers * A * heads), 0);
+        for (int64_t l = 0; l < n_layers; ++l) {
+            const int64_t a_val = (adv && l + 1 == n_layers) ? 1 : 0;
+            std::vector<RadParam> ps = { pi("M", M), pi("heads", heads), pi("ngram", ngram),
+                                         pi("pad", pad), pi("map_size", msize), pi("image", image),
+                                         pi("video", video), pi("advance", a_val) };
+            RadTensor ts[13] = {
+                t1(tok.data(), RAD_I32, M + A), t2(st_ref.data(), RAD_I32, 3, W, W),
+                t1(cu.data(), RAD_I32, S + 1), t1(pos.data(), RAD_I32, M),
+                t1((void*)mp[(size_t)l], RAD_I32, msize), t1((void*)mlp[(size_t)l], RAD_I64, ngram),
+                t1((void*)vp[(size_t)l], RAD_I64, heads), t1((void*)op[(size_t)l], RAD_I64, heads),
+                decode ? t1(nacc.data(), RAD_I32, S) : RadTensor{}, t1(sidx.data(), RAD_I32, S),
+                t2(ids_ref.data() + l * M * heads, RAD_I32, M, heads, heads),
+                t1(mask_ref.data(), RAD_I32, M),
+                A > 0 ? t2(ah_ref.data() + l * A * heads, RAD_I32, A, heads, heads) : RadTensor{}
+            };
+            RadArgs ra{}; ra.t = ts; ra.n_t = 13; ra.p = ps.data(); ra.n_p = (int)ps.size();
+            ra.world_size = 1;
+            ++g_cases;
+            if (r4d_rad_engram_ids(&ra, nullptr) != RAD_OK) { ++g_fails; continue; }
+        }
+        /* Coalesced engram_ids_multi */
+        auto st_k = st0;
+        std::vector<int32_t> ids_k((size_t)(n_layers * M * heads), 0), mask_k((size_t)M, 0),
+            ah_k((size_t)(n_layers * A * heads), 0);
+        auto wt = [&](const void* ptr, uint32_t dt, int64_t c) {
+            RadTensor t{};
+            t.data = const_cast<void*>(ptr); t.dtype = dt; t.rank = 2;
+            t.shape[0] = n_layers; t.shape[1] = c;
+            t.stride[0] = wtab ? 0 : c; t.stride[1] = 1;
+            return t;
+        };
+        std::vector<RadParam> pm = { pi("M", M), pi("heads", heads), pi("ngram", ngram),
+                                     pi("pad", pad), pi("map_size", msize), pi("n_layers", n_layers),
+                                     pi("image", image), pi("video", video),
+                                     pi("advance", adv ? 1 : 0) };
+        RadTensor tm[13] = {
+            t1(tok.data(), RAD_I32, M + A), t2(st_k.data(), RAD_I32, 3, W, W),
+            t1(cu.data(), RAD_I32, S + 1), t1(pos.data(), RAD_I32, M),
+            wt(wtab ? (const void*)mp.data() : maps.data(), RAD_I32, msize),
+            wt(wtab ? (const void*)mlp.data() : mults.data(), RAD_I64, ngram),
+            wt(wtab ? (const void*)vp.data() : vszs.data(), RAD_I64, heads),
+            wt(wtab ? (const void*)op.data() : offs.data(), RAD_I64, heads),
+            decode ? t1(nacc.data(), RAD_I32, S) : RadTensor{}, t1(sidx.data(), RAD_I32, S),
+            t2(ids_k.data(), RAD_I32, n_layers * M, heads, heads), t1(mask_k.data(), RAD_I32, M),
+            A > 0 ? t2(ah_k.data(), RAD_I32, n_layers * A, heads, heads) : RadTensor{}
+        };
+        RadArgs rm{}; rm.t = tm; rm.n_t = 13; rm.p = pm.data(); rm.n_p = (int)pm.size();
+        rm.world_size = 1;
+        ++g_cases;
+        if (r4d_rad_engram_ids_multi(&rm, nullptr) != RAD_OK || ids_k != ids_ref ||
+            mask_k != mask_ref || st_k != st_ref || (A > 0 && ah_k != ah_ref)) {
+            std::printf("FAIL engram_ids_multi form %d\n", form);
+            ++g_fails;
+        } else {
+            std::printf("ok   engram_ids_multi form %d\n", form);
+        }
+    }
+}
+
+static void engram_gate_ihc_attn_emu() {
+    struct G { int64_t hc, n, M; bool post, xs; };
+    for (const G& g : { G{ 4, 128, 3, true, true }, G{ 2, 64, 2, false, false } }) {
+        Rng rng((uint32_t)(g.hc * 19 + g.n));
+        const int64_t W = g.hc * g.n, rows = g.post ? 2 * g.hc : g.hc;
+        std::vector<uint16_t> key((size_t)(g.M * W)), val((size_t)(g.M * g.n)), H0((size_t)(g.M * W));
+        for (auto& v : key) v = f2b(rng.n() * 1.5f);
+        for (auto& v : val) v = f2b(rng.n() * 1.5f);
+        for (auto& v : H0) v = f2b(rng.n() * 2.0f);
+        std::vector<int32_t> mask((size_t)g.M);
+        for (int64_t i = 0; i < g.M; ++i) mask[(size_t)i] = (i == 1) ? 0 : 1;
+        std::vector<float> wk((size_t)W), wq((size_t)W), wv((size_t)g.n), wb((size_t)W),
+            fn((size_t)(rows * W)), sc = { 2.5f, 1.8f }, bs((size_t)rows), wn((size_t)g.n);
+        for (auto& v : wk) v = 1.0f + rng.n() * 0.2f;
+        for (auto& v : wq) v = 1.0f + rng.n() * 0.2f;
+        for (auto& v : wv) v = 1.0f + rng.n() * 0.2f;
+        for (auto& v : wb) v = rng.n() * 0.3f;
+        for (auto& v : fn) v = rng.n() * 0.05f;
+        for (auto& v : bs) v = rng.n() * 0.5f;
+        for (auto& v : wn) v = 1.0f + rng.n() * 0.3f;
+        auto Hc = H0, Hk = H0;
+        std::vector<uint16_t> Xc((size_t)(g.M * g.n)), XNc((size_t)(g.M * g.n)),
+            Xk((size_t)(g.M * g.n)), XNk((size_t)(g.M * g.n));
+        std::vector<float> Pc((size_t)(g.M * g.hc), 0.f), Pk((size_t)(g.M * g.hc), 0.f);
+        /* Unfused chain: engram_gate -> ihc_pre -> host_rmsnorm_row */
+        {
+            RadTensor tp[8] = { t2(key.data(), RAD_BF16, g.M, W, W),
+                                t2(val.data(), RAD_BF16, g.M, g.n, g.n),
+                                t1(mask.data(), RAD_I32, g.M), t1(wk.data(), RAD_F32, W),
+                                t1(wq.data(), RAD_F32, W), t1(wv.data(), RAD_F32, g.n),
+                                t1(wb.data(), RAD_F32, W), t2(Hc.data(), RAD_BF16, g.M, W, W) };
+            std::vector<RadParam> q = { pi("M", g.M), pi("n", g.n), pi("hc", g.hc),
+                                        pf("eps", 1.19e-7), ps("dtype", "bf16") };
+            RadArgs b{}; b.t = tp; b.n_t = 8; b.p = q.data(); b.n_p = (int)q.size();
+            b.world_size = 1;
+            if (r4d_rad_engram_gate(&b, nullptr) != RAD_OK) { ++g_fails; continue; }
+        }
+        {
+            RadTensor tp[6] = { t2(Hc.data(), RAD_BF16, g.M, W, W),
+                                t2(fn.data(), RAD_F32, rows, W, W),
+                                t1(sc.data(), RAD_F32, g.post ? 2 : 1), t1(bs.data(), RAD_F32, rows),
+                                t2(Xc.data(), RAD_BF16, g.M, g.n, g.n),
+                                g.post ? t2(Pc.data(), RAD_F32, g.M, g.hc, g.hc) : RadTensor{} };
+            std::vector<RadParam> q = { pi("M", g.M), pi("n", g.n), pi("hc", g.hc),
+                                        pi("rows", rows), pf("eps", 1e-5), pf("hc_eps", 1e-6),
+                                        ps("dtype", "bf16") };
+            if (g.post) q.push_back(pf("post_mag", 2.0));
+            RadArgs b{}; b.t = tp; b.n_t = 6; b.p = q.data(); b.n_p = (int)q.size();
+            b.world_size = 1;
+            if (r4d_rad_ihc_pre(&b, nullptr) != RAD_OK) { ++g_fails; continue; }
+        }
+        for (int64_t r = 0; r < g.M; ++r)
+            host_rmsnorm_row(Xc.data() + r * g.n, wn.data(), (int)g.n, 1e-6f, XNc.data() + r * g.n);
+        RadTensor tf[15] = { t2(key.data(), RAD_BF16, g.M, W, W),
+                             t2(val.data(), RAD_BF16, g.M, g.n, g.n),
+                             t1(mask.data(), RAD_I32, g.M), t1(wk.data(), RAD_F32, W),
+                             t1(wq.data(), RAD_F32, W), t1(wv.data(), RAD_F32, g.n),
+                             t1(wb.data(), RAD_F32, W), t2(Hk.data(), RAD_BF16, g.M, W, W),
+                             t2(fn.data(), RAD_F32, rows, W, W),
+                             t1(sc.data(), RAD_F32, g.post ? 2 : 1), t1(bs.data(), RAD_F32, rows),
+                             t1(wn.data(), RAD_F32, g.n), t2(XNk.data(), RAD_BF16, g.M, g.n, g.n),
+                             g.post ? t2(Pk.data(), RAD_F32, g.M, g.hc, g.hc) : RadTensor{},
+                             g.xs ? t2(Xk.data(), RAD_BF16, g.M, g.n, g.n) : RadTensor{} };
+        std::vector<RadParam> pf_ = { pi("M", g.M), pi("n", g.n), pi("hc", g.hc), pi("rows", rows),
+                                      pf("engram_eps", 1.19e-7), pf("eps", 1e-6),
+                                      pf("ihc_eps", 1e-5), pf("hc_eps", 1e-6),
+                                      ps("dtype", "bf16") };
+        if (g.post) pf_.push_back(pf("post_mag", 2.0));
+        RadArgs bf{}; bf.t = tf; bf.n_t = 15; bf.p = pf_.data(); bf.n_p = (int)pf_.size();
+        bf.world_size = 1;
+        ++g_cases;
+        if (r4d_rad_engram_gate_ihc_attn(&bf, nullptr) != RAD_OK || Hk != Hc || XNk != XNc ||
+            (g.post && Pk != Pc) || (g.xs && Xk != Xc)) {
+            std::printf("FAIL engram_gate_ihc_attn hc %lld\n", (long long)g.hc);
+            ++g_fails;
+        } else {
+            std::printf("ok   engram_gate_ihc_attn hc %lld\n", (long long)g.hc);
+        }
+    }
+}
+
 int main() {
     ihc_pre();
     ihc_post();
@@ -774,7 +951,9 @@ int main() {
     gate_mul();
     mla_kv();
     engram_ids();
+    engram_ids_multi_emu();
     engram_norm_gate();
+    engram_gate_ihc_attn_emu();
     dfly_sel();
     idx_score_forms();
     std::printf("%d case(s), %d failure(s)\n", g_cases, g_fails);

@@ -137,8 +137,10 @@ int r4d_rad_mla_kv_split(const RadArgs*, RadStream);
 int r4d_rad_mla_row_norm_rope_store(const RadArgs*, RadStream);
 int r4d_rad_dfly_sel(const RadArgs*, RadStream);
 int r4d_rad_engram_ids(const RadArgs*, RadStream);
+int r4d_rad_engram_ids_multi(const RadArgs*, RadStream);
 int r4d_rad_engram_norm(const RadArgs*, RadStream);
 int r4d_rad_engram_gate(const RadArgs*, RadStream);
+int r4d_rad_engram_gate_ihc_attn(const RadArgs*, RadStream);
 int     r4d_rad_mtp_enter      (const RadArgs*, RadStream);
 int64_t r4d_rad_mtp_enter_scratch(const RadArgs*);
 int     r4d_rad_hc_read        (const RadArgs*, RadStream);
@@ -575,8 +577,10 @@ int r4d_shape_mla_expand_gate_had_quant_i8g(const RadParam*, int, int, RadOpdDes
 int r4d_shape_mla_kv_split(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_dfly_sel(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_engram_ids(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_engram_ids_multi(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_engram_norm(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_engram_gate(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_engram_gate_ihc_attn(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_mtp_enter      (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_hc_read        (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_hc_write       (const RadParam*, int, int operand, RadOpdDesc*);
@@ -682,6 +686,7 @@ int r4d_fuse_ar_rmsnorm_quant_fp8(const RadParam*, int, uint64_t, int, RadFuseSt
 int r4d_fuse_ar_gather_hc_write  (const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_rmsnorm_ihc_junction (const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_ar_rmsnorm_ihc_junction(const RadParam*, int, uint64_t, int, RadFuseStep*);
+int r4d_fuse_engram_gate_ihc_attn(const RadParam*, int, uint64_t, int, RadFuseStep*);
 
 }  /* extern "C" */
 

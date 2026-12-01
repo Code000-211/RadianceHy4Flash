@@ -1409,6 +1409,267 @@ AVX_KERNEL(engram_gate) {
     return RAD_OK;
 }
 
+namespace {
+
+RadTensor wtab_entry_avx(const RadTensor* w, int64_t l) {
+    RadTensor t{};
+    if (!w || !w->data || w->rank != 2 || l < 0 || l >= w->shape[0]) return t;
+    t.dtype = w->dtype;
+    t.rank = 1;
+    t.shape[0] = w->shape[1];
+    t.stride[0] = w->stride[1];
+    if (w->stride[0] == 0) {
+        void* const* tab = (void* const*)w->data;
+        t.data = tab[l];
+    } else {
+        const int64_t bits = rad_dtype_bits(w->dtype);
+        const int64_t nbits = bits * w->stride[0] * l;
+        if (bits <= 0 || (nbits & 7)) return t;
+        t.data = (void*)((const char*)w->data + (nbits >> 3));
+    }
+    return t;
+}
+
+}  // namespace
+
+AVX_KERNEL(engram_ids_multi) {
+    if (a->n_t < 12 || !rad_arg_in(a, 0) || !rad_arg_in(a, 1) || !rad_arg_in(a, 2) ||
+        !rad_arg_in(a, 3) || !rad_arg_in(a, 4) || !rad_arg_in(a, 5) || !rad_arg_in(a, 6) ||
+        !rad_arg_in(a, 7) || !rad_arg_in(a, 10) || !rad_arg_in(a, 11))
+        return RAD_E_INVAL;
+    const RadTensor &tok = a->t[0], &st = a->t[1], &cu = a->t[2], &pos = a->t[3],
+                    &map_tab = a->t[4], &mult_tab = a->t[5], &vsz_tab = a->t[6],
+                    &off_tab = a->t[7];
+    const RadTensor* nacc = rad_arg_in(a, 8);
+    const RadTensor* sidx = rad_arg_in(a, 9);
+    const RadTensor &ids = a->t[10], &mask = a->t[11];
+    const RadTensor* ahead = a->n_t > 12 ? rad_arg_in(a, 12) : nullptr;
+    const int64_t heads = p_int(a, "heads", 0), ngram = p_int(a, "ngram", 0),
+                  pad = p_int(a, "pad", -1), msize = p_int(a, "map_size", 0),
+                  n_layers = p_int(a, "n_layers", 0),
+                  image = p_int(a, "image", -1), video = p_int(a, "video", -1);
+    const bool advance = p_int(a, "advance", 1) != 0;
+    if (heads < 1 || ngram < 2 || ngram > 8 || heads % (ngram - 1) || msize < 1 || n_layers < 1)
+        return RAD_E_SHAPE;
+    if (pad < 0 || pad >= msize) return RAD_E_INVAL;
+    const int64_t per = heads / (ngram - 1), ctx = ngram - 1;
+    if (tok.rank < 1 || numel(&tok) < 1 || cu.rank != 1 || cu.shape[0] < 2 ||
+        map_tab.rank != 2 || map_tab.shape[0] < n_layers || map_tab.shape[1] < msize ||
+        mult_tab.rank != 2 || mult_tab.shape[0] < n_layers || mult_tab.shape[1] < ngram ||
+        vsz_tab.rank != 2 || vsz_tab.shape[0] < n_layers || vsz_tab.shape[1] < heads ||
+        off_tab.rank != 2 || off_tab.shape[0] < n_layers || off_tab.shape[1] < heads)
+        return RAD_E_SHAPE;
+    if ((map_tab.stride[0] != 0 && map_tab.stride[0] < map_tab.shape[1]) ||
+        (mult_tab.stride[0] != 0 && mult_tab.stride[0] < mult_tab.shape[1]) ||
+        (vsz_tab.stride[0] != 0 && vsz_tab.stride[0] < vsz_tab.shape[1]) ||
+        (off_tab.stride[0] != 0 && off_tab.stride[0] < off_tab.shape[1]))
+        return RAD_E_STRIDE;
+    if (ahead && (ahead->rank != 2 || ahead->shape[0] < n_layers ||
+                  (ahead->shape[0] % n_layers) != 0 || ahead->shape[1] != heads))
+        return RAD_E_SHAPE;
+    const int64_t A = ahead ? ahead->shape[0] / n_layers : 0;
+    const int64_t M = numel(&tok) - A, n_seq = cu.shape[0] - 1;
+    if (M < 1 || numel(&pos) < M || ids.rank != 2 || ids.shape[0] < n_layers * M ||
+        ids.shape[1] != heads || numel(&mask) < M || st.rank < 2 ||
+        st.shape[st.rank - 1] < ctx || (ahead && cuv(&cu, n_seq) != M))
+        return RAD_E_SHAPE;
+    std::vector<int64_t> vtab((size_t)(n_layers * heads)), otab((size_t)(n_layers * heads)),
+        mtab((size_t)(n_layers * ngram));
+    std::vector<RadTensor> maps((size_t)n_layers);
+    for (int64_t l = 0; l < n_layers; ++l) {
+        maps[(size_t)l] = wtab_entry_avx(&map_tab, l);
+        const RadTensor mult = wtab_entry_avx(&mult_tab, l);
+        const RadTensor vsz = wtab_entry_avx(&vsz_tab, l);
+        const RadTensor off = wtab_entry_avx(&off_tab, l);
+        if (!maps[(size_t)l].data || !mult.data || !vsz.data || !off.data) return RAD_E_INVAL;
+        for (int64_t h = 0; h < heads; ++h) {
+            const int64_t v = ldi(&vsz, offlin(&vsz, h)), o = ldi(&off, offlin(&off, h));
+            if (v <= 0 || o < 0) return RAD_E_SHAPE;
+            vtab[(size_t)(l * heads + h)] = v;
+            otab[(size_t)(l * heads + h)] = o;
+        }
+        for (int64_t k = 0; k < ngram; ++k)
+            mtab[(size_t)(l * ngram + k)] = ldi(&mult, offlin(&mult, k));
+    }
+    const int64_t W = st.shape[st.rank - 1];
+    for (int64_t s = 0; s < n_seq; ++s) {
+        const int64_t o = nacc ? ldi(nacc, offlin(nacc, s)) - 1 : 0;
+        const int64_t b0 = cuv(&cu, s), b1 = cuv(&cu, s + 1);
+        if (o < 0) return RAD_E_INVAL;
+        if (o + ctx > W || b0 < 0 || b1 < b0 || b1 > M) return RAD_E_SHAPE;
+        if (nacc && b1 > b0 && ctx - 1 + (b1 - b0) > W) return RAD_E_SHAPE;
+        const int64_t slot = sidx ? ldi(sidx, offlin(sidx, s)) : s;
+        if (slot >= st.shape[0]) return RAD_E_SHAPE;
+    }
+    for (int64_t l = 0; l < n_layers; ++l) {
+        const RadTensor& map = maps[(size_t)l];
+        const int64_t map_pad = ldi(&map, offlin(&map, pad));
+        const int64_t* ml = mtab.data() + l * ngram;
+        const int64_t* vl = vtab.data() + l * heads;
+        const int64_t* ol = otab.data() + l * heads;
+        for (int64_t s = 0; s < n_seq; ++s) {
+            const int64_t bos = cuv(&cu, s), T = cuv(&cu, s + 1) - bos;
+            if (T <= 0) continue;
+            const int64_t slot = sidx ? ldi(sidx, offlin(sidx, s)) : s;
+            if (slot < 0) continue;
+            const int64_t o = nacc ? ldi(nacc, offlin(nacc, s)) - 1 : 0;
+            const int64_t sb = rowoff(&st, slot, W);
+            int64_t prev[8];
+            for (int64_t i = 0; i < ctx; ++i) prev[i] = ld_int_dt(st.dtype, st.data, sb + o + i);
+            auto at = [&](int64_t t, int64_t k) -> int64_t {
+                const int64_t p = ctx + t - k;
+                return p < ctx ? prev[p] : ldi(&tok, offlin(&tok, bos + p - ctx));
+            };
+            const int64_t TA = T + (s + 1 == n_seq ? A : 0);
+            AVX_PARALLEL_FOR_IF(TA * heads >= 4096)
+            for (int64_t t = 0; t < TA; ++t) {
+                const int64_t m = bos + t;
+                const int64_t pm = t < T ? ldi(&pos, offlin(&pos, m))
+                                         : ldi(&pos, offlin(&pos, bos + T - 1)) + 1 + (t - T);
+                const RadTensor& out = t < T ? ids : *ahead;
+                const int64_t mo = t < T ? (l * M + m) : (l * A + (t - T));
+                int64_t mixed[8];
+                for (int64_t k = 0; k < ngram; ++k) {
+                    int64_t c = map_pad;
+                    if (pm >= k) {
+                        const int64_t tk = at(t, k);
+                        if (tk >= 0 && tk < msize) c = ldi(&map, offlin(&map, tk));
+                    }
+                    mixed[k] = wrap_mul(c, ml[k]);
+                }
+                int64_t mix = mixed[0];
+                for (int64_t g = 1; g < ngram; ++g) {
+                    mix ^= mixed[g];
+                    for (int64_t j = 0; j < per; ++j) {
+                        const int64_t h = (g - 1) * per + j;
+                        st_int_dt(out.dtype, out.data, mo * out.stride[0] + h * out.stride[1],
+                                  floor_mod(mix, vl[h]) + ol[h]);
+                    }
+                }
+                if (l == 0 && t < T) {
+                    const int64_t t0 = ldi(&tok, offlin(&tok, m));
+                    st_int_dt(mask.dtype, mask.data, offlin(&mask, m),
+                              t0 != pad && t0 != image && t0 != video ? 1 : 0);
+                }
+            }
+        }
+    }
+    if (!advance) return RAD_OK;
+    for (int64_t s = 0; s < n_seq; ++s) {
+        const int64_t bos = cuv(&cu, s), T = cuv(&cu, s + 1) - bos;
+        if (T <= 0) continue;
+        const int64_t slot = sidx ? ldi(sidx, offlin(sidx, s)) : s;
+        if (slot < 0) continue;
+        const int64_t o = nacc ? ldi(nacc, offlin(nacc, s)) - 1 : 0;
+        const int64_t sb = rowoff(&st, slot, W);
+        int64_t prev[8];
+        for (int64_t i = 0; i < ctx; ++i) prev[i] = ld_int_dt(st.dtype, st.data, sb + o + i);
+        if (nacc) {
+            for (int64_t i = 0; i + 1 < ctx; ++i) st_int_dt(st.dtype, st.data, sb + i, prev[i + 1]);
+            for (int64_t t = 0; t < T; ++t)
+                st_int_dt(st.dtype, st.data, sb + ctx - 1 + t, ldi(&tok, offlin(&tok, bos + t)));
+        } else {
+            for (int64_t i = 0; i < ctx; ++i) {
+                const int64_t src = T - ctx + i;
+                st_int_dt(st.dtype, st.data, sb + i,
+                          src >= 0 ? ldi(&tok, offlin(&tok, bos + src)) : prev[src + ctx]);
+            }
+        }
+    }
+    return RAD_OK;
+}
+
+AVX_KERNEL(engram_gate_ihc_attn) {
+    if (!a || a->n_t < 13) return RAD_E_INVAL;
+    auto opd = [&](int i) -> const RadTensor* { return i < a->n_t ? rad_arg_in(a, i) : nullptr; };
+    const RadTensor *key = opd(0), *val = opd(1), *mask = opd(2), *wk = opd(3), *wq = opd(4),
+                    *wv = opd(5), *wb = opd(6), *h = opd(7), *fn = opd(8), *sc = opd(9),
+                    *bs = opd(10), *wn = opd(11), *xn = opd(12), *post = opd(13), *X = opd(14),
+                    *xq = opd(15), *xs = opd(16);
+    if (!key || !val || !mask || !wk || !wq || !wv || !wb || !h || !fn || !sc || !bs || !wn || !xn)
+        return RAD_E_INVAL;
+    const int64_t n = p_int(a, "n", 0), hc = p_int(a, "hc", 0), rows = p_int(a, "rows", 0);
+    if (n < 1 || hc < 1 || h->rank != 2 || h->shape[0] < 1) return RAD_E_SHAPE;
+    const int64_t M = h->shape[0];
+    if (rows != hc && rows != 2 * hc) return RAD_E_SHAPE;
+    const bool has_post = rows == 2 * hc;
+    if (has_post && !post) return RAD_E_INVAL;
+    if (!has_post && post) return RAD_E_SHAPE;
+    if ((xq != nullptr) != (xs != nullptr)) return RAD_E_INVAL;
+    if (xq && (n % 128 != 0 || p_int(a, "group", 128) != 128)) return RAD_E_SHAPE;
+    const RadParam *eg_eps_p = p_find(a, "engram_eps"), *eps_p = p_find(a, "eps"),
+                   *hc_eps_p = p_find(a, "hc_eps"), *ieps_p = p_find(a, "ihc_eps");
+    if (!eg_eps_p || !eps_p || !hc_eps_p) return RAD_E_INVAL;
+    if (has_post && !p_find(a, "post_mag")) return RAD_E_INVAL;
+    auto fval = [&](const RadParam* p, const char* k) -> double {
+        return p->kind == RAD_P_F64 ? p->dval : (double)p_f32(a, k, 0.0f);
+    };
+    const double eg_eps = fval(eg_eps_p, "engram_eps");
+    const double eps = fval(eps_p, "eps");
+    const double ihc_eps = ieps_p ? fval(ieps_p, "ihc_eps") : eps;
+    const double hc_eps = fval(hc_eps_p, "hc_eps");
+    const size_t es = h->dtype == RAD_F32 ? 4 : 2;
+    std::vector<unsigned char> tx;
+    RadTensor xt{};
+    if (!X) {
+        tx.assign((size_t)(M * n) * es, 0);
+        xt.data = tx.data();
+        xt.dtype = h->dtype;
+        xt.rank = 2;
+        xt.shape[0] = M;
+        xt.shape[1] = n;
+        xt.stride[0] = n;
+        xt.stride[1] = 1;
+        X = &xt;
+    }
+    RadParam pm[8]{};
+    auto P = [&](int k, const char* kstr, long long v) {
+        pm[k] = RadParam{}; pm[k].key = kstr; pm[k].kind = RAD_P_INT; pm[k].ival = v;
+    };
+    auto PF = [&](int k, const char* kstr, double v) {
+        pm[k] = RadParam{}; pm[k].key = kstr; pm[k].kind = RAD_P_F64; pm[k].dval = v;
+    };
+    auto run = [&](int (*fnp)(const RadArgs*, RadStream), std::initializer_list<const RadTensor*> ts,
+                   int np) {
+        RadTensor tv[8]{};
+        int k = 0;
+        for (const RadTensor* t : ts) tv[k++] = t ? *t : RadTensor{};
+        RadArgs sa{};
+        sa.t = tv;
+        sa.n_t = k;
+        sa.p = pm;
+        sa.n_p = np;
+        sa.world_size = 1;
+        return fnp(&sa, stream);
+    };
+    int rc;
+    P(0, "M", M);
+    P(1, "n", n);
+    P(2, "hc", hc);
+    PF(3, "eps", eg_eps);
+    if ((rc = run(AVX_FN(avx_engram_gate), { key, val, mask, wk, wq, wv, wb, h }, 4)) != RAD_OK)
+        return rc;
+    P(3, "rows", rows);
+    PF(4, "eps", ihc_eps);
+    PF(5, "hc_eps", hc_eps);
+    int np = 6;
+    if (has_post) {
+        PF(6, "post_mag", fval(p_find(a, "post_mag"), "post_mag"));
+        np = 7;
+    }
+    if ((rc = run(AVX_FN(avx_ihc_pre), { h, fn, sc, bs, X, has_post ? post : nullptr }, np)) != RAD_OK)
+        return rc;
+    P(0, "M", M);
+    P(1, "n", n);
+    PF(2, "eps", eps);
+    if ((rc = run(AVX_FN(avx_rmsnorm), { X, wn, xn }, 3)) != RAD_OK) return rc;
+    if (!xq) return RAD_OK;
+    P(2, "group", 128);
+    pm[3] = RadParam{}; pm[3].key = "dtype"; pm[3].kind = RAD_P_STR;
+    pm[3].sval = p_str(a, "dtype", "bf16");
+    return run(AVX_FN(avx_had_quant_act_i8g), { xn, xq, xs }, 4);
+}
+
 /* ================================================================== DFly2 */
 
 /* dfly_sel: libref/ref_dfly.cpp's draft table, the same rule and the same failure rows. A row gets

@@ -561,6 +561,30 @@ extern "C" int r4d_shape_engram_ids(const RadParam* p, int n_p, int operand, Rad
         opd((uint32_t)RAD_I32, M), opd_none() };
     R4D_PICK(l);
 }
+extern "C" int r4d_shape_engram_ids_multi(const RadParam* p, int n_p, int operand,
+                                          RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), heads = pi(p, n_p, "heads"), ngram = pi(p, n_p, "ngram"),
+                  msize = pi(p, n_p, "map_size"), n_layers = pi(p, n_p, "n_layers");
+    if (ngram < 2 || ngram > 8 || heads < 1 || heads % (ngram - 1) || msize < 1 || n_layers < 1)
+        return RAD_E_UNSUPPORTED;
+    long long nlm = 0;
+    if (!r4d_mul_ok(n_layers, M, &nlm)) return RAD_E_UNSUPPORTED;
+    const int64_t ctx = ngram - 1, depth = ctx - 1 + M;
+    auto idx64_2d = [](int64_t n0, int64_t n1, int64_t max, int64_t konst) {
+        RadOpdDesc d = opd((uint32_t)RAD_I64, n0, n1);
+        d.fill = RAD_FILL_INDEX;
+        d.idx_max = max;
+        d.idx_const = konst;
+        return d;
+    };
+    const RadOpdDesc l[] = { opd_idx(M, 0, msize), opd_idx(1, depth, msize),
+        opd_idx(2, 0, M, -1, RAD_OPD_F_IDX_CU), opd_idx(M, 0, 0, 1 << 20),
+        opd_idx(n_layers, msize, 1000), idx64_2d(n_layers, ngram, 0, 1000003),
+        idx64_2d(n_layers, heads, 0, 997), idx64_2d(n_layers, heads, 0, -1),
+        opd_idx(1, 0, 0, M), opd_none(), opd((uint32_t)RAD_I32, nlm, heads),
+        opd((uint32_t)RAD_I32, M), opd_none() };
+    R4D_PICK(l);
+}
 extern "C" int r4d_shape_engram_norm(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), H = pi(p, n_p, "heads"), n = pi(p, n_p, "n");
     long long hn = 0;
@@ -576,6 +600,26 @@ extern "C" int r4d_shape_engram_gate(const RadParam* p, int n_p, int operand, Ra
     const uint32_t D = dt_act(p, n_p, "dtype");
     const RadOpdDesc l[] = { opd(D, M, hcn), opd(D, M, n), opd_idx(M, 0, 0, 1), opd(D, hcn),
         opd(D, hcn), opd(D, n), opd(D, hcn), opd(D, M, hcn) };
+    R4D_PICK(l);
+}
+extern "C" int r4d_shape_engram_gate_ihc_attn(const RadParam* p, int n_p, int operand,
+                                              RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc"),
+                  rows = pi(p, n_p, "rows"), group = pi(p, n_p, "group", 0);
+    if (M <= 0 || n <= 0 || hc < 1 || (rows != hc && rows != 2 * hc)) return RAD_E_UNSUPPORTED;
+    if (group != 0 && (group != R4D_FP8_BLOCK || (n % R4D_FP8_BLOCK) != 0))
+        return RAD_E_UNSUPPORTED;
+    long long hcn = 0;
+    if (!r4d_mul_ok(hc, n, &hcn)) return RAD_E_UNSUPPORTED;
+    const bool post = rows == 2 * hc;
+    const bool codes = group == R4D_FP8_BLOCK;
+    const uint32_t D = dt_act(p, n_p, "dtype"), F = (uint32_t)RAD_F32;
+    const RadOpdDesc l[] = { opd(D, M, hcn), opd(D, M, n), opd_idx(M, 0, 0, 1), opd(D, hcn),
+        opd(D, hcn), opd(D, n), opd(D, hcn), opd(D, M, hcn), opd(F, rows, hcn),
+        opd(F, post ? 2 : 1), opd(F, rows), opd(F, n), opd(D, M, n),
+        post ? opd(F, M, hc) : opd_none(), opd(D, M, n),
+        codes ? opd((uint32_t)RAD_I8, M, n) : opd_none(),
+        codes ? opd(F, M, n / R4D_FP8_BLOCK) : opd_none() };
     R4D_PICK(l);
 }
 

@@ -748,6 +748,17 @@ static const RadOperandSpec oEngramIds[] = {
     {"num_accepted", RAD_OPD_IN, 1}, {"cache_idx", RAD_OPD_IN, 1}, {"ids", RAD_OPD_OUT, 0},
     {"mask", RAD_OPD_OUT, 0}, {"ahead_ids", RAD_OPD_OUT, 1},
 };
+static const RadParamSpec pEngramIdsMulti[] = {
+    P_INT("M"), P_INT("heads"), P_INT("ngram"), P_INT("pad"), P_INT("map_size"),
+    P_INT("n_layers"), P_INTO("image"), P_INTO("video"), P_INTO("advance"),
+};
+static const RadOperandSpec oEngramIdsMulti[] = {
+    {"tok", RAD_OPD_IN, 0}, {"state", RAD_OPD_INOUT, 0}, {"cu", RAD_OPD_IN, 0},
+    {"pos", RAD_OPD_IN, 0}, {"token_map", RAD_OPD_WTAB, 0}, {"mult", RAD_OPD_WTAB, 0},
+    {"vocab_sizes", RAD_OPD_WTAB, 0}, {"offsets", RAD_OPD_WTAB, 0},
+    {"num_accepted", RAD_OPD_IN, 1}, {"cache_idx", RAD_OPD_IN, 1}, {"ids", RAD_OPD_OUT, 0},
+    {"mask", RAD_OPD_OUT, 0}, {"ahead_ids", RAD_OPD_OUT, 1},
+};
 static const RadParamSpec pEngramNorm[] = {
     P_INT("M"), P_INT("heads"), P_INT("n"), P_F64("eps"), P_STR("dtype"),
 };
@@ -761,6 +772,18 @@ static const RadOperandSpec oEngramGate[] = {
     {"key", RAD_OPD_IN, 0}, {"val", RAD_OPD_IN, 0}, {"mask", RAD_OPD_IN, 0},
     {"w_key", RAD_OPD_WEIGHT, 0}, {"w_query", RAD_OPD_WEIGHT, 0}, {"w_val", RAD_OPD_WEIGHT, 0},
     {"w_branch", RAD_OPD_WEIGHT, 0}, {"h", RAD_OPD_INOUT, 0},
+};
+static const RadParamSpec pEngramGateIhcAttn[] = {
+    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("rows"), P_F64("engram_eps"), P_F64("eps"),
+    P_F64O("ihc_eps"), P_F64("hc_eps"), P_F64O("post_mag"), P_STR("dtype"), P_INTO("group"),
+};
+static const RadOperandSpec oEngramGateIhcAttn[] = {
+    {"key", RAD_OPD_IN, 0}, {"val", RAD_OPD_IN, 0}, {"mask", RAD_OPD_IN, 0},
+    {"w_key", RAD_OPD_WEIGHT, 0}, {"w_query", RAD_OPD_WEIGHT, 0}, {"w_val", RAD_OPD_WEIGHT, 0},
+    {"w_branch", RAD_OPD_WEIGHT, 0}, {"h", RAD_OPD_INOUT, 0},
+    {"fn", RAD_OPD_WEIGHT, 0}, {"scale", RAD_OPD_WEIGHT, 0}, {"base", RAD_OPD_WEIGHT, 0},
+    {"w_next", RAD_OPD_WEIGHT, 0}, {"xn", RAD_OPD_OUT, 0}, {"post", RAD_OPD_OUT, 1},
+    {"x", RAD_OPD_OUT, 1}, {"xq", RAD_OPD_OUT, 1}, {"xs", RAD_OPD_OUT, 1},
 };
 static const RadParamSpec pKdaUpdate[] = {
     P_INT("M"), P_INT("heads"), P_INT("head_k"), P_INT("head_v"), P_F64("lower_bound"),
@@ -4059,6 +4082,11 @@ static const RadOpSchema kSchemas[] = {
            "continuing its last), and their ids land in `ahead_ids` (a read-ahead hint); the window written "
            "back is the step's own. `advance` 0 (default 1) reads the window and leaves it as it was, so "
            "layers sharing one history hash the window a step opened with."),
+    SCHEMA("engram_ids_multi", pEngramIdsMulti, oEngramIdsMulti,
+           "Coalesced engram_ids across `n_layers` Engram layers sharing `tok`, `state`, `cu`, `pos`, "
+           "`num_accepted`, and `cache_idx`. `token_map`, `mult`, `vocab_sizes`, and `offsets` are "
+           "RAD_OPD_WTAB tables of `n_layers` entries; `ids` is [n_layers * M, heads] and optional "
+           "`ahead_ids` is [n_layers * A, heads]."),
     SCHEMA("engram_norm", pEngramNorm, oEngramNorm,
            "One rms norm a head over the gathered rows: y[i] = round(gain[i] * x[i] * rsqrt(mean_head(x^2) + "
            "eps)). eps is a parameter: 0.0078125 (HF in bf16) or 1.19e-7."),
@@ -4067,6 +4095,9 @@ static const RadOpSchema kSchemas[] = {
            "stream c, d = (sum kn*qn) n^-0.5 over kn = w_key*key*rsqrt(..), qn = w_query*h_c*rsqrt(..); g = "
            "sigmoid(sign(d) sqrt(max(|d|, 1e-6))); h_c += round(g*main + w_branch[c]*main). Rows with mask 0 "
            "are untouched."),
+    SCHEMA("engram_gate_ihc_attn", pEngramGateIhcAttn, oEngramGateIhcAttn,
+           "engram_gate -> ihc_pre -> rmsnorm [-> had_quant_act_i8g] over a token row in one launch, "
+           "byte-identical to the unfused chain."),
     SCHEMA("kda_update", pKdaUpdate, oKdaUpdate,
            "Bounded per-channel KDA recurrence. verify stores candidate states; prefill commits final state. "
            "Absolute cu offsets, accepted-prefix read slot, optional cold initialization, no output norm."),
@@ -5627,10 +5658,16 @@ static const RadConstraint cDflySel[] = { C_GE("M", 1), C_GE("blocks_in", 1), C_
                                           C_GE("ratio", 1), C_GE("seqs", 1) };
 static const RadConstraint cEngramIds[] = { C_GE("M", 1), C_GE("ngram", 2), C_LE("ngram", 8),
                                             C_GE("heads", 1) };
+static const RadConstraint cEngramIdsMulti[] = { C_GE("M", 1), C_GE("ngram", 2), C_LE("ngram", 8),
+                                                 C_GE("heads", 1), C_GE("n_layers", 1) };
 static const RadConstraint cEngramNorm[] = { C_GE("M", 1), C_GE("heads", 1), C_GE("n", 1),
                                              C_IN("dtype", "bf16") };
 static const RadConstraint cEngramGate[] = { C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1),
                                              C_LE("hc", 8), C_IN("dtype", "bf16") };
+static const RadConstraint cEngramGateIhcAttn[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("n", 8), C_LE("n", 16384), C_DIV("n", 8),
+    C_GE("hc", 2), C_LE("hc", 8), C_GE("rows", 2), C_LE("rows", 16), C_IN("dtype", "bf16")
+};
 static const RadConstraint cDsaPool[] = { C_GE("M", 1), C_EQ("n", 128), C_EQ("ratio", 4),
                                           C_IN("dtype", "bf16") };
 static const RadConstraint cDsaQuery[] = { C_GE("M", 1), C_LE("M", 2147483644), C_EQ("n", 128),
@@ -8161,6 +8198,13 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cEngramIds), NOTUNE,
   nullptr, nullptr, r4d_rad_engram_ids, nullptr, nullptr, nullptr,
   r4d_shape_engram_ids },
+{ "engram_ids_multi_i32", "engram_ids_multi", "vocab",
+  "Engram's hash ids across n_layers tables in one launch, one thread a (layer, row, head)",
+  "n_layers >= 1, ngram 2..8, heads a multiple of ngram-1; ids i32 or i64",
+  "i32 tokens, positions, state and mask; WTAB tables (or stacked) of map, mult, vocab_sizes, offsets",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cEngramIdsMulti), NOTUNE,
+  nullptr, nullptr, r4d_rad_engram_ids_multi, nullptr, nullptr, nullptr,
+  r4d_shape_engram_ids_multi },
 { "engram_norm_bf16", "engram_norm", "norm", "one rms norm a head of the gathered rows, one wave a head",
   "any heads and n", "bf16",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cEngramNorm), NOTUNE,
@@ -8171,6 +8215,13 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cEngramGate), NOTUNE,
   nullptr, nullptr, r4d_rad_engram_gate, nullptr, nullptr, nullptr,
   r4d_shape_engram_gate },
+{ "engram_gate_ihc_attn_bf16", "engram_gate_ihc_attn", "norm",
+  "engram_gate, ihc_pre, rmsnorm and optional had_quant_act_i8g in one 512-thread launch",
+  "hc 2..8, n 8..16384 a multiple of 8 (n % 128 == 0 when xq/xs passed), 16-byte aligned rows, fn, w_next",
+  "bf16 activations, f32 or bf16 Engram gains, f32 iHC/norm weights, i32 mask, optional i8 xq / f32 xs",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cEngramGateIhcAttn), NOTUNE,
+  nullptr, nullptr, r4d_rad_engram_gate_ihc_attn, nullptr, nullptr, nullptr,
+  r4d_shape_engram_gate_ihc_attn, nullptr, r4d_fuse_engram_gate_ihc_attn },
 
 /* ---------------------------------------------------------------- the gated residual --------
  * r4d_hc_bf16.hip. Three rows; the read is two launches behind one entry point, because `x`
@@ -10313,7 +10364,8 @@ extern "C" int rad_kernel_chain(int i) {
         "idx_score_bf16",
         "gemm_nt_f32_bf16", "router_sigmoid_topk_f32", "router_sigmoid_topk_scatter_f32",
         "moe_scatter_i32", "moe_scatter_inv_i32", "swiglu_clamped_bf16",
-        "engram_ids_i32", "engram_norm_bf16", "engram_gate_bf16", "embed_lookup_q_bf16",
+        "engram_ids_i32", "engram_ids_multi_i32", "engram_norm_bf16", "engram_gate_bf16",
+        "engram_gate_ihc_attn_bf16", "embed_lookup_q_bf16",
         "quant_act_fp8_grp", "dequant_fp8_bf16", "logits_gemm_bf16", "logits_gemm_bf16_cols",
         "dfly_sel_i32", "gemm_bf16_nt_bias_tiled", "mla_row_norm_rope_store_bf16",
         /* ...and the small rows of DFly2's draft pass (a launch-bound pass: 33 % idle): its index

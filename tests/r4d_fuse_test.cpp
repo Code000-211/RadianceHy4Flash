@@ -389,4 +389,98 @@ TEST(qsa_norm_work_pool_tail_shapes_cover_bf16_and_fp8) {
     CHECK_EQ(d[kKeyGain].dtype, (uint32_t)RAD_F32);
 }
 
+TEST(engram_ids_multi_describes_the_stacked_wtab_and_outputs) {
+    const RadParam p[] = { Pd("M", 6), P("heads", 8), P("ngram", 3), P("pad", 2),
+                           P("map_size", 300), P("n_layers", 4) };
+    RadOpdDesc d[13];
+    for (int i = 0; i < 13; ++i)
+        REQUIRE_EQ(r4d_shape_engram_ids_multi(p, 6, i, &d[i]), RAD_OK);
+    CHECK_EQ(d[4].rank, 2u);   /* token_map [n_layers, map_size] */
+    CHECK_EQ(d[4].shape[0], 4);
+    CHECK_EQ(d[4].shape[1], 300);
+    CHECK_EQ(d[5].rank, 2u);   /* mult [n_layers, ngram] */
+    CHECK_EQ(d[5].dtype, (uint32_t)RAD_I64);
+    CHECK_EQ(d[5].shape[0], 4);
+    CHECK_EQ(d[5].shape[1], 3);
+    CHECK_EQ(d[6].shape[0], 4);
+    CHECK_EQ(d[6].shape[1], 8);
+    CHECK_EQ(d[7].shape[0], 4);
+    CHECK_EQ(d[7].shape[1], 8);
+    CHECK_EQ(d[10].rank, 2u);  /* ids [n_layers * M, heads] */
+    CHECK_EQ(d[10].shape[0], 24);
+    CHECK_EQ(d[10].shape[1], 8);
+    CHECK_EQ(d[11].rank, 1u);  /* mask [M] */
+    CHECK_EQ(d[11].shape[0], 6);
+    CHECK((d[12].flags & RAD_OPD_F_ABSENT) != 0);
+}
+
+TEST(engram_gate_ihc_attn_chain_with_and_without_post_x_and_codes) {
+    enum {
+        kKey = 0, kVal, kMask, kWk, kWq, kWv, kWb, kH, kFn, kSc, kBs, kWn, kXn, kPost, kX, kXq,
+        kXs, kNEgOpd
+    };
+    const uint64_t all = (1ull << kNEgOpd) - 1;
+    auto run_chain = [&](const RadParam* p, int np, uint64_t pres, RadFuseStep* out, int cap) {
+        int n = 0;
+        for (int i = 0;; ++i) {
+            RadFuseStep s = {};
+            if (r4d_fuse_engram_gate_ihc_attn(p, np, pres, i, &s) != RAD_OK) return n;
+            if (n >= cap) return -1;
+            out[n++] = s;
+        }
+    };
+    /* Full chain with post, stored x, and G-3b xq/xs + optional ihc_eps omitted (defaults to eps). */
+    const RadParam p_post[] = { Pd("M", 4), P("n", 256), P("hc", 4), P("rows", 8),
+                                Pf("engram_eps", 1.19e-7), Pf("eps", 1e-6), Pf("hc_eps", 1e-6),
+                                Pf("post_mag", 2.0), Ps("dtype", "bf16"), P("group", 128) };
+    RadFuseStep s[6];
+    CHECK_EQ(run_chain(p_post, 10, all, s, 6), 4);
+    CHECK_EQ(std::string(s[0].op), std::string("engram_gate"));
+    CHECK_EQ(find(s[0], "eps")->dval, 1.19e-7);
+    CHECK_EQ(std::string(s[1].op), std::string("ihc_pre"));
+    CHECK_EQ(find(s[1], "eps")->dval, 1e-6);  /* defaulted to eps */
+    CHECK_EQ((int)s[1].from[4], (int)kX);
+    CHECK_EQ((int)s[1].from[5], (int)kPost);
+    CHECK_EQ(std::string(s[2].op), std::string("rmsnorm"));
+    CHECK_EQ((int)s[2].from[0], (int)kX);
+    CHECK_EQ((int)s[2].from[2], (int)kXn);
+    CHECK_EQ(std::string(s[3].op), std::string("had_quant_act_i8g"));
+    CHECK_EQ((int)s[3].from[0], (int)kXn);
+    CHECK_EQ((int)s[3].from[1], (int)kXq);
+    CHECK_EQ((int)s[3].from[2], (int)kXs);
+
+    /* Without x (uses TMP(0)) and without xq/xs (3 steps) with explicit ihc_eps != eps. */
+    const RadParam p_nox[] = { Pd("M", 4), P("n", 256), P("hc", 4), P("rows", 8),
+                               Pf("engram_eps", 0.0078125), Pf("eps", 1e-6), Pf("ihc_eps", 1e-5),
+                               Pf("hc_eps", 1e-6), Pf("post_mag", 2.0), Ps("dtype", "bf16") };
+    const uint64_t pres_nox = all & ~((1ull << kX) | (1ull << kXq) | (1ull << kXs));
+    CHECK_EQ(run_chain(p_nox, 10, pres_nox, s, 6), 3);
+    CHECK_EQ((int)s[1].from[4], (int)RAD_FUSE_TMP(0));
+    CHECK_EQ((int)s[2].from[0], (int)RAD_FUSE_TMP(0));
+    CHECK_EQ(find(s[1], "eps")->dval, 1e-5);
+
+    /* Without post (rows == hc). */
+    const RadParam p_nopost[] = { Pd("M", 2), P("n", 128), P("hc", 4), P("rows", 4),
+                                  Pf("engram_eps", 1e-7), Pf("eps", 1e-6), Pf("hc_eps", 1e-6),
+                                  Ps("dtype", "bf16") };
+    const uint64_t pres_nopost = pres_nox & ~(1ull << kPost);
+    CHECK_EQ(run_chain(p_nopost, 8, pres_nopost, s, 6), 3);
+    CHECK_EQ((int)s[1].from[5], (int)RAD_FUSE_NONE);
+
+    /* Error: post missing when rows == 2 * hc, or only one of xq/xs present. */
+    RadFuseStep bad = {};
+    CHECK_EQ(r4d_fuse_engram_gate_ihc_attn(p_post, 10, all & ~(1ull << kPost), 0, &bad),
+             RAD_E_UNSUPPORTED);
+    CHECK_EQ(r4d_fuse_engram_gate_ihc_attn(p_post, 10, all & ~(1ull << kXq), 0, &bad),
+             RAD_E_UNSUPPORTED);
+
+    /* Shapes check */
+    RadOpdDesc d[kNEgOpd];
+    for (int i = 0; i < kNEgOpd; ++i)
+        REQUIRE_EQ(r4d_shape_engram_gate_ihc_attn(p_post, 10, i, &d[i]), RAD_OK);
+    CHECK_EQ(d[kPost].rank, 2u);
+    CHECK_EQ(d[kXq].dtype, (uint32_t)RAD_I8);
+    CHECK_EQ(d[kXs].shape[1], 2);
+}
+
 RAD_TEST_MAIN()

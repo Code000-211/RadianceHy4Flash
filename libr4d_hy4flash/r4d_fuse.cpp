@@ -984,3 +984,63 @@ extern "C" int r4d_fuse_ar_rmsnorm_ihc_junction(const RadParam* p, int n_p, uint
                                                 int step, RadFuseStep* out) {
     return fuse_ihc_junction(p, n_p, present, step, out, true);
 }
+
+/* ==========================================================================================
+ * engram_gate_ihc_attn -- engram_gate -> ihc_pre -> rmsnorm [-> had_quant_act_i8g].
+ * (kernel: libr4d_hy4flash/r4d_engram_bf16.hip)
+ *
+ * Operands: [0] key  [1] val  [2] mask  [3] w_key  [4] w_query  [5] w_val  [6] w_branch
+ *           [7] h (inout)  [8] fn  [9] scale  [10] base  [11] w_next  [12] xn
+ *           [13] post?  [14] x?  [15] xq?  [16] xs?
+ */
+extern "C" int r4d_fuse_engram_gate_ihc_attn(const RadParam* p, int n_p, uint64_t present, int step,
+                                             RadFuseStep* out) {
+    if (!out) return RAD_E_INVAL;
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc"),
+                  rows = pi(p, n_p, "rows");
+    if (M <= 0 || n <= 0 || hc <= 0 || (rows != hc && rows != 2 * hc)) return RAD_E_UNSUPPORTED;
+    const bool post = rows == 2 * hc;
+    if (post && !RAD_FUSE_HAS(present, 13)) return RAD_E_UNSUPPORTED;
+    if (!post && RAD_FUSE_HAS(present, 13)) return RAD_E_UNSUPPORTED;
+    if (RAD_FUSE_HAS(present, 15) != RAD_FUSE_HAS(present, 16)) return RAD_E_UNSUPPORTED;
+    const RadParam* eg_eps = rad_param_find(p, n_p, "engram_eps");
+    const RadParam* eps = rad_param_find(p, n_p, "eps");
+    const RadParam* ie = rad_param_find(p, n_p, "ihc_eps");
+    const RadParam* he = rad_param_find(p, n_p, "hc_eps");
+    if (!eg_eps || !eps || !he) return RAD_E_UNSUPPORTED;
+    if (post && !rad_param_find(p, n_p, "post_mag")) return RAD_E_UNSUPPORTED;
+    const bool codes = RAD_FUSE_HAS(present, 15) && RAD_FUSE_HAS(present, 16);
+    if (codes && ((n % R4D_FP8_BLOCK) != 0 || pi(p, n_p, "group", R4D_FP8_BLOCK) != R4D_FP8_BLOCK))
+        return RAD_E_UNSUPPORTED;
+    const int x = RAD_FUSE_HAS(present, 14) ? 14 : RAD_FUSE_TMP(0);
+    switch (step) {
+    case 0: {
+        Step s(out, "engram_gate");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "hc")
+         .pf64("eps", eg_eps->dval).mirror(p, n_p, "dtype");
+        return s.wire({ 0, 1, 2, 3, 4, 5, 6, 7 });
+    }
+    case 1: {
+        Step s(out, "ihc_pre");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "hc").mirror(p, n_p, "rows")
+         .pf64("eps", ie ? ie->dval : eps->dval).mirror(p, n_p, "hc_eps");
+        if (post) s.mirror(p, n_p, "post_mag");
+        s.mirror(p, n_p, "dtype");
+        return s.wire({ 7, 8, 9, 10, x, post ? 13 : RAD_FUSE_NONE });
+    }
+    case 2: {
+        Step s(out, "rmsnorm");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "eps").mirror(p, n_p, "dtype");
+        return s.wire({ x, 11, 12 });
+    }
+    case 3: {
+        if (!codes) return RAD_E_NOTFOUND;
+        Step s(out, "had_quant_act_i8g");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").pint("group", R4D_FP8_BLOCK)
+         .mirror(p, n_p, "dtype");
+        return s.wire({ 12, 15, 16 });
+    }
+    default:
+        return RAD_E_NOTFOUND;
+    }
+}

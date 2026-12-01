@@ -1423,6 +1423,32 @@ int ref_engram_ids_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     return o.finish("engram_ids", operand, out);
 }
 
+int ref_engram_ids_multi_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), heads = gi(p, n_p, "heads", 0),
+                  ngram = gi(p, n_p, "ngram", 0), msize = gi(p, n_p, "map_size", 0),
+                  n_layers = gi(p, n_p, "n_layers", 0);
+    const int64_t ctx = ngram > 0 ? ngram - 1 : 0;
+    if (M < 1 || heads < 1 || ngram < 2 || ngram > 8 || heads % (ngram - 1) || msize < 1 ||
+        n_layers < 1)
+        return RAD_E_UNSUPPORTED;
+    const int64_t S = 1, depth = ctx - 1 + M;
+    Opd o;
+    o.t_idx({ M }, msize, -1, 0);                                    /* tok */
+    o.t_idx({ S, depth }, msize, -1, 0);                             /* state, INOUT */
+    o.t_idx({ S + 1 }, M, -1, (uint32_t)RAD_OPD_F_IDX_CU);           /* cu */
+    o.t_idx({ M }, 0, 1 << 20, 0);                                   /* pos */
+    o.t_idx({ n_layers, msize }, 1000, -1, 0);                       /* token_map (WTAB stacked) */
+    o.t_idx_dt((uint32_t)RAD_I64, { n_layers, ngram }, 0, 1000003, 0); /* mult (WTAB stacked) */
+    o.t_idx_dt((uint32_t)RAD_I64, { n_layers, heads }, 0, 997, 0);   /* vocab_sizes (WTAB stacked) */
+    o.t_idx_dt((uint32_t)RAD_I64, { n_layers, heads }, 0, -1, 0);    /* offsets (WTAB stacked) */
+    o.t_idx({ S }, 0, M, 0);                                         /* num_accepted */
+    o.skip();                                                        /* cache_idx */
+    o.t((uint32_t)RAD_I32, { n_layers * M, heads });                 /* ids */
+    o.t((uint32_t)RAD_I32, { M });                                   /* mask */
+    o.skip();                                                        /* ahead_ids */
+    return o.finish("engram_ids_multi", operand, out);
+}
+
 int ref_engram_norm_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = gi(p, n_p, "M", 0), H = gi(p, n_p, "heads", 0), n = gi(p, n_p, "n", 0);
@@ -1448,6 +1474,40 @@ int ref_engram_gate_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     o.t(D, { hc * n });                               /* w_branch */
     o.t(D, { M, hc * n });                            /* h, INOUT */
     return o.finish("engram_gate", operand, out);
+}
+
+int ref_engram_gate_ihc_attn_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p), F = (uint32_t)RAD_F32;
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0),
+                  rows = gi(p, n_p, "rows", 0), group = gi(p, n_p, "group", 0);
+    if (M < 1 || n < 1 || hc < 1 || (rows != hc && rows != 2 * hc)) return RAD_E_UNSUPPORTED;
+    if (group != 0 && (group != 128 || (n % 128) != 0)) return RAD_E_UNSUPPORTED;
+    const bool post = rows == 2 * hc;
+    const bool codes = group == 128;
+    Opd o;
+    o.t(D, { M, hc * n });                            /* key */
+    o.t(D, { M, n });                                 /* val */
+    o.t_idx({ M }, 0, 1, 0);                          /* mask */
+    o.t(D, { hc * n });                               /* w_key */
+    o.t(D, { hc * n });                               /* w_query */
+    o.t(D, { n });                                    /* w_val */
+    o.t(D, { hc * n });                               /* w_branch */
+    o.t(D, { M, hc * n });                            /* h, INOUT */
+    o.t(F, { rows, hc * n });                         /* fn */
+    o.t(F, { post ? 2 : 1 });                         /* scale */
+    o.t(F, { rows });                                 /* base */
+    o.t(F, { n });                                    /* w_next */
+    o.t(D, { M, n });                                 /* xn */
+    if (post) o.t(F, { M, hc }); else o.skip();       /* post */
+    o.t(D, { M, n });                                 /* x */
+    if (codes) {
+        o.t((uint32_t)RAD_I8, { M, n });              /* xq */
+        o.t(F, { M, n / 128 });                       /* xs */
+    } else {
+        o.skip();
+        o.skip();
+    }
+    return o.finish("engram_gate_ihc_attn", operand, out);
 }
 int ref_silu_mul_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);

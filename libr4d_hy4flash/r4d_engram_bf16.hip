@@ -31,6 +31,8 @@
 #include "r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
+#include "r4d_ihc.h"
+#include "r4d_launch.h"
 #include <cmath>
 #include <cstdint>
 
@@ -167,6 +169,90 @@ template <class CH>
 __global__ __launch_bounds__(64) void engram_state_kernel(EngramIds p) {
     if (CH::on) r4d_chain_wait();
     engram_state_body(p);
+    if (CH::on) r4d_chain_done();
+}
+
+__device__ __forceinline__ const uint8_t* eg_wtab_at(const void* const* tab, size_t stride0,
+                                                     uint32_t e) {
+    if (stride0 == 0) return (const uint8_t*)tab[e];
+    return (const uint8_t*)tab + (size_t)e * stride0;
+}
+
+struct EngramIdsMulti {
+    const int32_t* tok;
+    const int32_t* state;
+    const int32_t* cu;
+    const int32_t* pos;
+    const void* const* maps;
+    const void* const* mults;
+    const void* const* vszs;
+    const void* const* offs;
+    size_t map_s0, mult_s0, vsz_s0, off_s0;
+    const int32_t* nacc;   // may be null
+    const int32_t* sidx;   // may be null
+    int32_t* ahead;        // may be null: [n_layers * A, heads]
+    int32_t M, A, heads, ngram, pad, msize, image, video, n_seq, W, n_layers;
+    uint64_t sp, ip, ap;
+};
+static_assert(sizeof(EngramIdsMulti) + 2 * sizeof(void*) <= 768, "EngramIdsMulti chain karg limit");
+
+template <bool I64>
+__device__ __forceinline__ void engram_ids_multi_body(EngramIdsMulti p, void* __restrict__ ids_,
+                                                      int32_t* __restrict__ mask) {
+    const int32_t layer = (int32_t)blockIdx.y;
+    if (layer >= p.n_layers) return;
+    const uint64_t g = (uint64_t)blockIdx.x * 256u + threadIdx.x;
+    if (g >= (uint64_t)(p.M + p.A) * (uint64_t)p.heads) return;
+    const int32_t m = (int32_t)(g / (uint32_t)p.heads), head = (int32_t)(g % (uint32_t)p.heads);
+    const bool ah = m >= p.M;
+    const int32_t s = ah ? p.n_seq - 1 : eg_seq_of(p.cu, p.n_seq, m);
+    if (s < 0) return;
+    const int32_t slot = p.sidx ? p.sidx[s] : s;
+    if (slot < 0) return;
+    const int32_t ctx = p.ngram - 1, per = p.heads / ctx;
+    const int32_t o = p.nacc ? p.nacc[s] - 1 : 0;
+    if (o < 0 || o + ctx > p.W) return;
+    const int32_t* __restrict__ map  = (const int32_t*)eg_wtab_at(p.maps,  p.map_s0,  (uint32_t)layer);
+    const int64_t* __restrict__ mult = (const int64_t*)eg_wtab_at(p.mults, p.mult_s0, (uint32_t)layer);
+    const int64_t* __restrict__ vsz  = (const int64_t*)eg_wtab_at(p.vszs,  p.vsz_s0,  (uint32_t)layer);
+    const int64_t* __restrict__ off  = (const int64_t*)eg_wtab_at(p.offs,  p.off_s0,  (uint32_t)layer);
+    const int32_t bos = p.cu[s], t = m - bos;
+    const int32_t* __restrict__ st = p.state + (uint64_t)slot * p.sp + o;
+    const int32_t order = head / per + 1;
+    const int32_t pm = ah ? p.pos[p.M - 1] + 1 + (m - p.M) : p.pos[m];
+    const int64_t map_pad = map[p.pad];
+    int64_t mix = 0;
+    for (int32_t k = 0; k <= order; ++k) {
+        int64_t c = map_pad;
+        if (pm >= k) {
+            const int32_t q = ctx + t - k;
+            const int32_t tk = q < ctx ? st[q] : p.tok[bos + q - ctx];
+            if (tk >= 0 && tk < p.msize) c = map[tk];
+        }
+        const int64_t x = (int64_t)((uint64_t)c * (uint64_t)mult[k]);
+        mix = k == 0 ? x : (mix ^ x);
+    }
+    const int64_t vs = vsz[head];
+    const int64_t id = (vs > 0 ? eg_floor_mod(mix, vs) : 0) + off[head];
+    if (ah) {
+        p.ahead[((uint64_t)layer * (uint64_t)p.A + (uint64_t)(m - p.M)) * p.ap + head] = (int32_t)id;
+        return;
+    }
+    const uint64_t row = (uint64_t)layer * (uint64_t)p.M + (uint64_t)m;
+    if (I64) ((int64_t*)ids_)[row * p.ip + head] = id;
+    else     ((int32_t*)ids_)[row * p.ip + head] = (int32_t)id;
+    if (layer == 0 && head == 0) {
+        const int32_t t0 = p.tok[m];
+        mask[m] = t0 != p.pad && t0 != p.image && t0 != p.video ? 1 : 0;
+    }
+}
+
+template <bool I64, class CH>
+__global__ __launch_bounds__(256) void engram_ids_multi_kernel(EngramIdsMulti p,
+                                                               void* __restrict__ ids_,
+                                                               int32_t* __restrict__ mask) {
+    if (CH::on) r4d_chain_wait();
+    engram_ids_multi_body<I64>(p, ids_, mask);
     if (CH::on) r4d_chain_done();
 }
 
@@ -379,6 +465,177 @@ __global__ __launch_bounds__(kEgThreads) void engram_gate_kernel(
     if (CH::on) r4d_chain_done();
 }
 
+// F27: engram_gate -> ihc_pre -> rmsnorm [-> had_quant_act_i8g] in one 512-thread workgroup/row.
+// All barriers are executed unconditionally by all 512 threads; waves 0..7 (t < 256) run the
+// engram_gate reductions in exact wave/lane order so the result is bit-identical to the unfused
+// sequence.
+template <typename WT>
+struct EngramGateRow {
+    const uint16_t* key;
+    const uint16_t* val;
+    const int32_t* mask;
+    const WT* wk;
+    const WT* wq;
+    const WT* wv;
+    const WT* wb;
+    uint64_t kp, vp, hp, pp, xnp, xp;
+    float eps, inv_sqrt_n;
+    uint32_t vec_w, pad_ = 0;
+};
+static_assert(sizeof(EngramGateRow<float>) == 7 * 8 + 6 * 8 + 4 * 4, "EngramGateRow padding");
+static_assert(sizeof(EngramGateRow<uint16_t>) == 7 * 8 + 6 * 8 + 4 * 4, "EngramGateRow padding");
+
+template <int HC, bool POST, typename WT>
+__device__ __forceinline__ void engram_gate_ihc_attn_body(EngramGateRow<WT> eg,
+                                                          r4d_ihc::JuncRow jr) {
+    constexpr int K1 = 1 + 2 * HC;
+    constexpr int R = POST ? 2 * HC : HC;
+    R4D_DYN_LDS(uint4, jbuf);
+    __shared__ float part1[kEgWaves][K1];
+    __shared__ float part2[kEgWaves][HC];
+    __shared__ r4d_ihc::JuncLds<HC, POST> L;
+    uint16_t* const ybuf = (uint16_t*)jbuf;
+
+    const uint64_t row = blockIdx.x;
+    const uint32_t t = threadIdx.x, n = jr.n;
+    const bool active = eg.mask[row] != 0;
+
+    if constexpr (POST) jr.post_row += row * eg.pp;
+    jr.hr += row * eg.hp;
+    jr.xnr += row * eg.xnp;
+    if (jr.xr) jr.xr += row * eg.xp;
+    if (jr.cq) { jr.cq += row * jr.cqp; jr.cs += row * jr.csp; }
+
+    const uint16_t* __restrict__ kr = eg.key + row * eg.kp;
+    const uint16_t* __restrict__ vr = eg.val + row * eg.vp;
+    uint16_t* __restrict__ hr = jr.hr;
+
+    if (active && t < kEgThreads) {
+        float s1[K1];
+#pragma unroll
+        for (int k = 0; k < K1; ++k) s1[k] = 0.0f;
+        for (uint32_t i = t; i < n; i += kEgThreads) {
+            const float v = bf16_to_f32(vr[i]);
+            s1[0] += v * v;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                const float kv = bf16_to_f32(kr[(uint32_t)c * n + i]);
+                const float hv = bf16_to_f32(hr[(uint32_t)c * n + i]);
+                s1[1 + 2 * c] += kv * kv;
+                s1[2 + 2 * c] += hv * hv;
+            }
+        }
+        const uint32_t lane = t & 31u, wave = t >> 5;
+#pragma unroll
+        for (int k = 0; k < K1; ++k) {
+            const float s = r4d_xor_sum<32>(s1[k]);
+            if (lane == 0) part1[wave][k] = s;
+        }
+    }
+    __syncthreads();
+
+    if (active && t < kEgThreads) {
+        float ik[HC], iq[HC];
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            float sk = 0.0f, sh = 0.0f;
+            for (int w = 0; w < kEgWaves; ++w) {
+                sk += part1[w][1 + 2 * c];
+                sh += part1[w][2 + 2 * c];
+            }
+            ik[c] = 1.0f / sqrtf(sk / (float)n + eg.eps);
+            iq[c] = 1.0f / sqrtf(sh / (float)n + eg.eps);
+        }
+        float dot[HC];
+#pragma unroll
+        for (int c = 0; c < HC; ++c) dot[c] = 0.0f;
+        for (uint32_t i = t; i < n; i += kEgThreads) {
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                const uint32_t j = (uint32_t)c * n + i;
+                const float kn = eg_w(eg.wk, j) * bf16_to_f32(kr[j]) * ik[c];
+                const float qn = eg_w(eg.wq, j) * bf16_to_f32(hr[j]) * iq[c];
+                dot[c] += kn * qn;
+            }
+        }
+        const uint32_t lane = t & 31u, wave = t >> 5;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            const float s = r4d_xor_sum<32>(dot[c]);
+            if (lane == 0) part2[wave][c] = s;
+        }
+    }
+    __syncthreads();
+
+    float inv_val = 0.0f;
+    float gate[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) gate[c] = 0.0f;
+    if (active) {
+        float s0 = 0.0f;
+        for (int w = 0; w < kEgWaves; ++w) s0 += part1[w][0];
+        inv_val = 1.0f / sqrtf(s0 / (float)n + eg.eps);
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            float ds = 0.0f;
+            for (int w = 0; w < kEgWaves; ++w) ds += part2[w][c];
+            const float d = ds * eg.inv_sqrt_n;
+            const float sgn = d > 0.0f ? 1.0f : (d < 0.0f ? -1.0f : 0.0f);
+            gate[c] = eg_sigmoid(sgn * sqrtf(fmaxf(fabsf(d), 1e-6f)));
+        }
+    }
+
+    float acc[R + 1];
+#pragma unroll
+    for (int k = 0; k <= R; ++k) acc[k] = 0.0f;
+    const uint32_t pieces = (uint32_t)HC * n / 8u;
+    for (uint32_t p = t; p < pieces; p += r4d_ihc::kThreads) {
+        const uint32_t c0 = 8u * p;
+        const uint32_t c = c0 / n, i0 = c0 - c * n;
+        EgV8 hv;
+        hv.v = *(const r4d_u32x4*)(hr + c0);
+        if (active) {
+            EgV8 vv;
+            vv.v = *(const r4d_u32x4*)(vr + i0);
+            float mw[8], bw[8];
+            if (eg.vec_w) {
+                eg_w8(eg.wv, i0, mw);
+                eg_w8(eg.wb, c0, bw);
+            } else {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    mw[e] = eg_w(eg.wv, i0 + (uint32_t)e);
+                    bw[e] = eg_w(eg.wb, c0 + (uint32_t)e);
+                }
+            }
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float mn = __fmul_rn(__fmul_rn(mw[e], bf16_to_f32(vv.h[e])), inv_val);
+                const float upd = bf16_to_f32(f32_to_bf16(
+                    __fadd_rn(__fmul_rn(gate[c], mn), __fmul_rn(bw[e], mn))));
+                hv.h[e] = f32_to_bf16(__fadd_rn(bf16_to_f32(hv.h[e]), upd));
+            }
+            *(r4d_u32x4*)(hr + c0) = hv.v;
+        }
+        float f[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) f[e] = bf16_to_f32(hv.h[e]);
+        r4d_ihc::acc_piece<R, true>(acc, f, 8u, jr.fn, jr.fp, c0);
+    }
+
+    r4d_ihc::finish<HC, POST>(acc, L.part, L.gate, jr.scale, jr.base, jr.post_row,
+                              (uint32_t)HC * n, jr.ieps, jr.heps, jr.pmag);
+    r4d_ihc::junction_tail<HC, POST>(L, ybuf, jr);
+}
+
+template <int HC, bool POST, typename WT, class CH>
+__global__ __launch_bounds__(r4d_ihc::kThreads) void engram_gate_ihc_attn_kernel(
+    EngramGateRow<WT> eg, r4d_ihc::JuncRow jr, uint32_t M) {
+    if (CH::on) r4d_chain_wait();
+    if (blockIdx.x < M) engram_gate_ihc_attn_body<HC, POST, WT>(eg, jr);
+    if (CH::on) r4d_chain_done();
+}
+
 bool eg_bf16(const RadTensor* t) { return t && t->dtype == RAD_BF16; }
 bool eg_f32(const RadTensor* t) { return t && t->dtype == RAD_F32; }
 bool eg_i32(const RadTensor* t) { return t && t->dtype == RAD_I32; }
@@ -474,6 +731,111 @@ extern "C" int r4d_rad_engram_ids(const RadArgs* a, RadStream s) {
               : R4D_EMIT(s, (engram_state_kernel<R4dUnchained>), sg, dim3(64), 0, p);
 }
 
+extern "C" int r4d_rad_engram_ids_multi(const RadArgs* a, RadStream s) {
+    enum { TOK = 0, STATE, CU, POS, MAP, MULT, VSZ, OFF, NACC, SIDX, IDS, MASK, AHEAD };
+    const RadTensor *tok = r4d_opt(a, TOK), *st = r4d_opt(a, STATE), *cu = r4d_opt(a, CU),
+                    *pos = r4d_opt(a, POS), *map = r4d_opt(a, MAP), *mult = r4d_opt(a, MULT),
+                    *vsz = r4d_opt(a, VSZ), *off = r4d_opt(a, OFF), *nacc = r4d_opt(a, NACC),
+                    *sidx = r4d_opt(a, SIDX), *ids = r4d_opt(a, IDS), *mask = r4d_opt(a, MASK),
+                    *ahead = a->n_t > AHEAD ? r4d_opt(a, AHEAD) : nullptr;
+    if (!tok || !st || !cu || !pos || !map || !mult || !vsz || !off || !ids || !mask)
+        return R4D_NO(RAD_E_INVAL);
+    if (!eg_i32(tok) || !eg_i32(st) || !eg_i32(cu) || !eg_i32(pos) || !eg_i32(map) ||
+        !eg_i32(mask) || (nacc && !eg_i32(nacc)) || (sidx && !eg_i32(sidx)) || !eg_i64(mult) ||
+        !eg_i64(vsz) || !eg_i64(off) || (ids->dtype != RAD_I32 && ids->dtype != RAD_I64) ||
+        (ahead && !eg_i32(ahead)))
+        return R4D_NO(RAD_E_DTYPE);
+    const long long heads = r4d_geti_or(a, "heads", 0), ngram = r4d_geti_or(a, "ngram", 0),
+                    pad = r4d_geti_or(a, "pad", -1), msize = r4d_geti_or(a, "map_size", 0),
+                    n_layers = r4d_geti_or(a, "n_layers", 0),
+                    image = r4d_geti_or(a, "image", -1), video = r4d_geti_or(a, "video", -1);
+    if (heads < 1 || ngram < 2 || ngram > 8 || heads % (ngram - 1) || msize < 1 ||
+        msize > INT32_MAX || n_layers < 1 || n_layers > 65535)
+        return R4D_NO(RAD_E_SHAPE);
+    if (pad < 0 || pad >= msize) return R4D_NO(RAD_E_INVAL);
+    const long long ctx = ngram - 1;
+    if (ahead && (ahead->rank != 2 || ahead->shape[0] < n_layers ||
+                  (ahead->shape[0] % n_layers) != 0 || ahead->shape[1] != heads ||
+                  ahead->stride[1] != 1))
+        return R4D_NO(RAD_E_SHAPE);
+    const long long A = ahead ? ahead->shape[0] / n_layers : 0;
+    const long long M = r4d_numel(tok) - A;
+    if (tok->rank < 1 || M < 1 || M > INT32_MAX / 64 || n_layers > INT32_MAX / M ||
+        (A > 0 && (M + A > INT32_MAX / 64 || n_layers > INT32_MAX / A)) ||
+        !r4d_contig(tok) || !r4d_contig(cu) || cu->rank != 1 || cu->shape[0] < 2 ||
+        r4d_numel(pos) < M || r4d_numel(mask) < M ||
+        map->rank != 2 || map->shape[0] < n_layers || map->shape[1] < msize || map->stride[1] != 1 ||
+        mult->rank != 2 || mult->shape[0] < n_layers || mult->shape[1] < ngram || mult->stride[1] != 1 ||
+        vsz->rank != 2 || vsz->shape[0] < n_layers || vsz->shape[1] < heads || vsz->stride[1] != 1 ||
+        off->rank != 2 || off->shape[0] < n_layers || off->shape[1] < heads || off->stride[1] != 1 ||
+        st->rank < 2 || st->rank > 3 || (st->rank == 3 && st->shape[1] != 1) ||
+        st->shape[st->rank - 1] < ctx || st->stride[st->rank - 1] != 1 ||
+        ids->rank != 2 || ids->shape[0] < n_layers * M || ids->shape[1] != heads || ids->stride[1] != 1)
+        return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_contig(pos) || !r4d_contig(mask) || (nacc && !r4d_contig(nacc)) ||
+        (sidx && !r4d_contig(sidx)) ||
+        (map->stride[0] != 0 && map->stride[0] < map->shape[1]) ||
+        (mult->stride[0] != 0 && mult->stride[0] < mult->shape[1]) ||
+        (vsz->stride[0] != 0 && vsz->stride[0] < vsz->shape[1]) ||
+        (off->stride[0] != 0 && off->stride[0] < off->shape[1]))
+        return R4D_NO(RAD_E_STRIDE);
+    EngramIdsMulti p{};
+    p.tok = (const int32_t*)tok->data;
+    p.state = (const int32_t*)st->data;
+    p.cu = (const int32_t*)cu->data;
+    p.pos = (const int32_t*)pos->data;
+    p.maps = (const void* const*)map->data;
+    p.mults = (const void* const*)mult->data;
+    p.vszs = (const void* const*)vsz->data;
+    p.offs = (const void* const*)off->data;
+    p.map_s0 = map->stride[0] == 0 ? 0 : (size_t)map->stride[0] * sizeof(int32_t);
+    p.mult_s0 = mult->stride[0] == 0 ? 0 : (size_t)mult->stride[0] * sizeof(int64_t);
+    p.vsz_s0 = vsz->stride[0] == 0 ? 0 : (size_t)vsz->stride[0] * sizeof(int64_t);
+    p.off_s0 = off->stride[0] == 0 ? 0 : (size_t)off->stride[0] * sizeof(int64_t);
+    p.nacc = nacc ? (const int32_t*)nacc->data : nullptr;
+    p.sidx = sidx ? (const int32_t*)sidx->data : nullptr;
+    p.ahead = A > 0 ? (int32_t*)ahead->data : nullptr;
+    p.M = (int32_t)M;
+    p.A = A > 0 ? (int32_t)A : 0;
+    p.heads = (int32_t)heads;
+    p.ngram = (int32_t)ngram;
+    p.pad = (int32_t)pad;
+    p.msize = (int32_t)msize;
+    p.image = (int32_t)image;
+    p.video = (int32_t)video;
+    p.n_seq = (int32_t)(cu->shape[0] - 1);
+    p.W = (int32_t)st->shape[st->rank - 1];
+    p.n_layers = (int32_t)n_layers;
+    p.sp = (uint64_t)st->stride[0];
+    p.ip = (uint64_t)ids->stride[0];
+    p.ap = A > 0 ? (uint64_t)ahead->stride[0] : 0;
+    const uint32_t blocks = (uint32_t)(((M + A) * heads + 255) / 256);
+    const dim3 grid(blocks, (uint32_t)n_layers);
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+#define R4D_EGIM_K(I_, C_)                                                                       \
+    R4D_EMIT(s, (engram_ids_multi_kernel<I_, C_>), grid, dim3(256), 0, p, ids->data,             \
+             (int32_t*)mask->data)
+    int rc = ch ? (ids->dtype == RAD_I64 ? R4D_EGIM_K(true, r4dchain) : R4D_EGIM_K(false, r4dchain))
+                : (ids->dtype == RAD_I64 ? R4D_EGIM_K(true, R4dUnchained)
+                                         : R4D_EGIM_K(false, R4dUnchained));
+#undef R4D_EGIM_K
+    if (rc != RAD_OK) return rc;
+    if (r4d_geti_or(a, "advance", 1) == 0) return RAD_OK;
+    EngramIds sp{};
+    sp.tok = p.tok;
+    sp.state = p.state;
+    sp.cu = p.cu;
+    sp.nacc = p.nacc;
+    sp.sidx = p.sidx;
+    sp.ngram = p.ngram;
+    sp.n_seq = p.n_seq;
+    sp.W = p.W;
+    sp.sp = p.sp;
+    const dim3 sg((uint32_t)((p.n_seq + 63) / 64));
+    return ch ? R4D_EMIT(s, (engram_state_kernel<r4dchain>), sg, dim3(64), 0, sp)
+              : R4D_EMIT(s, (engram_state_kernel<R4dUnchained>), sg, dim3(64), 0, sp);
+}
+
 extern "C" int r4d_rad_engram_norm(const RadArgs* a, RadStream s) {
     const RadTensor *e = r4d_opt(a, 0), *gain = r4d_opt(a, 1), *y = r4d_opt(a, 2);
     if (!e || !gain || !y) return R4D_NO(RAD_E_INVAL);
@@ -557,4 +919,169 @@ extern "C" int r4d_rad_engram_gate(const RadArgs* a, RadStream s) {
 #undef R4D_EG
 #undef R4D_EGT
 #undef R4D_EGT_K
+}
+
+extern "C" int r4d_rad_engram_gate_ihc_attn(const RadArgs* a, RadStream s) {
+    enum {
+        EG_KEY = 0, EG_VAL, EG_MASK, EG_WK, EG_WQ, EG_WV, EG_WB, EG_H,
+        EG_FN, EG_SC, EG_BS, EG_WN, EG_XN, EG_POST, EG_X, EG_XQ, EG_XS
+    };
+    const RadTensor *key = r4d_opt(a, EG_KEY), *val = r4d_opt(a, EG_VAL),
+                    *mask = r4d_opt(a, EG_MASK), *wk = r4d_opt(a, EG_WK),
+                    *wq = r4d_opt(a, EG_WQ), *wv = r4d_opt(a, EG_WV),
+                    *wb = r4d_opt(a, EG_WB), *h = r4d_opt(a, EG_H),
+                    *fn = r4d_opt(a, EG_FN), *sc = r4d_opt(a, EG_SC),
+                    *bs = r4d_opt(a, EG_BS), *wn = r4d_opt(a, EG_WN),
+                    *xn = r4d_opt(a, EG_XN),
+                    *post = a->n_t > EG_POST ? r4d_opt(a, EG_POST) : nullptr,
+                    *x = a->n_t > EG_X ? r4d_opt(a, EG_X) : nullptr,
+                    *xq = a->n_t > EG_XQ ? r4d_opt(a, EG_XQ) : nullptr,
+                    *xs = a->n_t > EG_XS ? r4d_opt(a, EG_XS) : nullptr;
+    if (!key || !val || !mask || !wk || !wq || !wv || !wb || !h ||
+        !fn || !sc || !bs || !wn || !xn)
+        return R4D_NO(RAD_E_INVAL);
+    const bool wf32 = eg_f32(wk);
+    auto wok = [&](const RadTensor* t) { return wf32 ? eg_f32(t) : eg_bf16(t); };
+    if (!eg_bf16(key) || !eg_bf16(val) || !eg_bf16(h) || !eg_bf16(xn) ||
+        (x && !eg_bf16(x)) || !eg_i32(mask) || !wok(wk) || !wok(wq) || !wok(wv) || !wok(wb) ||
+        !eg_f32(fn) || !eg_f32(sc) || !eg_f32(bs) || !eg_f32(wn) || (post && !eg_f32(post)))
+        return R4D_NO(RAD_E_DTYPE);
+    const bool codes = xq != nullptr;
+    if (codes) {
+        if (!xs) return R4D_NO(RAD_E_INVAL);
+        if (xq->dtype != RAD_I8 || !eg_f32(xs)) return R4D_NO(RAD_E_DTYPE);
+    } else if (xs) {
+        return R4D_NO(RAD_E_INVAL);
+    }
+    const long long n = r4d_geti_or(a, "n", 0), hc = r4d_geti_or(a, "hc", 0),
+                    rows = r4d_geti_or(a, "rows", 0);
+    if (n < 8 || n > 16384 || (n % 8) != 0 || hc < 2 || hc > 8) return R4D_NO(RAD_E_SHAPE);
+    if (codes && (n % 128 != 0 || r4d_geti_or(a, "group", 128) != 128)) return R4D_NO(RAD_E_SHAPE);
+    const bool has_post = post != nullptr;
+    if (rows != (has_post ? 2 * hc : hc)) return R4D_NO(RAD_E_SHAPE);
+    const float eg_eps = (float)r4d_getf(a, "engram_eps", -1.0);
+    const float eps = (float)r4d_getf(a, "eps", -1.0);
+    const float ieps = (float)r4d_getf(a, "ihc_eps", (double)eps);
+    const float heps = (float)r4d_getf(a, "hc_eps", -1.0);
+    if (!std::isfinite(eg_eps) || eg_eps < 0 || !std::isfinite(eps) || eps <= 0 ||
+        !std::isfinite(ieps) || ieps <= 0 || !std::isfinite(heps) || heps < 0)
+        return R4D_NO(RAD_E_SHAPE);
+    float pmag = 0.0f;
+    if (has_post) {
+        if (r4d_getf(a, "post_mag", -1e30) == -1e30) return R4D_NO(RAD_E_INVAL);
+        pmag = (float)r4d_getf(a, "post_mag", 0);
+        if (!std::isfinite(pmag)) return R4D_NO(RAD_E_SHAPE);
+    }
+    const long long W = hc * n;
+    long long M = 0, mk = 0, mv = 0, mxn = 0, mp = 0, mx = 0;
+    const long long hp = r4d_rows_pitch(h, W, &M), kp = r4d_rows_pitch(key, W, &mk),
+                    vp = r4d_rows_pitch(val, n, &mv), xnp = r4d_rows_pitch(xn, n, &mxn);
+    if (hp < 0 || kp < 0 || vp < 0 || xnp < 0) return R4D_NO(RAD_E_STRIDE);
+    if (M < 1 || M > 65535 || mk != M || mv != M || mxn != M || r4d_numel(mask) < M ||
+        r4d_numel(wk) != W || r4d_numel(wq) != W || r4d_numel(wv) != n || r4d_numel(wb) != W)
+        return R4D_NO(RAD_E_SHAPE);
+    if (fn->rank != 2 || fn->shape[0] != rows || fn->shape[1] != W || fn->stride[1] != 1)
+        return R4D_NO(RAD_E_SHAPE);
+    if (r4d_numel(sc) != (has_post ? 2 : 1) || r4d_numel(bs) != rows || r4d_numel(wn) != n)
+        return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_contig(mask) || !r4d_contig(wk) || !r4d_contig(wq) || !r4d_contig(wv) ||
+        !r4d_contig(wb) || !r4d_contig(sc) || !r4d_contig(bs) || !r4d_contig(wn))
+        return R4D_NO(RAD_E_STRIDE);
+    long long pp = 0, xp = 0, cqp = 0, csp = 0;
+    if (has_post) {
+        pp = r4d_rows_pitch(post, hc, &mp);
+        if (pp < 0) return R4D_NO(RAD_E_STRIDE);
+        if (mp != M) return R4D_NO(RAD_E_SHAPE);
+    }
+    if (x) {
+        xp = r4d_rows_pitch(x, n, &mx);
+        if (xp < 0) return R4D_NO(RAD_E_STRIDE);
+        if (mx != M) return R4D_NO(RAD_E_SHAPE);
+    }
+    if (codes) {
+        long long mq = 0, ms = 0;
+        cqp = r4d_rows_pitch(xq, n, &mq);
+        csp = r4d_rows_pitch(xs, n / 128, &ms);
+        if (cqp < 0 || csp < 0) return R4D_NO(RAD_E_STRIDE);
+        if (mq != M || ms != M) return R4D_NO(RAD_E_SHAPE);
+        if ((cqp % 4) != 0 || ((uintptr_t)xq->data & 3)) return R4D_NO(RAD_E_ALIGN);
+    }
+    auto vec16 = [](const void* p, long long pitch) {
+        return ((uintptr_t)p & 15) == 0 && (pitch % 8) == 0;
+    };
+    if (!vec16(h->data, hp) || !vec16(key->data, kp) || !vec16(val->data, vp) ||
+        !vec16(xn->data, xnp) || (x && !vec16(x->data, xp)))
+        return R4D_NO(RAD_E_ALIGN);
+    if (((uintptr_t)fn->data & 15) != 0 || (fn->stride[0] % 4) != 0 ||
+        ((uintptr_t)wn->data & 15) != 0)
+        return R4D_NO(RAD_E_ALIGN);
+
+    r4d_ihc::JuncRow jr{};
+    jr.hr = (uint16_t*)h->data;
+    jr.fn = (const float*)fn->data;
+    jr.fp = (uint64_t)fn->stride[0];
+    jr.scale = (const float*)sc->data;
+    jr.base = (const float*)bs->data;
+    jr.w_next = (const float*)wn->data;
+    jr.xnr = (uint16_t*)xn->data;
+    jr.post_row = has_post ? (float*)post->data : nullptr;
+    jr.xr = x ? (uint16_t*)x->data : nullptr;
+    jr.cq = codes ? (signed char*)xq->data : nullptr;
+    jr.cs = codes ? (float*)xs->data : nullptr;
+    jr.cqp = (uint64_t)cqp;
+    jr.csp = (uint64_t)csp;
+    jr.n = (uint32_t)n;
+    jr.eps = eps;
+    jr.ieps = ieps;
+    jr.heps = heps;
+    jr.pmag = pmag;
+    jr.wadd = 0.0f;
+    jr.mult = 1.0f;
+
+    const uint32_t vec_w = (uint32_t)(r4d_aligned(wv->data, 16) && r4d_aligned(wb->data, 16));
+    const float inv_sqrt_n = (float)std::pow((double)n, -0.5);
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    const uint32_t grid = r4d_cliff_rows((uint32_t)M, 1, r4d_ihc::kWaves);
+    const uint32_t lds = (uint32_t)n * 2u;
+
+    auto launch = [&](auto wt_tag) {
+        using WT = decltype(wt_tag);
+        EngramGateRow<WT> eg{};
+        eg.key = (const uint16_t*)key->data;
+        eg.val = (const uint16_t*)val->data;
+        eg.mask = (const int32_t*)mask->data;
+        eg.wk = (const WT*)wk->data;
+        eg.wq = (const WT*)wq->data;
+        eg.wv = (const WT*)wv->data;
+        eg.wb = (const WT*)wb->data;
+        eg.kp = (uint64_t)kp;
+        eg.vp = (uint64_t)vp;
+        eg.hp = (uint64_t)hp;
+        eg.pp = (uint64_t)pp;
+        eg.xnp = (uint64_t)xnp;
+        eg.xp = (uint64_t)xp;
+        eg.eps = eg_eps;
+        eg.inv_sqrt_n = inv_sqrt_n;
+        eg.vec_w = vec_w;
+        static_assert(sizeof(eg) + sizeof(jr) + sizeof(uint32_t) <= 768, "chain karg limit");
+#define R4D_EGIA_K(HC_, PO_, C_)                                                                 \
+    R4D_EMIT(s, (engram_gate_ihc_attn_kernel<HC_, PO_, WT, C_>), dim3(grid),                     \
+             dim3(r4d_ihc::kThreads), lds, eg, jr, (uint32_t)M)
+#define R4D_EGIA_P(HC_, PO_)                                                                     \
+    (ch ? R4D_EGIA_K(HC_, PO_, r4dchain) : R4D_EGIA_K(HC_, PO_, R4dUnchained))
+#define R4D_EGIA_HC(HC_) return has_post ? R4D_EGIA_P(HC_, true) : R4D_EGIA_P(HC_, false)
+        switch (hc) {
+            case 2: R4D_EGIA_HC(2);
+            case 3: R4D_EGIA_HC(3);
+            case 4: R4D_EGIA_HC(4);
+            case 5: R4D_EGIA_HC(5);
+            case 6: R4D_EGIA_HC(6);
+            case 7: R4D_EGIA_HC(7);
+            default: R4D_EGIA_HC(8);
+        }
+#undef R4D_EGIA_HC
+#undef R4D_EGIA_P
+#undef R4D_EGIA_K
+    };
+    return wf32 ? launch(float{}) : launch(uint16_t{});
 }

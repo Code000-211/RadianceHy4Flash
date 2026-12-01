@@ -251,6 +251,17 @@ std::vector<Case> build_cases() {
                              HS("dtype", dt) });
         add("engram_gate", { HI("M", 4), HI("n", 96), HI("hc", 4), HF("eps", 1.19e-7),
                              HS("dtype", dt) });
+        add("engram_gate_ihc_attn", { HI("M", 3), HI("n", 128), HI("hc", 4), HI("rows", 8),
+                                      HF("engram_eps", 1.19e-7), HF("eps", 1e-6),
+                                      HF("ihc_eps", 1e-5), HF("hc_eps", 1e-6),
+                                      HF("post_mag", 2.0), HS("dtype", dt) });
+        add("engram_gate_ihc_attn", { HI("M", 2), HI("n", 256), HI("hc", 4), HI("rows", 8),
+                                      HF("engram_eps", 0.0078125), HF("eps", 1e-6),
+                                      HF("hc_eps", 1e-6), HF("post_mag", 2.0),
+                                      HI("group", 128), HS("dtype", dt) });
+        add("engram_gate_ihc_attn", { HI("M", 2), HI("n", 64), HI("hc", 2), HI("rows", 2),
+                                      HF("engram_eps", 1.19e-7), HF("eps", 1e-6),
+                                      HF("hc_eps", 1e-6), HS("dtype", dt) });
         if (!std::strcmp(dt, "bf16"))
             for (const char* mode : { "absorb", "expand" }) {
                 add("mla_project_kv", { HI("M", 3), HI("heads", 3), HI("k_dim", 17), HI("v_dim", 23),
@@ -322,6 +333,11 @@ std::vector<Case> build_cases() {
                         HI("map_size", 300), HI("image", 5), HI("video", 7) });
     add("engram_ids", { HI("M", 5), HI("heads", 9), HI("ngram", 4), HI("pad", 0),
                         HI("map_size", 40) });
+    add("engram_ids_multi", { HI("M", 9), HI("heads", 6), HI("ngram", 3), HI("pad", 2),
+                              HI("map_size", 300), HI("n_layers", 4), HI("image", 5),
+                              HI("video", 7) });
+    add("engram_ids_multi", { HI("M", 5), HI("heads", 9), HI("ngram", 4), HI("pad", 0),
+                              HI("map_size", 40), HI("n_layers", 2), HI("advance", 0) });
     add("dfly_sel", { HI("M", 12), HI("blocks_in", 4), HI("blocks", 6), HI("ratio", 4), HI("seqs", 2) });
     add("dfly_sel", { HI("M", 7), HI("blocks_in", 9), HI("blocks", 11), HI("ratio", 2), HI("seqs", 3) });
     add("dfly_sel", { HI("M", 1), HI("blocks_in", 1), HI("blocks", 3), HI("ratio", 4), HI("seqs", 1) });

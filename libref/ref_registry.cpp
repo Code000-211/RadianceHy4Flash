@@ -290,6 +290,12 @@ static const RadParamSpec pEngramIds[] = { P_INT("M"), P_INT("heads"), P_INT("ng
 static const RadOperandSpec oEngramIds[] = { OPD("tok"), INOUT("state"), OPD("cu"), OPD("pos"),
     WGT("token_map"), WGT("mult"), WGT("vocab_sizes"), WGT("offsets"), OPD_O("num_accepted"),
     OPD_O("cache_idx"), OUT("ids"), OUT("mask"), OUT_O("ahead_ids") };
+static const RadParamSpec pEngramIdsMulti[] = { P_INT("M"), P_INT("heads"), P_INT("ngram"),
+    P_INT("pad"), P_INT("map_size"), P_INT("n_layers"), P_INTO("image"), P_INTO("video"),
+    P_INTO("advance") };
+static const RadOperandSpec oEngramIdsMulti[] = { OPD("tok"), INOUT("state"), OPD("cu"), OPD("pos"),
+    WTAB("token_map"), WTAB("mult"), WTAB("vocab_sizes"), WTAB("offsets"), OPD_O("num_accepted"),
+    OPD_O("cache_idx"), OUT("ids"), OUT("mask"), OUT_O("ahead_ids") };
 static const RadParamSpec pEngramNorm[] = { P_INT("M"), P_INT("heads"), P_INT("n"), P_F64("eps"),
     P_STR("dtype") };
 static const RadOperandSpec oEngramNorm[] = { OPD("e"), WGT("gain"), OUT("y") };
@@ -297,6 +303,13 @@ static const RadParamSpec pEngramGate[] = { P_INT("M"), P_INT("n"), P_INT("hc"),
     P_STR("dtype") };
 static const RadOperandSpec oEngramGate[] = { OPD("key"), OPD("val"), OPD("mask"), WGT("w_key"),
     WGT("w_query"), WGT("w_val"), WGT("w_branch"), INOUT("h") };
+static const RadParamSpec pEngramGateIhcAttn[] = { P_INT("M"), P_INT("n"), P_INT("hc"),
+    P_INT("rows"), P_F64("engram_eps"), P_F64("eps"), P_F64O("ihc_eps"), P_F64("hc_eps"),
+    P_F64O("post_mag"), P_STR("dtype"), P_INTO("group") };
+static const RadOperandSpec oEngramGateIhcAttn[] = { OPD("key"), OPD("val"), OPD("mask"),
+    WGT("w_key"), WGT("w_query"), WGT("w_val"), WGT("w_branch"), INOUT("h"), WGT("fn"),
+    WGT("scale"), WGT("base"), WGT("w_next"), OUT("xn"), OUT_O("post"), OUT_O("x"),
+    OUT_O("xq"), OUT_O("xs") };
 
 static const RadParamSpec pDsaScore[] = { P_INT("M"), P_INT("n"), P_INT("heads"),
     P_INT("blocks"), P_INT("seqs"), P_STR("dtype"), P_INTO("row_part") };
@@ -1568,6 +1581,11 @@ static const RadOpSchema kSchemas[] = {
   "continuing its last), and their ids land in `ahead_ids` (a read-ahead hint); the window written "
   "back is the step's own. `advance` 0 (default 1) reads the window and leaves it as it was, so "
   "layers sharing one history hash the window a step opened with." },
+{ "engram_ids_multi", ARR(pEngramIdsMulti), ARR(oEngramIdsMulti),
+  "Coalesced engram_ids across `n_layers` Engram layers sharing `tok`, `state`, `cu`, `pos`, "
+  "`num_accepted`, and `cache_idx`. `token_map`, `mult`, `vocab_sizes`, and `offsets` are "
+  "RAD_OPD_WTAB tables of `n_layers` entries; `ids` is [n_layers * M, heads] and optional "
+  "`ahead_ids` is [n_layers * A, heads]." },
 { "engram_norm", ARR(pEngramNorm), ARR(oEngramNorm),
   "One rms norm a head over the gathered rows: y[i] = round(gain[i] * x[i] * rsqrt(mean_head(x^2) + "
   "eps)). eps is a parameter: 0.0078125 (HF in bf16) or 1.19e-7." },
@@ -1576,6 +1594,9 @@ static const RadOpSchema kSchemas[] = {
   "stream c, d = (sum kn*qn) n^-0.5 over kn = w_key*key*rsqrt(..), qn = w_query*h_c*rsqrt(..); g = "
   "sigmoid(sign(d) sqrt(max(|d|, 1e-6))); h_c += round(g*main + w_branch[c]*main). Rows with mask 0 "
   "are untouched." },
+{ "engram_gate_ihc_attn", ARR(pEngramGateIhcAttn), ARR(oEngramGateIhcAttn),
+  "engram_gate -> ihc_pre -> rmsnorm [-> had_quant_act_i8g] over a token row in one op, "
+  "libref's ops in sequence." },
 { "mla_project", ARR(pMlaProject), ARR(oGemm),
   "Per-head query absorption or value expansion through the shared [head,(K|V),latent] BF16 matrix." },
 { "dsa_score", ARR(pDsaScore), ARR(oDsaScore),
@@ -2709,10 +2730,14 @@ SIMPLE("ref_idx_pool_gated_i8", "idx_pool_gated_i8", "attn",
 SIMPLE("ref_idx_score", "idx_score", "attn", "compressed indexer group scores", DT_FLOAT,
        ref_idx_score),
 SIMPLE("ref_engram_ids", "engram_ids", "vocab", "Engram hash ids and mask", DT_ANY, ref_engram_ids),
+SIMPLE("ref_engram_ids_multi", "engram_ids_multi", "vocab", "Coalesced Engram hash ids and mask",
+       DT_ANY, ref_engram_ids_multi),
 SIMPLE("ref_engram_norm", "engram_norm", "norm", "Engram per-head rms norm", DT_FLOAT,
        ref_engram_norm),
 SIMPLE("ref_engram_gate", "engram_gate", "norm", "Engram gate and stream add", DT_FLOAT,
        ref_engram_gate),
+SIMPLE("ref_engram_gate_ihc_attn", "engram_gate_ihc_attn", "norm",
+       "Engram gate, ihc_pre, rmsnorm and optional quant", DT_FLOAT, ref_engram_gate_ihc_attn),
 SIMPLE("ref_mla_project", "mla_project", "attn", "absorbed MLA projections", DT_FLOAT,
        ref_mla_project),
 SIMPLE("ref_swiglu_clamped", "swiglu_clamped", "elem", "asymmetrically clipped SwiGLU", DT_FLOAT,

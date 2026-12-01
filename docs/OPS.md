@@ -3282,6 +3282,9 @@ order, not a slow one.
 | `qsa_tail_store` | `M`(range) `n` `ratio` `ring` `seqs` `dtype` | `k`, `pos`, `cu`, `state`:inout, `sidx` |
 | `qsa_work` | `M`(range) `n` `ratio` `ring` `seqs` `work` `dtype` | `k`, `pos`, `cu`, `state`, `sidx`, `bt`, `rope`? → `stage`, `page`, `bpos`, `nc` |
 | `qsa_work_pool_tail` | `M`(range) `n` `ratio` `ring` `seqs` `rotary_dim` `eps`:f64 `theta`:f64 `mode` `sections`/opt `block_size`/opt `dtype` `work`/opt | `k`, `pos`, `cu`, `state`:inout, `sidx`, `bt`, `wv`w, `wg`w, `ape`w, `gain`w, `rope`?, `page`, `bpos`, `nc`, `cache`:inout? |
+| `qsa_norm_work_pool_tail` | `M`(range) `n` `ratio` `ring` `seqs` `rotary_dim` `eps`:f64 `theta`:f64 `mode` `sections`/opt `block_size`/opt `dtype` `work`/opt `key_eps`:f64 | `k`, `pos`, `cu`, `state`:inout, `sidx`, `bt`, `wv`w, `wg`w, `ape`w, `gain`w, `rope`?, `page`, `bpos`, `nc`, `cache`:inout?, `key_gain`w |
+| `qsa_norm_work_pool_tail_fp8` | `M`(range) `n` `ratio` `ring` `seqs` `rotary_dim` `eps`:f64 `theta`:f64 `mode` `sections`/opt `block_size`/opt `dtype` `work`/opt `key_eps`:f64 | `k`, `pos`, `cu`, `state`:inout, `sidx`, `bt`, `wv`w, `wg`w, `ape`w, `gain`w, `rope`?, `page`, `bpos`, `nc`, `cache`:inout?, `key_gain`w |
+| `qsa_norm_work_pool_tail_i8` | `M`(range) `n` `ratio` `ring` `seqs` `rotary_dim` `eps`:f64 `theta`:f64 `mode` `sections`/opt `block_size`/opt `dtype` `work`/opt `key_eps`:f64 | `k`, `pos`, `cu`, `state`:inout, `sidx`, `bt`, `wv`w, `wg`w, `ape`w, `gain`w, `rope`?, `page`, `bpos`, `nc`, `cache`:inout?, `key_gain`w |
 
 Five ops decompose one indexer, which scores blocks of key history against the query and hands
 `attn_paged` a shorter block table. `docs/QSA.md` describes the decomposition and
@@ -3582,6 +3585,19 @@ state   = the chunk's last `ring` keys, when the chunk fits
   ally; a wrong bound is silent.
 - **The fp8 and int8 indexers and a tapped step keep the three ops**, because they read `qsa_work`'s
   staged keys, and this op writes none; so does a library that does not carry it.
+
+### `qsa_norm_work_pool_tail`, `qsa_norm_work_pool_tail_fp8`, `qsa_norm_work_pool_tail_i8` (device-only)
+
+Fuses the indexer key's `rmsnorm` (`key_gain`, `key_eps`) in front of `qsa_work_pool_tail` and lifts
+the chunk-length cap by committing long-sequence tails via a last-block arrival counter (`grid > 1`),
+eliminating the standalone `rmsnorm` and `qsa_tail_store` launches across all `M`.
+
+- **Variants:** `qsa_norm_work_pool_tail` writes bf16 group keys (`idx_pool_gated`);
+  `qsa_norm_work_pool_tail_fp8` writes packed E4M3 group keys (`[pages, 1, 4, 34]` u8,
+  `idx_pool_gated_fp8`); `qsa_norm_work_pool_tail_i8` writes packed INT8 group keys (`idx_pool_gated_i8`).
+- **Chain & oracle:** Each declares `[rmsnorm -> qsa_work -> idx_pool_gated[_fp8|_i8] -> qsa_tail_store]`
+  via its `replaces` hook, so `r4d_selftest` and `rad-kbench` check byte-level parity against the four
+  unfused ops. `key_gain`w sits at operand 15 (after `cache`:inout?).
 
 ### GLM-5.3's indexer and latent attention
 
@@ -3910,8 +3926,10 @@ refuses the graph rather than resolving a similar op.
 | `idx_pool_gated_i8` | `M`(range) `n` `ratio` `rotary_dim` `eps`:f64 `theta`:f64 `mode` `sections`/opt `block_size`/opt `dtype` | `k`, `wv`w, `wg`w, `ape`w, `gain`w, `pos`, `page`?, `cache`:inout? → `q`?, `scale`? |
 | `idx_score` | `M`(range) `n` `heads` `blocks` `seqs` `dtype` | `q`, `gate`, `k`, `bt`, `cu`, `nc` → `score` |
 | `engram_ids` | `M`(range) `heads` `ngram` `pad` `map_size` `image`/opt `video`/opt `advance`/opt | `tok`, `state`:inout, `cu`, `pos`, `token_map`w, `mult`w, `vocab_sizes`w, `offsets`w, `num_accepted`?, `cache_idx`? → `ids`, `mask`, `ahead_ids`? |
+| `engram_ids_multi` | `M`(range) `heads` `ngram` `pad` `map_size` `n_layers` `image`/opt `video`/opt `advance`/opt | `tok`, `state`:inout, `cu`, `pos`, `token_map`wt, `mult`wt, `vocab_sizes`wt, `offsets`wt, `num_accepted`?, `cache_idx`? → `ids`, `mask`, `ahead_ids`? |
 | `engram_norm` | `M`(range) `heads` `n` `eps`:f64 `dtype` | `e`, `gain`w → `y` |
 | `engram_gate` | `M`(range) `n` `hc` `eps`:f64 `dtype` | `key`, `val`, `mask`, `w_key`w, `w_query`w, `w_val`w, `w_branch`w, `h`:inout |
+| `engram_gate_ihc_attn` | `M`(range) `n` `hc` `rows` `engram_eps`:f64 `eps`:f64 `ihc_eps`:f64/opt `hc_eps`:f64 `post_mag`:f64/opt `dtype` `group`/opt | `key`, `val`, `mask`, `w_key`w, `w_query`w, `w_val`w, `w_branch`w, `h`:inout, `fn`w, `scale`w, `base`w, `w_next`w → `xn`, `post`?, `x`?, `xq`?, `xs`? |
 | `dfly_sel` | `M`(range) `blocks_in` `blocks` `ratio` `seqs` | `sel`, `nsel`, `src`, `bt`, `pos`, `cu` → `out`, `len`, `count`? |
 
 `embed_lookup_q` with a scale a row (Engram's table) and `qsa_select`'s `own` are described in their
@@ -4271,6 +4289,25 @@ Rows with `mask == 0` are untouched. Both roundings are to `h`'s dtype: HF forms
 model dtype and adds it to the stream. HF runs every step in bf16 tensors (each intermediate
 rounded, the 3072-term dot summed in bf16); the op computes in f32 and rounds where stated, which is
 why Engram layers get their own row in the parity report.
+
+**`engram_ids_multi`**: Coalesces `n_layers` (`K >= 1`) `engram_ids` invocations that share `tok`,
+`state`, `cu`, `pos`, `num_accepted`, and `cache_idx` into one launch (`blockIdx.y` over layers in
+libr4d). `token_map`, `mult`, `vocab_sizes`, and `offsets` are `RAD_OPD_WTAB` tables of `n_layers`
+entries (or stacked `[n_layers, ...]` tensors in fixtures); `ids` is `[n_layers * M, heads]` (layer
+`l` at rows `[l * M, (l + 1) * M)`), `mask` is `[M]` (written once from `tok`), and optional
+`ahead_ids` is `[n_layers * A, heads]` (layer `l` at rows `[l * A, (l + 1) * A)`). When `advance`
+is non-zero (default 1), `state` commits once after all layers read the opening window. Note that
+`RAD_OPD_WTAB` resolves to a device pointer array (`t.dev`) on GPU builds (`core/runtime/issue.cpp`),
+so on GPU builds `engram_ids_multi` runs in `RAD_DOMAIN_DEVICE`.
+
+**`engram_gate_ihc_attn`**: Fuses `engram_gate -> ihc_pre -> rmsnorm (-> had_quant_act_i8g)` over a
+token row in one launch (`512` threads/row in libr4d), bit-identical to the unfused chain in libr4d:
+when `mask[m] != 0`, `engram_gate` updates `h[m]` in place (using `engram_eps`, 256-thread reduction);
+then regardless of `mask[m]`, `ihc_pre` reads the updated `h[m]` (`ihc_eps` defaulting to `eps`,
+`hc_eps`, optional `post`/`post_mag` when `rows == 2 * hc`) into `x` (stored when passed, else LDS)
+and `rmsnorm` normalises `x` with `w_next` and `eps` into `xn`; when `xq` and `xs` are passed
+(`group == 128`, `n % 128 == 0`), `had_quant_act_i8g` quantises `xn` into `xq` and `xs` on the way
+out. Byte-identical to those ops in sequence.
 
 ---
 
