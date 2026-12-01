@@ -477,32 +477,39 @@ constexpr int kQG = 128;          // the quantiser's group: the rotation width a
 constexpr int kQTiles = kQG / 16; // column tiles of a group
 constexpr int kQThreads = 32 * kQTiles * 4;   // 8 tiles x 4 quarters of the contraction = 1024
 
-template <class CH>
+template <int MB, class CH>
 __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
                                          const uint16_t* __restrict__ g, signed char* __restrict__ q,
                                          float* __restrict__ sc, uint16_t* __restrict__ y,
                                          const KvQuantMeta& m) {
-    constexpr int S = 4, K = kLatent / S, KS = K / 16, KC = kvp_chunk<false, 1, 1>(), NCH = KS / KC;
+    constexpr int S = 4, K = kLatent / S, KS = K / 16, KC = kvp_chunk<false, MB, 1>(), NCH = KS / KC;
     static_assert(KS % (2 * KC) == 0, "chunks in pairs");
     if ((int)blockIdx.y >= m.heads) return;  // a head the cliff pad launched (r4d_cliff_rows)
     __shared__ float part[S][kQTiles][32][8];
     __shared__ uint16_t ag[16][kQG];
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, head = blockIdx.y;
     const int ct = wave % kQTiles, quarter = wave / kQTiles;
-    const int o0 = (int)blockIdx.x * kQG + ct * 16, t0 = (int)blockIdx.z * 16, kq = quarter * K;
+    const int o0 = (int)blockIdx.x * kQG + ct * 16, t0 = (int)blockIdx.z * (16 * MB), kq = quarter * K;
     const uint16_t* const wb = w + ((long)head * kRows + kKd) * m.wp + kq;
-    const int tl = min(t0 + (lane & 15), m.rows - 1);
-    const uint16_t* const xp = x + (long)tl * m.xr + (long)head * kLatent + kq + 8 * (lane >> 4);
-    v8f acc;
+    const uint16_t* xp[MB];
 #pragma unroll
-    for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
-    v8s a0[KC], b0[KC], a1[KC], b1[KC];
-    auto load = [&](v8s (&a)[KC], v8s (&b)[KC], int c) {
+    for (int r = 0; r < MB; ++r) {
+        const int tl = min(t0 + 16 * r + (lane & 15), m.rows - 1);
+        xp[r] = x + (long)tl * m.xr + (long)head * kLatent + kq + 8 * (lane >> 4);
+    }
+    v8f acc[MB];
+#pragma unroll
+    for (int r = 0; r < MB; ++r)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[r][e] = 0.0f;
+    v8s a0[KC], b0[KC][MB], a1[KC], b1[KC][MB];
+    auto load = [&](v8s (&a)[KC], v8s (&b)[KC][MB], int c) {
 #pragma unroll
         for (int qq = 0; qq < KC; ++qq) {
             const int k0 = 16 * (c * KC + qq);
             a[qq] = kvp_wfrag<false, true>(wb, m.wp, o0, k0, lane);
-            b[qq] = kvp_ld8<true>(xp + k0);
+#pragma unroll
+            for (int r = 0; r < MB; ++r) b[qq][r] = kvp_ld8<true>(xp[r] + k0);
         }
     };
     /* kvp_body's wload / xload, over one column tile a wave: the weight's fragments of the first
@@ -514,16 +521,19 @@ __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const u
             a[qq] = kvp_wfrag<false, true>(wb, m.wp, o0, k0, lane);
         }
     };
-    auto xload = [&](v8s (&b)[KC], int c) {
+    auto xload = [&](v8s (&b)[KC][MB], int c) {
 #pragma unroll
         for (int qq = 0; qq < KC; ++qq) {
             const int k0 = 16 * (c * KC + qq);
-            b[qq] = kvp_ld8<true>(xp + k0);
+#pragma unroll
+            for (int r = 0; r < MB; ++r) b[qq][r] = kvp_ld8<true>(xp[r] + k0);
         }
     };
-    auto step = [&](const v8s (&a)[KC], const v8s (&b)[KC]) {
+    auto step = [&](const v8s (&a)[KC], const v8s (&b)[KC][MB]) {
 #pragma unroll
-        for (int qq = 0; qq < KC; ++qq) acc = kvp_wmma(a[qq], b[qq], acc);
+        for (int qq = 0; qq < KC; ++qq)
+#pragma unroll
+            for (int r = 0; r < MB; ++r) acc[r] = kvp_wmma(a[qq], b[qq][r], acc[r]);
     };
     /* Chained, the weight's first chunk goes out before the acquire and the tokens' after it, as
      * kvp_body's do (a static weight's bytes; see the note there), and for the same reason the wait
@@ -543,57 +553,62 @@ __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const u
         step(a1, b1);
     }
 #pragma unroll
-    for (int e = 0; e < 8; ++e) part[quarter][ct][lane][e] = acc[e];
-    __syncthreads();
-    if (quarter == 0) {
-        // lane l holds token t0 + l % 16 at the group's columns 16 ct + 8 (l / 16) + e
-        const int tt = lane & 15;
-        const long t = t0 + tt;
-        const int cg = ct * 16 + 8 * (lane >> 4);
-        const v8s gv = kvp_ld8<true>(g + min(t, (long)m.rows - 1) * m.gr + (long)head * kVd +
-                                     (long)blockIdx.x * kQG + cg);
-        uint16_t o[8];
+    for (int r = 0; r < MB; ++r) {
+        if (r > 0) __syncthreads();
+        const int tr0 = t0 + 16 * r;
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            float v = part[0][ct][lane][e];
+        for (int e = 0; e < 8; ++e) part[quarter][ct][lane][e] = acc[r][e];
+        __syncthreads();
+        if (quarter == 0) {
+            // lane l holds token tr0 + l % 16 at the group's columns 16 ct + 8 (l / 16) + e
+            const int tt = lane & 15;
+            const long t = tr0 + tt;
+            const int cg = ct * 16 + 8 * (lane >> 4);
+            const v8s gv = kvp_ld8<true>(g + min(t, (long)m.rows - 1) * m.gr + (long)head * kVd +
+                                         (long)blockIdx.x * kQG + cg);
+            uint16_t o[8];
 #pragma unroll
-            for (int qq = 1; qq < S; ++qq) v += part[qq][ct][lane][e];
-            o[e] = f32_to_bf16(v);
-            o[e] = f32_to_bf16(bf16_to_f32(o[e]) * kvp_sigmoid(bf16_to_f32((uint16_t)gv[e])));
-            ag[tt][cg + e] = o[e];
+            for (int e = 0; e < 8; ++e) {
+                float v = part[0][ct][lane][e];
+#pragma unroll
+                for (int qq = 1; qq < S; ++qq) v += part[qq][ct][lane][e];
+                o[e] = f32_to_bf16(v);
+                o[e] = f32_to_bf16(bf16_to_f32(o[e]) * kvp_sigmoid(bf16_to_f32((uint16_t)gv[e])));
+                ag[tt][cg + e] = o[e];
+            }
+            if (y && t < m.rows) {
+                uint4 v;
+                v.x = (uint32_t)o[0] | (uint32_t)o[1] << 16;
+                v.y = (uint32_t)o[2] | (uint32_t)o[3] << 16;
+                v.z = (uint32_t)o[4] | (uint32_t)o[5] << 16;
+                v.w = (uint32_t)o[6] | (uint32_t)o[7] << 16;
+                *(uint4*)(y + t * m.yr + (long)head * kVd + (long)blockIdx.x * kQG + cg) = v;
+            }
         }
-        if (y && t < m.rows) {
-            uint4 v;
-            v.x = (uint32_t)o[0] | (uint32_t)o[1] << 16;
-            v.y = (uint32_t)o[2] | (uint32_t)o[3] << 16;
-            v.z = (uint32_t)o[4] | (uint32_t)o[5] << 16;
-            v.w = (uint32_t)o[6] | (uint32_t)o[7] << 16;
-            *(uint4*)(y + t * m.yr + (long)head * kVd + (long)blockIdx.x * kQG + cg) = v;
-        }
-    }
-    __syncthreads();
-    if (wave < 16) {
-        const long t = t0 + wave;
-        if (t < m.rows) {
-            float v[4];
+        __syncthreads();
+        if (wave < 16) {
+            const long t = tr0 + wave;
+            if (t < m.rows) {
+                float v[4];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) v[j] = bf16_to_f32(ag[wave][lane * 4 + j]);
-            r4d_fwht_wave<kQG>(v, lane);
-            float mx = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-            mx = r4d_wave_max(mx);
-            const float s = mx > 0.0f ? mx * (1.0f / q8_top<true>()) : 1.0f;
-            if (lane == 0) sc[t * m.sr + head * 2 + blockIdx.x] = s;
-            *(uint32_t*)(q + t * m.qr + (long)head * kVd + (long)blockIdx.x * kQG + lane * 4) =
-                q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / s);
+                for (int j = 0; j < 4; ++j) v[j] = bf16_to_f32(ag[wave][lane * 4 + j]);
+                r4d_fwht_wave<kQG>(v, lane);
+                float mx = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+                mx = r4d_wave_max(mx);
+                const float s = mx > 0.0f ? mx * (1.0f / q8_top<true>()) : 1.0f;
+                if (lane == 0) sc[t * m.sr + head * 2 + blockIdx.x] = s;
+                *(uint32_t*)(q + t * m.qr + (long)head * kVd + (long)blockIdx.x * kQG + lane * 4) =
+                    q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / s);
+            }
         }
     }
 }
 
-template <typename CH>
+template <int MB, typename CH>
 __global__ __launch_bounds__(kQThreads) void kv_expand_gate_quant(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, const uint16_t* __restrict__ g,
     signed char* __restrict__ q, float* __restrict__ sc, uint16_t* __restrict__ y, KvQuantMeta m) {
-    kvq_body<CH>(x, w, g, q, sc, y, m);
+    kvq_body<MB, CH>(x, w, g, q, sc, y, m);
     if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -808,6 +823,15 @@ extern "C" int r4d_rad_mla_expand_gate_had_quant_i8g(const RadArgs* a, RadStream
         return R4D_NO(RAD_E_ALIGN);
     const KvQuantMeta m{ (long)xr, (long)w->stride[0], (long)gr, (long)qr, (long)sr, (long)yr, (int)M,
                          (int)h };
+    /* K-50b: at prefill heights (M > 64), MB=4 shares kv_b across 64 tokens per block (4x less
+     * weight HBM traffic) while reusing the same 36 KiB LDS across token tiles. */
+    if (M > 64) {
+        const unsigned zt4 = (unsigned)((M + 63) / 64);
+        const dim3 grid4(kVd / kQG, r4d_cliff_rows((unsigned)h, (unsigned)(kVd / kQG) * zt4,
+                                                   (unsigned)(kQThreads / 32)), zt4);
+        return R4D_EMIT(s, (kv_expand_gate_quant<4, R4dUnchained>), grid4, dim3(kQThreads), 0,
+                        xp, wp, gp, (signed char*)q->data, (float*)sc->data, yp, m);
+    }
     const unsigned zt = (unsigned)((M + 15) / 16);
     /* The heads axis stepped past the full-card cliff (r4d_cliff_rows): at 32 heads one token
      * tile is 2048 wavefronts (two tiles at M = 32), a count the K-17 A/B measured here at
@@ -816,9 +840,9 @@ extern "C" int r4d_rad_mla_expand_gate_had_quant_i8g(const RadArgs* a, RadStream
     const dim3 grid(kVd / kQG, r4d_cliff_rows((unsigned)h, (unsigned)(kVd / kQG) * zt,
                                               (unsigned)(kQThreads / 32)), zt);
     if (r4d_geti_or(a, "chain", 0) != 0 && M <= 64)
-        return R4D_EMIT(s, (kv_expand_gate_quant<r4dchain>), grid, dim3(kQThreads), 0, xp, wp, gp,
+        return R4D_EMIT(s, (kv_expand_gate_quant<1, r4dchain>), grid, dim3(kQThreads), 0, xp, wp, gp,
                         (signed char*)q->data, (float*)sc->data, yp, m);
-    return R4D_EMIT(s, (kv_expand_gate_quant<R4dUnchained>), grid, dim3(kQThreads), 0, xp, wp, gp,
+    return R4D_EMIT(s, (kv_expand_gate_quant<1, R4dUnchained>), grid, dim3(kQThreads), 0, xp, wp, gp,
                     (signed char*)q->data, (float*)sc->data, yp, m);
 }
 

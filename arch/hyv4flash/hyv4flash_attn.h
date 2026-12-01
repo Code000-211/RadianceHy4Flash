@@ -172,7 +172,8 @@ struct Attn {
     /* G-3c: the expansion, the gate and the rotated int8 codes attn_output reads, in one launch, for
      * decode-class steps (at most kFuseRows rows, every row absorbed); `out` then issues no quantiser. */
     rad_op op_expand_quant = 0;
-    static constexpr int64_t kFuseRows = 64;
+    /* K-50b: MB=4 tiled kv_expand_gate_quant lifts the 64-row cap for prefill chunks (up to 4096 rows). */
+    static constexpr int64_t kFuseRows = 4096;
     Tap t_in_norm{}, t_q_resid{}, t_kv_latent{}, t_kv_rope{}, t_gate{}, t_o_proj{}, t_out{};
 
     /* G-3b: maps the three linears that read the attention norm's output (q_a, kv_a, the gate) and
