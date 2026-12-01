@@ -173,6 +173,7 @@ static int fill(const RadArgs* a, int op, Exl3iMoe* q) {
     q->q.m = g.m;
     q->q.cb = g.cb;
     q->q.ksn = 1;
+    q->chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
     return RAD_OK;
 }
 

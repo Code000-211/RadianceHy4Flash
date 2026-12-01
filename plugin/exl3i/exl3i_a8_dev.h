@@ -29,6 +29,7 @@ typedef struct Exl3iA8Args {
     int32_t      y_dt;      /* 0 bf16, 1 f32, 2 f16 */
     int32_t      c0, nc;    /* the current column chunk [c0, c0 + nc), both multiples of 128 */
     int32_t      cb;        /* EXL3I_CB_*: mad (the int8 plane's index and step) */
+    int32_t      chain;     /* 1: emit r4dchain* kernels (rows.c rad_kernel_chain) */
     /* A8: where the GEMM reads the activation planes -- row pitches (int8 elements of aq, floats of sa) and the second
      * plane's offset (a stacked gate_up's suh.1). 0: the arena's own [mats][M][K] / [mats][M][K / 128] (actq's). AQ
      * (exl3i_abi.h version 3): the producer's packed rows, aq / sa at this weight's first plane. a_ld set: a multiple
@@ -51,6 +52,7 @@ typedef struct Exl3iAqArgs {
     float        eps, wadd;
     int32_t      M, K, planes, x_bf16, pre, g_f32;
     int32_t      form;       /* EXL3I_AQ_FORM_* (exl3i_abi.h): int8 planes, or xb (the mad GEMV's rows; version 4) */
+    int32_t      chain;      /* 1: emit r4dchain* kernels (rows.c rad_kernel_chain) */
     /* version 5, pre rmsnorm: x + res (bf16 [M][res_pitch]) is written to xo ([M][xo_pitch]) and normalised; null: none.
      * rctr: the decode band's arrival counters (a row over several workgroups), set by exl3i_aq_actq */
     const void*  res;

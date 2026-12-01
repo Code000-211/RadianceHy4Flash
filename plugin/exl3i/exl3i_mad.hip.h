@@ -24,6 +24,7 @@
 #pragma once
 #include "exl3i_nt.hip.h"
 #include "exl3i_a8q.hip.h"
+#include "exl3i_chain.hip.h"
 
 #ifndef EXL3I_MAD_PF   // weight load stages in flight (a divisor of 8: a block's eight k steps). 2: at 4 the registers cost
 #define EXL3I_MAD_PF 2  // more than the depth gains above K2
@@ -33,10 +34,11 @@
 #endif
 static_assert(8 % EXL3I_MAD_PF == 0, "EXL3I_MAD_PF divides a block's 8 k steps");
 
-template <class R, int NPW, int TT, bool KS>
+template <class R, int NPW, int TT, bool KS, class CH = R4dUnchained>
 __global__ void __launch_bounds__(256)
 __attribute__((amdgpu_waves_per_eu((TT >= 4 || R::NW == 3) ? 6 : 8, (TT >= 4 || R::NW == 3) ? 6 : 8)))
 exl3i_mad_gemv_kernel(Exl3iGemm q) {
+  if constexpr (CH::on) r4d_chain_wait();
   static_assert(R::CBV == EXL3I_DEV_CB_MAD, "the byte-sum GEMV is mad's");
   constexpr int NW = R::NW, WV = 8 / NPW, PF = EXL3I_MAD_PF;
 #ifdef EXL3I_MAD_PFX
@@ -182,6 +184,7 @@ exl3i_mad_gemv_kernel(Exl3iGemm q) {
     for (int e = 0; e < 8; e++) acc[j][e] = nl < TT ? tr[(j * TT + (nl < TT ? nl : 0)) * 16 + 8 * h + e] : 0.f;
   __syncthreads();
 
+  bool run_epi = true;
   if constexpr (KS) {   // nt_pass's: this slice's sums, the last arriver of the column block sums the slices in order
     const int nrun = T;
     float* const pz = q.part + (size_t)blockIdx.z * nrun * N;
@@ -198,65 +201,77 @@ exl3i_mad_gemv_kernel(Exl3iGemm q) {
     if (tid == 0)
       s_arrived = __hip_atomic_fetch_add(&q.kctr[cb], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
     __syncthreads();
-    if (s_arrived != (unsigned)q.ksn - 1u) return;   // workgroup-uniform
-    if (tid == 0) __hip_atomic_store(&q.kctr[cb], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    __threadfence();
+    if (s_arrived != (unsigned)q.ksn - 1u) {   // workgroup-uniform
+      run_epi = false;
+    } else {
+      if (tid == 0) __hip_atomic_store(&q.kctr[cb], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      __threadfence();
 #pragma unroll
-    for (int j = 0; j < NPW; j++) {
-      v8f s = (v8f)(0.f);
-      if (nl < nrun)
-        for (int z = 0; z < q.ksn; z++) {
-          const float* const d = q.part + ((size_t)z * nrun + nl) * N + cb * 128 + 16 * (wave * NPW + j) + 8 * h;
-          const v4f a = *(const v4f*)d, b = *(const v4f*)(d + 4);
-          s += (v8f){a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]};
-        }
-      acc[j] = s;
+      for (int j = 0; j < NPW; j++) {
+        v8f s = (v8f)(0.f);
+        if (nl < nrun)
+          for (int z = 0; z < q.ksn; z++) {
+            const float* const d = q.part + ((size_t)z * nrun + nl) * N + cb * 128 + 16 * (wave * NPW + j) + 8 * h;
+            const v4f a = *(const v4f*)d, b = *(const v4f*)(d + 4);
+            s += (v8f){a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]};
+          }
+        acc[j] = s;
+      }
     }
   }
-  [[maybe_unused]] v8h svp[epi_opw<NPW, 1>()][1];
-  epilogue_block<NPW, 1, false, false, EXL3R4D_NT_EPIC>(p, w, acc, wave, 0, lane, cb, nl, nl < T, true, lds, svp, q.r16);
+  if (run_epi) {
+    [[maybe_unused]] v8h svp[epi_opw<NPW, 1>()][1];
+    epilogue_block<NPW, 1, false, false, EXL3R4D_NT_EPIC>(p, w, acc, wave, 0, lane, cb, nl, nl < T, true, lds, svp, q.r16);
+  }
+  if constexpr (CH::on) r4d_chain_done();
 }
 
 // The rows quantised once, before the GEMV when no producer wrote them (AQ form xb): one wave a (matrix,
 // row, 128-feature block), exl3i_a8_actq's arithmetic, into the scratch laid out as AQ's form xb rows
 // (row t at xr + t mats RB, matrix i's plane at i RB), which the GEMV then reads as q.xq.
 #ifdef EXL3I_NT_SHARED_IMPL
+template <class CH = R4dUnchained>
 __global__ void __launch_bounds__(256) exl3i_mad_rows_kernel(Exl3iGemm q) {
+  if constexpr (CH::on) r4d_chain_wait();
   const Exl3r4dGemm& p = q.g;
   const Planes w = planes_of(p, 0);
   const int lane = (int)threadIdx.x % WAVE32;
   const int K = w.cols, nkb = K / 128, mats = w.suh1 != w.suh ? 2 : 1;
   const long long task = (long long)blockIdx.x * 8 + (int)threadIdx.x / WAVE32;
-  if (task >= (long long)mats * p.T * nkb) return;   // wave-uniform
-  const int kb = (int)(task % nkb), t = (int)(task / nkb % p.T), mat = (int)(task / nkb / p.T);
-  typedef const __attribute__((address_space(1))) v2u* gv2;
-  const v2u xv = *(gv2)((gu8)(const unsigned char*)p.x + ((size_t)t * p.x_pitch + kb * 128 + 4 * lane) * 2);
-  const v2u sv = *(gv2)((gu8)(const unsigned char*)(mat ? w.suh1 : w.suh) + (size_t)(kb * 128 + 4 * lane) * 2);
-  const v2u v = rotate128_math(xv, sv, p.x_bf16 == 0, lane);
-  float m = 0.0f;
-  m = fmaxf(m, amax4(v));
-  m = wave_max(m);
-  const float inv = exl3i_a8_inv(m), sc = exl3i_a8_scale(m);
-  const unsigned q4 = quant4(v, inv);
-  const size_t RB = (size_t)EXL3I_MAD_ROW_BYTES(K);
-  unsigned char* const rb = (unsigned char*)p.xr + ((size_t)t * mats + mat) * RB;
-  v4u o;
+  if (task < (long long)mats * p.T * nkb) {   // wave-uniform
+    const int kb = (int)(task % nkb), t = (int)(task / nkb % p.T), mat = (int)(task / nkb / p.T);
+    typedef const __attribute__((address_space(1))) v2u* gv2;
+    const v2u xv = *(gv2)((gu8)(const unsigned char*)p.x + ((size_t)t * p.x_pitch + kb * 128 + 4 * lane) * 2);
+    const v2u sv = *(gv2)((gu8)(const unsigned char*)(mat ? w.suh1 : w.suh) + (size_t)(kb * 128 + 4 * lane) * 2);
+    const v2u v = rotate128_math(xv, sv, p.x_bf16 == 0, lane);
+    float m = 0.0f;
+    m = fmaxf(m, amax4(v));
+    m = wave_max(m);
+    const float inv = exl3i_a8_inv(m), sc = exl3i_a8_scale(m);
+    const unsigned q4 = quant4(v, inv);
+    const size_t RB = (size_t)EXL3I_MAD_ROW_BYTES(K);
+    unsigned char* const rb = (unsigned char*)p.xr + ((size_t)t * mats + mat) * RB;
+    v4u o;
 #pragma unroll
-  for (int e = 0; e < 4; e++) o[e] = ((q4 >> (8 * e)) & 0xFFu) * 0x01010101u;
-  *(v4u*)(rb + (size_t)(kb * 128 + 4 * lane) * 4) = o;
-  int s4 = __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false);
-  s4 += __shfl_xor(s4, 2, WAVE32);
-  s4 += __shfl_xor(s4, 4, WAVE32);
-  s4 += __shfl_xor(s4, 8, WAVE32);
-  s4 += __shfl_xor(s4, 16, WAVE32);
-  if (lane == 0) ((float*)(rb + (size_t)4 * K))[kb] = sc;
-  if (lane < 2) ((int*)(rb + (size_t)4 * K + 4 * nkb))[2 * kb + lane] = 126 * s4;
+    for (int e = 0; e < 4; e++) o[e] = ((q4 >> (8 * e)) & 0xFFu) * 0x01010101u;
+    *(v4u*)(rb + (size_t)(kb * 128 + 4 * lane) * 4) = o;
+    int s4 = __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false);
+    s4 += __shfl_xor(s4, 2, WAVE32);
+    s4 += __shfl_xor(s4, 4, WAVE32);
+    s4 += __shfl_xor(s4, 8, WAVE32);
+    s4 += __shfl_xor(s4, 16, WAVE32);
+    if (lane == 0) ((float*)(rb + (size_t)4 * K))[kb] = sc;
+    if (lane < 2) ((int*)(rb + (size_t)4 * K + 4 * nkb))[2 * kb + lane] = 126 * s4;
+  }
+  if constexpr (CH::on) r4d_chain_done();
 }
 
 extern "C" int exl3i_mad_rows_go(const Exl3iGemm* q, unsigned blocks, void* stream) {
   Exl3iGemm arg = *q;
   void* pargs[] = {&arg};
-  return hipLaunchKernel((const void*)exl3i_mad_rows_kernel, dim3(blocks), dim3(256), pargs, 0,
+  const void* fn = q->chain ? (const void*)exl3i_mad_rows_kernel<r4dchain>
+                            : (const void*)exl3i_mad_rows_kernel<R4dUnchained>;
+  return hipLaunchKernel(fn, dim3(blocks), dim3(256), pargs, 0,
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 #else
@@ -265,10 +280,14 @@ extern "C" int exl3i_mad_rows_go(const Exl3iGemm* q, unsigned blocks, void* stre
 
 
 template <class R, int TT>
-static const void* mad_fn(int npw, bool ks) {
+static const void* mad_fn(int npw, bool ks, bool chain) {
   if (npw != EXL3I_MAD_NPW) return nullptr;
-  return ks ? (const void*)exl3i_mad_gemv_kernel<R, EXL3I_MAD_NPW, TT, true>
-            : (const void*)exl3i_mad_gemv_kernel<R, EXL3I_MAD_NPW, TT, false>;
+  if (chain) {
+    return ks ? (const void*)exl3i_mad_gemv_kernel<R, EXL3I_MAD_NPW, TT, true, r4dchain>
+              : (const void*)exl3i_mad_gemv_kernel<R, EXL3I_MAD_NPW, TT, false, r4dchain>;
+  }
+  return ks ? (const void*)exl3i_mad_gemv_kernel<R, EXL3I_MAD_NPW, TT, true, R4dUnchained>
+            : (const void*)exl3i_mad_gemv_kernel<R, EXL3I_MAD_NPW, TT, false, R4dUnchained>;
 }
 
 template <class R>
@@ -282,8 +301,9 @@ static int exl3i_mad_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   if (ks && !(q.kctr = exl3i_kctr_for(stream, a->y))) ks = false;
   if (!ks) q.ksn = 1;
   const int TT = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
-  const void* fn = TT == 1 ? mad_fn<R, 1>(npw, ks) : TT == 2 ? mad_fn<R, 2>(npw, ks)
-                 : TT == 4 ? mad_fn<R, 4>(npw, ks) : mad_fn<R, 8>(npw, ks);
+  const bool ch = qa->chain != 0;
+  const void* fn = TT == 1 ? mad_fn<R, 1>(npw, ks, ch) : TT == 2 ? mad_fn<R, 2>(npw, ks, ch)
+                 : TT == 4 ? mad_fn<R, 4>(npw, ks, ch) : mad_fn<R, 8>(npw, ks, ch);
   if (!fn) return RAD_E_SHAPE;
   if (!q.xq) {   // no producer wrote the rows: the pre-pass quantises them once into the scratch
     const int mats = a->cls[0].suh1 ? 2 : 1, nkb = a->cls[0].cols / 128;

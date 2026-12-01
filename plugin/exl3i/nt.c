@@ -175,6 +175,7 @@ static int fill(const RadArgs* a, Exl3iGemm* q, int* cb) {
     q->m = g.m;
     q->cb = g.cb;
     q->r16 = tr->dtype == EXL3I_DT_TILES_R16;
+    q->chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
     *cb = g.cb;
     return RAD_OK;
 }
@@ -224,6 +225,7 @@ static int a8_launch(const RadArgs* a, RadStream s) {
     q.x_bf16 = x->dtype == RAD_BF16;
     q.y_dt = y->dtype == RAD_F32 ? 1 : y->dtype == RAD_F16 ? 2 : 0;
     q.cb = g.cb;
+    q.chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
     /* AQ (version 3): the producer quantised the rows (exl3i_actq), this weight's planes at aq_plane of aq_planes */
     const RadTensor* aq = a->n_t > EXL3I_OPD_AQ ? rad_arg_in(a, EXL3I_OPD_AQ) : 0;
     const int64_t np = rad_param_geti(a->p, a->n_p, "aq_planes", 0), p0 = rad_param_geti(a->p, a->n_p, "aq_plane", -1);
@@ -557,6 +559,7 @@ int exl3i_aq_launch(const RadArgs* a, RadStream s) {
     q.x_bf16 = x->dtype == RAD_BF16;
     q.pre = pre;
     q.form = form;
+    q.chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
     return exl3i_aq_actq(&q, s);
 }
 

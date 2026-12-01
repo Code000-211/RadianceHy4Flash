@@ -8,11 +8,15 @@
 #include "exl3i_8a8.hip.h"
 #include "exl3i_a8.h"
 #include "exl3i_a8_dev.h"
+#include "exl3i_chain.hip.h"
 
 // radiance's prefill kernel's register budget (r4d_gemm_i8a8.hip: R4D_WAVES(6) on the prefill tile)
+template <class CH = R4dUnchained>
 __global__ __launch_bounds__(exl3i_8a8::kPWaves * exl3i_8a8::kWave) __attribute__((amdgpu_waves_per_eu(6, 6)))
 void exl3i_a8_gemm_kernel(exl3i_8a8::Tile p) {
+  if constexpr (CH::on) r4d_chain_wait();
   exl3i_8a8::exl3_8a8_body(p);
+  if constexpr (CH::on) r4d_chain_done();
 }
 
 extern "C" int exl3i_a8_gemm(const Exl3iA8Args* a, void* stream) {
@@ -46,6 +50,8 @@ extern "C" int exl3i_a8_gemm(const Exl3iA8Args* a, void* stream) {
   const dim3 grid((unsigned)((a->M + kPBM - 1) / kPBM), (unsigned)(a->nc / kPBN));
   if (grid.y > 65535u) return RAD_E_SHAPE;
   void* args[] = {&p};
-  return hipLaunchKernel((const void*)exl3i_a8_gemm_kernel, grid, dim3(kPWaves * kWave), args, 0, (hipStream_t)stream) ==
+  const void* fn = a->chain ? (const void*)exl3i_a8_gemm_kernel<r4dchain>
+                            : (const void*)exl3i_a8_gemm_kernel<R4dUnchained>;
+  return hipLaunchKernel(fn, grid, dim3(kPWaves * kWave), args, 0, (hipStream_t)stream) ==
                  hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }

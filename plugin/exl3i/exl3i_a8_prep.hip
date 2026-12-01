@@ -17,6 +17,7 @@
 #include "exl3i_8a8.hip.h"
 #include "exl3i_a8q.hip.h"
 #include "exl3i_pin.h"
+#include "exl3i_chain.hip.h"
 
 // ============================================================================= actq
 // One wave a (mat, row, group) task: the group's 128-feature blocks rotated as the f16 path's prep kernel rotates
@@ -24,47 +25,50 @@
 // then each value quantised (exl3i_a8_q) and the scale written once a 128-K block (repeated over the group). NB: the
 // group's blocks held in registers (1, 2, 4, 8 = a8g128 .. a8g1024); 0: any count, rotated twice (absmax, then the
 // values: a8t and the wider groups).
-template <int NB>
+template <int NB, class CH = R4dUnchained>
 __global__ void __launch_bounds__(256) exl3i_a8_actq_kernel(Exl3iA8Args a) {
+  if constexpr (CH::on) r4d_chain_wait();
   const int lane = (int)threadIdx.x % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
   const int G = a.K / a.group, nbg = a.group / 128, nkb = a.K / 128;
   const long long task = (long long)blockIdx.x * 8 + wave, per = (long long)a.M * G;
-  if (task >= per * a.mats) return;
-  const int mat = (int)(task / per), row = (int)(task % per / G), g = (int)(task % G);
-  const unsigned short* const xr = (const unsigned short*)a.x + (size_t)row * a.x_pitch;
-  const _Float16* const su = (const _Float16*)(mat ? a.suh1 : a.suh);
-  const bool f16 = a.x_bf16 == 0;
-  const int kb0 = g * nbg;
-  unsigned* const qo = (unsigned*)(a.aq + ((size_t)mat * a.M + row) * a.K) + kb0 * 32 + lane;
-  float* const so = a.sa + ((size_t)mat * a.M + row) * nkb + kb0;
-  auto rot = [&](int b) {
-    const v2u x = *(const v2u*)(xr + (size_t)(kb0 + b) * 128 + 4 * lane);
-    const v2u s = *(const v2u*)(su + (size_t)(kb0 + b) * 128 + 4 * lane);
-    return rotate128_math(x, s, f16, lane);
-  };
-  if constexpr (NB > 0) {
-    v2u v[NB];
-    float m = 0.0f;
+  if (task < per * a.mats) {
+    const int mat = (int)(task / per), row = (int)(task % per / G), g = (int)(task % G);
+    const unsigned short* const xr = (const unsigned short*)a.x + (size_t)row * a.x_pitch;
+    const _Float16* const su = (const _Float16*)(mat ? a.suh1 : a.suh);
+    const bool f16 = a.x_bf16 == 0;
+    const int kb0 = g * nbg;
+    unsigned* const qo = (unsigned*)(a.aq + ((size_t)mat * a.M + row) * a.K) + kb0 * 32 + lane;
+    float* const so = a.sa + ((size_t)mat * a.M + row) * nkb + kb0;
+    auto rot = [&](int b) {
+      const v2u x = *(const v2u*)(xr + (size_t)(kb0 + b) * 128 + 4 * lane);
+      const v2u s = *(const v2u*)(su + (size_t)(kb0 + b) * 128 + 4 * lane);
+      return rotate128_math(x, s, f16, lane);
+    };
+    if constexpr (NB > 0) {
+      v2u v[NB];
+      float m = 0.0f;
 #pragma unroll
-    for (int b = 0; b < NB; b++) { v[b] = rot(b); m = fmaxf(m, amax4(v[b])); }
-    m = wave_max(m);
-    const float inv = exl3i_a8_inv(m), sc = exl3i_a8_scale(m);
+      for (int b = 0; b < NB; b++) { v[b] = rot(b); m = fmaxf(m, amax4(v[b])); }
+      m = wave_max(m);
+      const float inv = exl3i_a8_inv(m), sc = exl3i_a8_scale(m);
 #pragma unroll
-    for (int b = 0; b < NB; b++) {
-      qo[b * 32] = quant4(v[b], inv);
-      if (lane == 0) so[b] = sc;
-    }
-  } else {
-    float m = 0.0f;
-    for (int b = 0; b < nbg; b++) m = fmaxf(m, amax4(rot(b)));
-    m = wave_max(m);
-    const float inv = exl3i_a8_inv(m), sc = exl3i_a8_scale(m);
-    for (int b = 0; b < nbg; b++) {
-      qo[b * 32] = quant4(rot(b), inv);
-      if (lane == 0) so[b] = sc;
+      for (int b = 0; b < NB; b++) {
+        qo[b * 32] = quant4(v[b], inv);
+        if (lane == 0) so[b] = sc;
+      }
+    } else {
+      float m = 0.0f;
+      for (int b = 0; b < nbg; b++) m = fmaxf(m, amax4(rot(b)));
+      m = wave_max(m);
+      const float inv = exl3i_a8_inv(m), sc = exl3i_a8_scale(m);
+      for (int b = 0; b < nbg; b++) {
+        qo[b * 32] = quant4(rot(b), inv);
+        if (lane == 0) so[b] = sc;
+      }
     }
   }
+  if constexpr (CH::on) r4d_chain_done();
 }
 
 extern "C" int exl3i_a8_actq(const Exl3iA8Args* a, void* stream) {
@@ -72,13 +76,14 @@ extern "C" int exl3i_a8_actq(const Exl3iA8Args* a, void* stream) {
   if (a->mats == 2 && !a->suh1) return RAD_E_INVAL;
   const long long tasks = (long long)a->mats * a->M * (a->K / a->group);
   if ((tasks + 7) / 8 > 0x7FFFFFFFLL) return RAD_E_SHAPE;
+  const bool ch = a->chain != 0;
   const void* fn;
   switch (a->group / 128) {
-    case 1: fn = (const void*)exl3i_a8_actq_kernel<1>; break;
-    case 2: fn = (const void*)exl3i_a8_actq_kernel<2>; break;
-    case 4: fn = (const void*)exl3i_a8_actq_kernel<4>; break;
-    case 8: fn = (const void*)exl3i_a8_actq_kernel<8>; break;
-    default: fn = (const void*)exl3i_a8_actq_kernel<0>; break;
+    case 1: fn = ch ? (const void*)exl3i_a8_actq_kernel<1, r4dchain> : (const void*)exl3i_a8_actq_kernel<1, R4dUnchained>; break;
+    case 2: fn = ch ? (const void*)exl3i_a8_actq_kernel<2, r4dchain> : (const void*)exl3i_a8_actq_kernel<2, R4dUnchained>; break;
+    case 4: fn = ch ? (const void*)exl3i_a8_actq_kernel<4, r4dchain> : (const void*)exl3i_a8_actq_kernel<4, R4dUnchained>; break;
+    case 8: fn = ch ? (const void*)exl3i_a8_actq_kernel<8, r4dchain> : (const void*)exl3i_a8_actq_kernel<8, R4dUnchained>; break;
+    default: fn = ch ? (const void*)exl3i_a8_actq_kernel<0, r4dchain> : (const void*)exl3i_a8_actq_kernel<0, R4dUnchained>; break;
   }
   Exl3iA8Args q = *a;
   void* args[] = {&q};
@@ -144,47 +149,50 @@ static __device__ __forceinline__ void aq_planes(const Exl3iAqArgs& a, v2u x, in
 }
 
 // none / silu_mul / gelu_mul / mul / sigmoid_mul: one wave a (row, 128-feature block), read once for every consumer.
-template <int PRE>
+template <int PRE, class CH = R4dUnchained>
 __global__ void __launch_bounds__(256) exl3i_aq_actq_kernel(Exl3iAqArgs a) {
+  if constexpr (CH::on) r4d_chain_wait();
   const int lane = (int)threadIdx.x % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
   const int nkb = a.K / 128;
   const long long task = (long long)blockIdx.x * 8 + wave;
-  if (task >= (long long)a.M * nkb) return;
-  const int row = (int)(task / nkb), kb = (int)(task % nkb);
-  const size_t c = (size_t)kb * 128 + 4 * lane;
-  const unsigned short* const xr = (const unsigned short*)a.x + (size_t)row * a.x_pitch;
-  v2u x;
-  if constexpr (PRE == EXL3I_AQ_PRE_NONE) {
-    x = *(const v2u*)(xr + c);
-  } else {
-    constexpr bool kStacked = (PRE == EXL3I_AQ_PRE_SILU_MUL || PRE == EXL3I_AQ_PRE_GELU_MUL);
-    const v2u g = *(const v2u*)(xr + c);
-    const v2u u = kStacked ? *(const v2u*)(xr + a.K + c)
-                           : *(const v2u*)((const unsigned short*)a.x2 + (size_t)row * a.x2_pitch + c);
-    unsigned short hv[4];
+  if (task < (long long)a.M * nkb) {
+    const int row = (int)(task / nkb), kb = (int)(task % nkb);
+    const size_t c = (size_t)kb * 128 + 4 * lane;
+    const unsigned short* const xr = (const unsigned short*)a.x + (size_t)row * a.x_pitch;
+    v2u x;
+    if constexpr (PRE == EXL3I_AQ_PRE_NONE) {
+      x = *(const v2u*)(xr + c);
+    } else {
+      constexpr bool kStacked = (PRE == EXL3I_AQ_PRE_SILU_MUL || PRE == EXL3I_AQ_PRE_GELU_MUL);
+      const v2u g = *(const v2u*)(xr + c);
+      const v2u u = kStacked ? *(const v2u*)(xr + a.K + c)
+                             : *(const v2u*)((const unsigned short*)a.x2 + (size_t)row * a.x2_pitch + c);
+      unsigned short hv[4];
 #pragma unroll
-    for (int j = 0; j < 4; j++) {
-      const float gf = aq_bf2f((unsigned short)(g[j >> 1] >> (16 * (j & 1))));
-      const float uf = aq_bf2f((unsigned short)(u[j >> 1] >> (16 * (j & 1))));
-      if constexpr (PRE == EXL3I_AQ_PRE_SILU_MUL) {
-        hv[j] = aq_f2bf((gf / (1.0f + expf(-gf))) * uf);
-      } else if constexpr (PRE == EXL3I_AQ_PRE_GELU_MUL) {
-        /* Matches libr4d gelu_mul_quant_i8: 0.5 * g * (1 + tanh(sqrt(2/pi) * (g + 0.044715 * g^3))) * u. */
-        const float av = 0.5f * gf * (1.0f + tanhf(0.7978845608028654f * (gf + 0.044715f * gf * gf * gf)));
-        hv[j] = aq_f2bf(av * uf);
-      } else if constexpr (PRE == EXL3I_AQ_PRE_SIGMOID_MUL) {
-        /* Matches libr4d r4d_fused_quant.hip: round sigmoid(x2) to bf16 before multiplying by x. */
-        const unsigned short sb = aq_f2bf(1.0f / (1.0f + expf(-uf)));
-        hv[j] = aq_f2bf(gf * aq_bf2f(sb));
-      } else {
-        hv[j] = aq_f2bf(gf * uf);
+      for (int j = 0; j < 4; j++) {
+        const float gf = aq_bf2f((unsigned short)(g[j >> 1] >> (16 * (j & 1))));
+        const float uf = aq_bf2f((unsigned short)(u[j >> 1] >> (16 * (j & 1))));
+        if constexpr (PRE == EXL3I_AQ_PRE_SILU_MUL) {
+          hv[j] = aq_f2bf((gf / (1.0f + expf(-gf))) * uf);
+        } else if constexpr (PRE == EXL3I_AQ_PRE_GELU_MUL) {
+          /* Matches libr4d gelu_mul_quant_i8: 0.5 * g * (1 + tanh(sqrt(2/pi) * (g + 0.044715 * g^3))) * u. */
+          const float av = 0.5f * gf * (1.0f + tanhf(0.7978845608028654f * (gf + 0.044715f * gf * gf * gf)));
+          hv[j] = aq_f2bf(av * uf);
+        } else if constexpr (PRE == EXL3I_AQ_PRE_SIGMOID_MUL) {
+          /* Matches libr4d r4d_fused_quant.hip: round sigmoid(x2) to bf16 before multiplying by x. */
+          const unsigned short sb = aq_f2bf(1.0f / (1.0f + expf(-uf)));
+          hv[j] = aq_f2bf(gf * aq_bf2f(sb));
+        } else {
+          hv[j] = aq_f2bf(gf * uf);
+        }
       }
+      x = aq_pack4(hv);
+      if (a.h) *(v2u*)((unsigned short*)a.h + (size_t)row * a.h_pitch + c) = x;
     }
-    x = aq_pack4(hv);
-    if (a.h) *(v2u*)((unsigned short*)a.h + (size_t)row * a.h_pitch + c) = x;
+    aq_planes(a, x, row, kb, lane, PRE == EXL3I_AQ_PRE_NONE && a.x_bf16 == 0);
   }
-  aq_planes(a, x, row, kb, lane, PRE == EXL3I_AQ_PRE_NONE && a.x_bf16 == 0);
+  if constexpr (CH::on) r4d_chain_done();
 }
 
 // x + res (version 5): add_rmsnorm_body's sum, bf16(f32(x) + f32(res)) -- what the norm reads and what xo receives
@@ -202,7 +210,7 @@ static __device__ __forceinline__ unsigned short aq_add(unsigned short x, unsign
 // exl3i_abi.h). One workgroup a row writes xo and h block by block, its reads of the sum of squares behind the barrier;
 // over several, each reads the whole row, so the row's last workgroup to finish (rctr[row], reset by it) writes xo and h
 // whole once every one of them has read x and res.
-__global__ void __launch_bounds__(256) exl3i_aq_rmsnorm_kernel(Exl3iAqArgs a) {
+static __device__ __forceinline__ void exl3i_aq_rmsnorm_body(const Exl3iAqArgs& a) {
   __shared__ float lds[8];
   __shared__ unsigned s_arrived;
   const int lane = (int)threadIdx.x % WAVE32;
@@ -319,6 +327,13 @@ __global__ void __launch_bounds__(256) exl3i_aq_rmsnorm_kernel(Exl3iAqArgs a) {
   }
 }
 
+template <class CH = R4dUnchained>
+__global__ void __launch_bounds__(256) exl3i_aq_rmsnorm_kernel(Exl3iAqArgs a) {
+  if constexpr (CH::on) r4d_chain_wait();
+  exl3i_aq_rmsnorm_body(a);
+  if constexpr (CH::on) r4d_chain_done();
+}
+
 #include "exl3i_slot_table.h"
 
 // The decode band's residual arrival counters (version 5): EXL3I_AQ_XB_MAX_ROWS a (device, stream, xo), zero from module
@@ -354,16 +369,33 @@ extern "C" int exl3i_aq_actq(const Exl3iAqArgs* a, void* stream) {
   Exl3iAqArgs q = *a;
   q.rctr = nullptr;
   void* args[] = {&q};
+  const bool ch = a->chain != 0;
   const void* fn;
   dim3 grid((unsigned)((tasks + 7) / 8));
   switch (a->pre) {
-    case EXL3I_AQ_PRE_NONE: fn = (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_NONE>; break;
-    case EXL3I_AQ_PRE_SILU_MUL: fn = (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_SILU_MUL>; break;
-    case EXL3I_AQ_PRE_GELU_MUL: fn = (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_GELU_MUL>; break;
-    case EXL3I_AQ_PRE_MUL: fn = (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_MUL>; break;
-    case EXL3I_AQ_PRE_SIGMOID_MUL: fn = (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_SIGMOID_MUL>; break;
+    case EXL3I_AQ_PRE_NONE:
+      fn = ch ? (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_NONE, r4dchain>
+              : (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_NONE, R4dUnchained>;
+      break;
+    case EXL3I_AQ_PRE_SILU_MUL:
+      fn = ch ? (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_SILU_MUL, r4dchain>
+              : (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_SILU_MUL, R4dUnchained>;
+      break;
+    case EXL3I_AQ_PRE_GELU_MUL:
+      fn = ch ? (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_GELU_MUL, r4dchain>
+              : (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_GELU_MUL, R4dUnchained>;
+      break;
+    case EXL3I_AQ_PRE_MUL:
+      fn = ch ? (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_MUL, r4dchain>
+              : (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_MUL, R4dUnchained>;
+      break;
+    case EXL3I_AQ_PRE_SIGMOID_MUL:
+      fn = ch ? (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_SIGMOID_MUL, r4dchain>
+              : (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_SIGMOID_MUL, R4dUnchained>;
+      break;
     case EXL3I_AQ_PRE_RMSNORM:   // a row's blocks over several workgroups in the decode band (few rows)
-      fn = (const void*)exl3i_aq_rmsnorm_kernel;
+      fn = ch ? (const void*)exl3i_aq_rmsnorm_kernel<r4dchain>
+              : (const void*)exl3i_aq_rmsnorm_kernel<R4dUnchained>;
       {
         const unsigned gx = (a->M >= 253 && a->M <= 255) ? 256u : (unsigned)a->M;
         grid = dim3(gx, a->M <= EXL3I_AQ_XB_MAX_ROWS ? (unsigned)((a->K / 128 + 7) / 8) : 1u);
@@ -413,15 +445,18 @@ static __device__ __forceinline__ void wdec8_super(const Exl3iA8Args& a, const R
   *(v4u*)(dst + 16) = (v4u){o[4], o[5], o[6], o[7]};
 }
 
-template <class R>
+template <class R, class CH = R4dUnchained>
 __global__ void __launch_bounds__(256) exl3i_a8_wdec8_kernel(Exl3iA8Args a) {
+  if constexpr (CH::on) r4d_chain_wait();
   const int lane = (int)threadIdx.x % WAVE32;
   const int ntc = a.nc / 16, ksuper = a.K / 64;
   const size_t st = (size_t)blockIdx.x * 8 + threadIdx.x / WAVE32;
-  if (st >= (size_t)ntc * ksuper) return;   // wave-uniform
-  const int rt = (int)(st % ntc), ks = (int)(st / ntc);
-  const R plan(lane, a.m);
-  wdec8_super<R>(a, plan, rt, ks, lane);
+  if (st < (size_t)ntc * ksuper) {   // wave-uniform
+    const int rt = (int)(st % ntc), ks = (int)(st / ntc);
+    const R plan(lane, a.m);
+    wdec8_super<R>(a, plan, rt, ks, lane);
+  }
+  if constexpr (CH::on) r4d_chain_done();
 }
 
 template <class R>
@@ -429,7 +464,9 @@ static int wdec8_go(const Exl3iA8Args* a, void* stream) {
   const size_t st = (size_t)(a->nc / 16) * (a->K / 64);
   Exl3iA8Args q = *a;
   void* args[] = {&q};
-  return hipLaunchKernel((const void*)exl3i_a8_wdec8_kernel<R>, dim3((unsigned)((st + 7) / 8)), dim3(256), args, 0,
+  const void* fn = a->chain ? (const void*)exl3i_a8_wdec8_kernel<R, r4dchain>
+                            : (const void*)exl3i_a8_wdec8_kernel<R, R4dUnchained>;
+  return hipLaunchKernel(fn, dim3((unsigned)((st + 7) / 8)), dim3(256), args, 0,
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -476,9 +513,10 @@ extern "C" int exl3i_a8_wdec8(const Exl3iA8Args* a, void* stream) {
 // AMD clang 23 split thread 0 off into an outer loop (its release, then its next claim, behind the loop's barriers)
 // while the block's other threads looped through the barriers on the same stale s_v, and the launch hung; uniform
 // branches leave the compiler no thread-0 path to split off.
-template <class R>
+template <class R, class CH = R4dUnchained>
 __global__ __launch_bounds__(exl3i_8a8::kPWaves * exl3i_8a8::kWave) __attribute__((amdgpu_waves_per_eu(5, 5)))
 void exl3i_a8_gemmd_kernel(exl3i_8a8::Tile p, Exl3iA8Args a, unsigned* ctl) {
+  if constexpr (CH::on) r4d_chain_wait();
   uint32_t bm, bn;
   exl3i_8a8::raster(bm, bn);
   unsigned* const c = ctl + 3u * bn;
@@ -515,6 +553,7 @@ void exl3i_a8_gemmd_kernel(exl3i_8a8::Tile p, Exl3iA8Args a, unsigned* ctl) {
     __hip_atomic_store(c + 1, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     __hip_atomic_store(c + 2, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
   }
+  if constexpr (CH::on) r4d_chain_done();
 }
 
 // The fused GEMM's counters: a block of EXL3I_A8D_CTL a (device, stream, output), zero from module load.
@@ -565,7 +604,9 @@ static int gemmd_go(const Exl3iA8Args* a, unsigned* ctl, void* stream) {
   if (grid.y > 65535u) return RAD_E_SHAPE;
   Exl3iA8Args q = *a;
   void* args[] = {&p, &q, &ctl};
-  return hipLaunchKernel((const void*)exl3i_a8_gemmd_kernel<R>, grid, dim3(kPWaves * kWave), args, 0, (hipStream_t)stream) ==
+  const void* fn = a->chain ? (const void*)exl3i_a8_gemmd_kernel<R, r4dchain>
+                            : (const void*)exl3i_a8_gemmd_kernel<R, R4dUnchained>;
+  return hipLaunchKernel(fn, grid, dim3(kPWaves * kWave), args, 0, (hipStream_t)stream) ==
                  hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 

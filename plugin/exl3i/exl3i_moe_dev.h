@@ -42,6 +42,7 @@ typedef struct Exl3iMoe {
     int32_t   rw;        /* rows a unit: 16 (decode form) or 16 EXL3I_MOE_MT (prefill form) */
     int32_t   max_units; /* grid.y */
     int32_t   rot;       /* the op rotates its input (0: down with h_rot = 1, xr is h itself) */
+    int32_t   chain;     /* 1: emit r4dchain* kernels (rows.c rad_kernel_chain) */
 } Exl3iMoe;
 
 /* The launch (mad, the one codebook; exl3i_moe_mad.hip): the units kernel, the prep kernel (prefill form), the GEMM.

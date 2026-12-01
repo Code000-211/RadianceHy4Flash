@@ -370,3 +370,12 @@ int rad_kernel_reference(int i) {
     return i == EXL3I_N_DENSE_ROWS + 1 || i == EXL3I_N_DENSE_ROWS + 3 ||
            (i >= EXL3I_N_DENSE_ROWS + 7 && i <= EXL3I_N_DENSE_ROWS + 9);
 }
+
+/* Chained dispatch (abi/rad_abi.h RadKernelChainFn): the dense rows (0..1), exl3i_actq (2), and the three device
+ * MoE rows (8..10). Every chained kernel ends its wait with s_dcache_inv (+ s_wait_kmcnt 0 on gfx12) in
+ * exl3i_chain.hip.h, so all six answer 2 (chain_fenced). exl3i_rerank, the embedding gathers, and all host
+ * reference rows stay unchained (0). */
+int rad_kernel_chain(int i) {
+    const int moe0 = EXL3I_N_DENSE_ROWS + 4;   /* 8: exl3i_moe_gate_up, _down, _up */
+    return (i >= 0 && (i < 3 || (i >= moe0 && i <= moe0 + 2))) ? 2 : 0;
+}
