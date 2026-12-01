@@ -2240,7 +2240,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
          * refcounted blocks and is kept. */
         if (s.ckpt_src >= 0) undo_hit(s);
         /* What the restore brought back stays for the next attempt (IPrefixCache::hold). */
-        if (cfg_.prefix_cache) pc_->hold(r);
+        if (cfg_.prefix_cache) pc_->hold(r, &s.chain);
         return rc;
     }
 

@@ -649,7 +649,8 @@ void PrefixCache::take_over(uint64_t session, const std::vector<BlockHash>& hs,
 
 std::vector<BlockHash> PrefixCache::restorable_from(const std::vector<int32_t>& tokens,
                                                     const std::vector<MMContentKey>& mm,
-                                                    int64_t fit, bool* cut) const {
+                                                    int64_t fit, bool* cut,
+                                                    PrefixChain* chain) const {
     std::vector<BlockHash> out;
     if (cut) *cut = false;
     if (!enabled_ || !tiers_ || tokens.empty()) return out;
@@ -657,7 +658,10 @@ std::vector<BlockHash> PrefixCache::restorable_from(const std::vector<int32_t>& 
     /* Only blocks a hit can use: one token must remain, so a prompt ending on a block boundary
      * never reuses its last block (lookup backs off by one). */
     const int64_t n_full = ((int64_t)tokens.size() - 1) / block_size_;
-    std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
+    std::vector<BlockHash> own;
+    if (chain) chain_upto(tokens, mm, n_full, chain);
+    else own = chain_all(tokens, mm, n_full);
+    const std::vector<BlockHash>& hs = chain ? chain->hs : own;
 
     /* Walk as lookup does, past where it stopped, and collect every off-device block on the
      * chain, not just the first run. Stopping at the first gap would make the hit length depend on
@@ -700,11 +704,16 @@ int64_t PrefixCache::restore_room() const {
 }
 
 int64_t PrefixCache::trim_for(const std::vector<int32_t>& tokens,
-                              const std::vector<MMContentKey>& mm, int64_t n_entries) {
+                              const std::vector<MMContentKey>& mm, int64_t n_entries,
+                              PrefixChain* chain) {
     /* Without a host tier a trim erases, and making room for a restore must lose nothing. */
     if (!enabled_ || n_entries <= 0 || !tiers_ || !tiers_->host_on()) return 0;
-    const std::vector<BlockHash> hs = chain_all(tokens, mm, (int64_t)tokens.size() / block_size_);
-    std::unordered_set<BlockHash, BlockHashHash> spare(hs.begin(), hs.end());
+    const int64_t n_full = (int64_t)tokens.size() / block_size_;
+    std::vector<BlockHash> own;
+    if (chain) chain_upto(tokens, mm, n_full, chain);
+    else own = chain_all(tokens, mm, n_full);
+    const std::vector<BlockHash>& hs = chain ? chain->hs : own;
+    std::unordered_set<BlockHash, BlockHashHash> spare(hs.begin(), hs.begin() + (size_t)n_full);
     for (const auto& h : held_) spare.insert(h.first);
     return trim_sparing(n_entries, &spare);
 }
@@ -1263,10 +1272,13 @@ void PrefixCache::unindex_ckpt(uint64_t session, const BlockHash& key) {
 }
 
 void PrefixCache::hold(uint64_t req, const std::vector<int32_t>& tokens,
-                       const std::vector<MMContentKey>& mm) {
+                       const std::vector<MMContentKey>& mm, PrefixChain* chain) {
     if (!enabled_ || !tiers_ || tokens.empty() || holds_.count(req)) return;
     const int64_t n_full = ((int64_t)tokens.size() - 1) / block_size_;
-    const std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
+    std::vector<BlockHash> own;
+    if (chain) chain_upto(tokens, mm, n_full, chain);
+    else own = chain_all(tokens, mm, n_full);
+    const std::vector<BlockHash>& hs = chain ? chain->hs : own;
     std::vector<BlockHash>& mine = holds_[req];
     for (int64_t b = 0; b < n_full; ++b) {
         auto it = map_.find(hs[(size_t)b]);
@@ -1466,12 +1478,16 @@ int PrefixCache::import_snapshot(const BlockHash& key, int64_t pos, uint64_t ses
 }
 
 void PrefixCache::plan_page_in(const std::vector<int32_t>& tokens,
-                               const std::vector<MMContentKey>& mm, PageIn* out) const {
+                               const std::vector<MMContentKey>& mm, PageIn* out,
+                               PrefixChain* chain) const {
     *out = PageIn{};
     if (!enabled_ || !tiers_ || tokens.empty()) return;
     /* The blocks a hit can use (one token must remain), as restorable_from walks them. */
     const int64_t n_full = ((int64_t)tokens.size() - 1) / block_size_;
-    const std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
+    std::vector<BlockHash> own;
+    if (chain) chain_upto(tokens, mm, n_full, chain);
+    else own = chain_all(tokens, mm, n_full);
+    const std::vector<BlockHash>& hs = chain ? chain->hs : own;
     int64_t reach = 0;
     for (int64_t b = 0; b < n_full; ++b) {
         auto it = map_.find(hs[(size_t)b]);

@@ -439,7 +439,8 @@ public:
      * there and blocks past it would come back for nothing; without, at `fit`. */
     std::vector<BlockHash> restorable_from(const std::vector<int32_t>& tokens,
                                            const std::vector<MMContentKey>& mm,
-                                           int64_t fit = INT64_MAX, bool* cut = nullptr) const;
+                                           int64_t fit = INT64_MAX, bool* cut = nullptr,
+                                           PrefixChain* chain = nullptr) const;
     /* Entries a restore can place now: free blocks against the carve over the blocks an entry
      * takes in the group, the least over the cached groups. Lent blocks count, since
      * KVManager::reserve_blocks recalls the loan for them. */
@@ -449,7 +450,7 @@ public:
      * next attempt would restore it again. Only entries whose host copy has landed leave VRAM,
      * so nothing is lost; with no host tier it takes nothing. In entries, as trim(). */
     int64_t trim_for(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
-                     int64_t n_entries);
+                     int64_t n_entries, PrefixChain* chain = nullptr);
 
     /* The tiers lost the bytes. Erases the entry without releasing blocks: an off-device entry
      * owns none, and its recorded ids now belong to other sequences. Installed as
@@ -476,7 +477,8 @@ public:
      * refused gives its hit back with clean entries; without a hold, drop_clean would drop them
      * and every retry would restore the chain again. drop_clean skips held entries until
      * release(); trim and evict_lru still take them. Idempotent per request. */
-    void hold(uint64_t req, const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm);
+    void hold(uint64_t req, const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
+              PrefixChain* chain = nullptr);
     void release(uint64_t req);
     /* Start of a step's admissions. Snapshots the previous step's lookups handed out have been
      * read by its forward by now, and the ones it reserved have been saved into (the engine
@@ -556,7 +558,7 @@ public:
         bool      has_snap = false;
     };
     void plan_page_in(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
-                      PageIn* out) const;
+                      PageIn* out, PrefixChain* chain = nullptr) const;
     /* A store slot for a disk snapshot (the same eviction as reserve_checkpoint), then the read's
      * outcome: ok makes it a snapshot like any other, a failure retires it. */
     int  snap_page_in_slot(const BlockHash& key, int32_t* slot);

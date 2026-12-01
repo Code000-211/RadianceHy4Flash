@@ -226,6 +226,7 @@ struct IPrefixCache {
     /* Keep this waiting request's chain in VRAM until release(). Called when admission is refused
      * after restore(), so the restored chain is not moved out again before the next attempt. */
     virtual void hold(const Request&) {}
+    virtual void hold(const Request& r, PrefixChain*) { hold(r); }
     /* The request finished, failed or was cancelled and holds nothing any more. */
     virtual void release(const Request&) {}
 
@@ -684,30 +685,36 @@ struct PCBinding final : IPrefixCache {
      * says whether the chain was cut; with `whole_only`, a chain that would be cut comes back
      * empty and Declined, and the room made stays for the next attempt. */
     std::vector<BlockHash> restore_plan(const Request& r, uint64_t salt, bool whole_only = false,
-                                        RestoreResult* res = nullptr) {
+                                        RestoreResult* res = nullptr,
+                                        PrefixChain* chain = nullptr) {
         if (res) *res = RestoreResult::Whole;
         request_keys(r, salt, &mm_);
-        std::vector<BlockHash> want = m->restorable_from(r.prompt, mm_);
+        PrefixChain local;
+        PrefixChain* c = chain ? chain : &local;
+        std::vector<BlockHash> want = m->restorable_from(r.prompt, mm_, INT64_MAX, nullptr, c);
         const int64_t need = (int64_t)want.size() - m->restore_room();
         if (need <= 0) return want;
-        const int64_t k = m->trim_for(r.prompt, mm_, need);
-        if (k < need && flush_fn && flush_fn()) (void)m->trim_for(r.prompt, mm_, need - k);
+        const int64_t k = m->trim_for(r.prompt, mm_, need, c);
+        if (k < need && flush_fn && flush_fn()) (void)m->trim_for(r.prompt, mm_, need - k, c);
         /* Landing copies may have moved records; take the chain again against the room made. */
         if (whole_only) {
-            want = m->restorable_from(r.prompt, mm_);
+            want = m->restorable_from(r.prompt, mm_, INT64_MAX, nullptr, c);
             if ((int64_t)want.size() <= m->restore_room()) return want;
             if (res) *res = RestoreResult::Declined;
             return {};
         }
         bool cut = false;
-        want = m->restorable_from(r.prompt, mm_, m->restore_room(), &cut);
+        want = m->restorable_from(r.prompt, mm_, m->restore_room(), &cut, c);
         if (cut && res) *res = RestoreResult::Cut;
         return want;
     }
     void begin_step() override { m->begin_step(); }
     void hold(const Request& r) override {
+        hold(r, nullptr);
+    }
+    void hold(const Request& r, PrefixChain* chain) override {
         request_keys(r, salt_id, &mm_);
-        m->hold(r.id, r.prompt, mm_);
+        m->hold(r.id, r.prompt, mm_, chain);
     }
     void release(const Request& r) override { m->release(r.id); }
     const std::vector<int32_t>& cached_groups() const override { return m->cached_groups(); }
