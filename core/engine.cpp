@@ -1639,9 +1639,32 @@ int Engine::step_loop() {
         if (st < 0) return fail_loop(st);
         /* Then the next step's forward pass, before this step is read back. Its rows continue from
          * the card's acceptance and verify the new drafts; its sampler waits for this step's
-         * commit. The card runs straight on while the host waits, commits and stages. */
-        st = issue_ahead(&ahead);
-        if (st < 0) return fail_loop(st);
+         * commit. The card runs straight on while the host waits, commits and stages.
+         *
+         * D-09: when adaptive-depth block drafting would block inside block_depth_decide() waiting
+         * for the drafter's walk laws (depth_ev_[0]) and the step's tokens are already copied
+         * ahead of the drafter passes (so.early), defer the decision until after collect_step()
+         * and sched_.commit(): collect_step() waits only on tok_end_ and streams the accepted
+         * tokens to clients ~4-6 ms earlier while the card runs the drafter passes, and
+         * finish_block_drafter() runs block_depth_decide() once step_end_ lands. */
+        bool defer_ahead = false;
+        if (pipelining_ && !embedding_ && so.early && block_depth_pending_ &&
+            block_rows_ > 0 && block_steps_ > 0 &&
+            !flex_pending_.load(std::memory_order_acquire) &&
+            !quiet_pending_.load(std::memory_order_acquire)) {
+            bool any_law = false;
+            for (int i = 0; i < block_rows_; ++i)
+                any_law |= couple_draw_stage_[(size_t)i].mode == 1;
+            if (any_law) {
+                const int q = rad_event_query(depth_ev_[0]);
+                if (q < 0) return fail_loop(q);
+                defer_ahead = (q == 0);
+            }
+        }
+        if (!defer_ahead) {
+            st = issue_ahead(&ahead);
+            if (st < 0) return fail_loop(st);
+        }
         st = embedding_ ? collect_pooled(b, so) : collect_step(b, so);
         if (t_on) phase_mark(PH_COLLECT);
         if (st < 0) return fail_loop(st);
