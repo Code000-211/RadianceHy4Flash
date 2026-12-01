@@ -1732,8 +1732,11 @@ __device__ __forceinline__ void moe_down_dec_body(R4D_MOEDD_PARAMS, const RadW2L
         const bool tail = (mode & kModeW2Tail) != 0u;
         if (!r4d_w2::mine(w2, e, tail)) return;       /* the table entries are loaded beside it */
         if (tail) {
-            Wp0  = (const uint8_t*)r4d_w2::where(w2, e, Wp0);
-            Wsp0 = (const uint16_t*)r4d_w2::where(w2, e, Wsp0);
+            const void* pw = Wp0;
+            const void* ps = Wsp0;
+            r4d_w2::where_pair(w2, e, pw, ps);
+            Wp0  = (const uint8_t*)pw;
+            Wsp0 = (const uint16_t*)ps;
         }
     }
     const uint8_t*  Wp   = uw_ptr<UW>(Wp0);

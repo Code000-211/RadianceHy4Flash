@@ -369,8 +369,7 @@ __device__ __forceinline__ uint32_t moe_iqr_body(const uint32_t bx, R4D_MOEIQR_P
         if (!r4d_w2::mine(L, e, tail)) return ntiles;
         if (tail) {
             bool ring = false;
-            pw = r4d_w2::where(L, e, pw, &ring);
-            ps = r4d_w2::where(L, e, ps);
+            r4d_w2::where_pair(L, e, pw, ps, &ring);
             /* One count a posted unit: gate_up's block of the run's first tile and columns. */
             if (!a_sorted && tid == 0u && blockIdx.y == 0u && s_sel[3] == 0u &&
                 (uint32_t)L->mask[e] >= RAD_W2_COPY0 && L->stats)
