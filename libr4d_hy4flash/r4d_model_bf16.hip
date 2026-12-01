@@ -2235,6 +2235,83 @@ extern "C" int r4d_rad_scatter_rows_bf16(const RadArgs* a, RadStream stream) {
  * one [T, 5 * n_embd] row. */
 enum { CS_X = 0, CS_Y };
 
+/* K-47: flattened, vectorized 16-byte 2D copy kernel (plain and chained). Replaces
+ * hipMemcpy2DAsync for same-dtype `cast` copies so narrow rows (e.g. 128B x 32768) pack all
+ * 256 threads per block instead of wasting 248/256 lanes, and chains at decode/DFly2 sizes. */
+template <bool CONTIG, class CH>
+__global__ __launch_bounds__(256) void copy2d_vec16_kernel(
+    uint4* __restrict__ dst, const uint4* __restrict__ src,
+    uint32_t dp16, uint32_t sp16, uint32_t w16, int w16_shift, uint64_t total) {
+    if constexpr (CH::on) r4d_chain_wait_vec();
+    const uint64_t stride = (uint64_t)gridDim.x * 256u;
+    for (uint64_t i = (uint64_t)blockIdx.x * 256u + threadIdx.x; i < total; i += stride) {
+        if constexpr (CONTIG) {
+            dst[i] = src[i];
+        } else {
+            const uint64_t r = w16_shift >= 0 ? (i >> w16_shift) : (i / w16);
+            const uint32_t c = w16_shift >= 0 ? (uint32_t)(i & (w16 - 1u)) : (uint32_t)(i - r * w16);
+            dst[r * dp16 + c] = src[r * sp16 + c];
+        }
+    }
+    if constexpr (CH::on) r4d_chain_done();
+}
+
+template <class CH>
+__global__ __launch_bounds__(256) void copy2d_u16_kernel(
+    uint16_t* __restrict__ dst, const uint16_t* __restrict__ src,
+    uint32_t dp2, uint32_t sp2, uint32_t w2, uint64_t total) {
+    if constexpr (CH::on) r4d_chain_wait_vec();
+    const uint64_t stride = (uint64_t)gridDim.x * 256u;
+    for (uint64_t i = (uint64_t)blockIdx.x * 256u + threadIdx.x; i < total; i += stride) {
+        const uint64_t r = i / w2;
+        const uint32_t c = (uint32_t)(i - r * w2);
+        dst[r * dp2 + c] = src[r * sp2 + c];
+    }
+    if constexpr (CH::on) r4d_chain_done();
+}
+
+static int copy2d_emit(long dst, long src, long long dpitch, long long spitch,
+                       long long width, long long height, RadStream s, bool chain) {
+    if (width <= 0 || height <= 0) return RAD_OK;
+    if (((dst | src | dpitch | spitch | width) & 15LL) == 0LL &&
+        dpitch <= (long long)UINT32_MAX * 16LL && spitch <= (long long)UINT32_MAX * 16LL &&
+        width <= (long long)UINT32_MAX * 16LL) {
+        const uint32_t w16  = (uint32_t)(width >> 4);
+        const uint32_t dp16 = (uint32_t)(dpitch >> 4);
+        const uint32_t sp16 = (uint32_t)(spitch >> 4);
+        const uint64_t total = (uint64_t)height * (uint64_t)w16;
+        uint64_t nb = (total + 255ull) / 256ull;
+        if (nb > 2048ull) nb = 2048ull;
+        const bool contig = (dp16 == w16 && sp16 == w16);
+        const int shift = (w16 && (w16 & (w16 - 1u)) == 0u) ? __builtin_ctz(w16) : -1;
+        if (contig) {
+            return R4D_EMIT(s, (chain ? copy2d_vec16_kernel<true, r4dchain>
+                                      : copy2d_vec16_kernel<true, R4dUnchained>),
+                            dim3((uint32_t)nb), dim3(256), 0,
+                            (uint4*)dst, (const uint4*)src, dp16, sp16, w16, shift, total);
+        }
+        return R4D_EMIT(s, (chain ? copy2d_vec16_kernel<false, r4dchain>
+                                  : copy2d_vec16_kernel<false, R4dUnchained>),
+                        dim3((uint32_t)nb), dim3(256), 0,
+                        (uint4*)dst, (const uint4*)src, dp16, sp16, w16, shift, total);
+    }
+    if (((dst | src | dpitch | spitch | width) & 1LL) == 0LL &&
+        dpitch <= (long long)UINT32_MAX * 2LL && spitch <= (long long)UINT32_MAX * 2LL &&
+        width <= (long long)UINT32_MAX * 2LL) {
+        const uint32_t w2  = (uint32_t)(width >> 1);
+        const uint32_t dp2 = (uint32_t)(dpitch >> 1);
+        const uint32_t sp2 = (uint32_t)(spitch >> 1);
+        const uint64_t total = (uint64_t)height * (uint64_t)w2;
+        uint64_t nb = (total + 255ull) / 256ull;
+        if (nb > 2048ull) nb = 2048ull;
+        return R4D_EMIT(s, (chain ? copy2d_u16_kernel<r4dchain> : copy2d_u16_kernel<R4dUnchained>),
+                        dim3((uint32_t)nb), dim3(256), 0,
+                        (uint16_t*)dst, (const uint16_t*)src, dp2, sp2, w2, total);
+    }
+    return r4d_p2p_copy2d(dst, src, (long)dpitch, (long)spitch, (long)width, (long)height,
+                          (long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
+}
+
 extern "C" int r4d_rad_cast(const RadArgs* a, RadStream s) {
     const RadTensor* x = r4d_opt(a, CS_X);
     const RadTensor* y = r4d_opt(a, CS_Y);
@@ -2285,8 +2362,9 @@ extern "C" int r4d_rad_cast(const RadArgs* a, RadStream s) {
      * while the source holds the live rows, so the source need only have at least as many. */
     if (M <= 0 || Mx < M) return R4D_NO(RAD_E_SHAPE);
 
-    return r4d_p2p_copy2d(r4d_addr(y), r4d_addr(x), y_ld * es, x_ld * es, n * es, M,
-                          (long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 &&
+                    (uint64_t)M * (uint64_t)n * (uint64_t)es <= (1ull << 20);
+    return copy2d_emit(r4d_addr(y), r4d_addr(x), y_ld * es, x_ld * es, n * es, M, s, ch);
 }
 
 /* ------------------------------------------------------------------ rmsnorm */

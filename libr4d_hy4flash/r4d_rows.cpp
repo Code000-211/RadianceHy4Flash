@@ -10249,7 +10249,8 @@ extern "C" int rad_kernel_chain(int i) {
         "dfly_sel_i32", "gemm_bf16_nt_bias_tiled", "mla_row_norm_rope_store_bf16",
         /* ...and the small rows of DFly2's draft pass (a launch-bound pass: 33 % idle): its index
          * and fill rows, the f32 narrowing, the layer scale and the draft cache's row scatter */
-        "ar_gather_2rank", "iota", "fill_bf16", "fill_f32", "fill_i32", "cast_f32_bf16", "mul_weight_bf16",
+        "ar_gather_2rank", "iota", "fill_bf16", "fill_f32", "fill_i32",
+        "cast_bf16_bf16", "cast_f32_f32", "cast_i32_i32", "cast_f32_bf16", "mul_weight_bf16",
         "scatter_rows_u8", "scatter_rows_bf16", "cast_rowtopk_f32", "rowtopk_merge",
         /* the 128-group rotated int8 and E4M3 quantisers where the architecture asks for their chained
          * forms (`chained` 1): Hy4-flash's int8 trunk, every GEMM around them chained (gpu-mini
