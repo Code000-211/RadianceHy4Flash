@@ -483,6 +483,10 @@ void Ctx::sync_residency() {
     if (ch.empty()) return;
     for (rad_weight w : ch) {
         if ((size_t)w < w_direct_.size() && w_direct_[w]) ++dense_epoch_;
+        if (w2_) {
+            const WeightSlot* s = residency_->lookup(w);
+            w2_on_residency(w, s ? s->ptr : ((size_t)w < w_tmpl_.size() ? w_tmpl_[w].data : nullptr));
+        }
         if ((size_t)w >= wmemb_head_.size()) continue;
         for (int32_t m = wmemb_head_[w]; m >= 0; m = wmemb_[(size_t)m].next) {
             WeightTable& t = wtabs_[(size_t)wmemb_[(size_t)m].slot];

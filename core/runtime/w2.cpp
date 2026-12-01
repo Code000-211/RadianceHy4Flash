@@ -6,11 +6,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cpuid.h>
 #include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
-#include <x86intrin.h>
 #include <pthread.h>
 
 namespace rad {
@@ -58,7 +56,6 @@ constexpr uint64_t kW2MaxUnit = (uint64_t)64 << 20;
 constexpr int64_t kW2Behind = 2;
 /* How long the serving thread keeps polling after the last pass that carried the form. */
 constexpr int64_t kW2ActiveNs = 50'000'000;
-constexpr uint32_t kW2NapCycles = 100000;      /* ~25 us of MWAITX */
 /* The done words behind the ring: one a group, a cache line apart (in uint32_t). */
 constexpr int64_t kW2DoneStride = 16;
 constexpr int64_t kW2DoneBytes  = 4096;
@@ -67,35 +64,23 @@ int64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-bool have_mwaitx() {
-    static const bool have = [] {
-        unsigned a, b, c, d;
-        return __get_cpuid(0x80000001u, &a, &b, &c, &d) && ((c >> 29) & 1u);
-    }();
-    return have;
-}
-__attribute__((target("mwaitx"))) void arm(const volatile void* line) {
-    _mm_monitorx(const_cast<void*>(line), 0, 0);
-}
-__attribute__((target("mwaitx"))) void nap() { _mm_mwaitx(2 /* timer on */, 0, kW2NapCycles); }
 
-/* Waits until done() holds, `line` being where the awaited store lands; false once `until` (ns)
- * passed or *stop was set. The clock is read every 64 naps or 1024 pauses. */
+inline bool in_pools(const RadW2Pools& pl, uint64_t p) {
+    for (int i = 0; i < pl.n && i < RAD_W2_MAX_POOLS; ++i)
+        if (p >= pl.lo[i] && p < pl.hi[i]) return true;
+    return false;
+}
+
+/* Waits until done() holds; false once `until` (ns) passed or *stop was set.
+ * Uses a tight _mm_pause() spin while active (w2_serve parks on x.cv once active_until
+ * elapses), avoiding _mm_mwaitx dead-sleeps on already-written lines and wakeup latency. */
 template <class Done>
-bool wait_for(const volatile void* line, Done done, int64_t until, const std::atomic<bool>& stop) {
+bool wait_for(Done done, int64_t until, const std::atomic<bool>& stop) {
     if (done()) return true;
-    const bool mw = have_mwaitx();
-    const uint32_t mask = mw ? 63u : 1023u;
     for (uint32_t k = 1;; ++k) {
-        if (mw) {
-            arm(line);
-            if (done()) return true;
-            nap();
-        } else {
-            _mm_pause();
-        }
+        _mm_pause();
         if (done()) return true;
-        if ((k & mask) == 0 && (stop.load(std::memory_order_relaxed) || now_ns() > until)) return false;
+        if ((k & 1023u) == 0 && (stop.load(std::memory_order_relaxed) || now_ns() > until)) return false;
     }
 }
 
@@ -109,7 +94,7 @@ void Ctx::w2_free(W2State& x) {
     if (x.done_base) rad_dev_free_uncached(x.done_base);
     for (void* p : {(void*)x.layers, (void*)x.head, (void*)x.stats})
         if (p) rad_dev_free(p, RAD_MEM_DEVICE);
-    for (void* p : {(void*)x.box, (void*)x.stats_h})
+    for (void* p : {(void*)x.layers_h, (void*)x.box, (void*)x.stats_h})
         if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
 }
 
@@ -155,11 +140,12 @@ void Ctx::w2_open(const W2Config& cfg, const uint64_t* lo, const uint64_t* hi, c
         x->done = x->ring ? (uint32_t*)(x->ring + ring) : nullptr;
     }
     x->layers  = (RadW2Layer*)rad_dev_alloc(nl * (int64_t)sizeof(RadW2Layer), RAD_MEM_DEVICE);
+    x->layers_h = (RadW2Layer*)rad_dev_alloc(nl * (int64_t)sizeof(RadW2Layer), RAD_MEM_HOST_PINNED);
     x->head    = (uint32_t*)rad_dev_alloc(4, RAD_MEM_DEVICE);
     x->stats   = (RadW2Stats*)rad_dev_alloc((int64_t)sizeof(RadW2Stats), RAD_MEM_DEVICE);
     x->box     = (RadW2Box*)rad_dev_alloc((int64_t)sizeof(RadW2Box) * RAD_W2_BOXES, RAD_MEM_HOST_PINNED);
     x->stats_h = (RadW2Stats*)rad_dev_alloc((int64_t)sizeof(RadW2Stats), RAD_MEM_HOST_PINNED);
-    const bool ok = x->ring && x->done && x->layers && x->head && x->stats && x->box && x->stats_h &&
+    const bool ok = x->ring && x->done && x->layers && x->layers_h && x->head && x->stats && x->box && x->stats_h &&
                     rad_memset_async(x->done, 0, kW2DoneBytes, stream_) >= 0 &&
                     rad_memset_async(x->layers, 0, nl * (int64_t)sizeof(RadW2Layer), stream_) >= 0 &&
                     rad_memset_async(x->head, 0, 4, stream_) >= 0 &&
@@ -175,6 +161,7 @@ void Ctx::w2_open(const W2Config& cfg, const uint64_t* lo, const uint64_t* hi, c
     std::memset(x->stats_h, 0, sizeof(RadW2Stats));
     x->n_layers = (int)nl;
     x->bound.assign((size_t)nl, 0);
+    x->has_host.assign((size_t)nl, 0);
     W2State* xs = x.get();
     x->thr = std::thread([this, xs] { w2_serve(*xs); });
     uint8_t km[RAD_W2_MAX_EXPERT + 1];
@@ -242,7 +229,25 @@ uint64_t Ctx::w2_epoch() const { return w2_ ? w2_->epoch : 0; }
  * this group three routed layers ago, and the DMA engine has rewritten the slots since. Nothing
  * reads a slot between this acquire and the tail's own reads behind its done word. */
 void Ctx::w2_tail() {
-    if (w2_ && w2_->ring_cached) rad_dev_acquire_next();
+    if (!w2_ || !w2_->ring_cached) return;
+    const W2State& x = *w2_;
+    /* Skip the system-scope acquire on layers with no experts in any host pinned pool
+     * (guaranteed 0 misses -> the tail never reads the cached ring). */
+    if (x.cur_layer >= 0 && x.cur_layer < x.n_layers && !x.has_host[(size_t)x.cur_layer])
+        return;
+    rad_dev_acquire_next();
+}
+
+void Ctx::w2_on_residency(rad_weight w, const void* ptr) {
+    if (!w2_ || !ptr) return;
+    W2State& x = *w2_;
+    if ((size_t)w >= x.w_layer.size()) return;
+    const int lay = x.w_layer[w];
+    if (lay < 0 || lay >= x.n_layers) return;
+    if (!x.has_host[(size_t)lay] && in_pools(x.pools, (uint64_t)(uintptr_t)ptr)) {
+        x.has_host[(size_t)lay] = 1;
+        ++x.epoch;
+    }
 }
 
 /* A pass that carries the form is about to run (issued or played): the serving thread polls. */
@@ -271,7 +276,7 @@ void Ctx::w2_serve(W2State& x) {
         if (x.stop) return;
         volatile RadW2Box* b = x.box + next % RAD_W2_BOXES;
         const int64_t until = x.active_until.load(std::memory_order_relaxed);
-        if (!wait_for(&b->seq, [&] { return (int32_t)(b->seq - next) >= 0; }, until, x.stop)) continue;
+        if (!wait_for([&] { return (int32_t)(b->seq - next) >= 0; }, until, x.stop)) continue;
         std::atomic_thread_fence(std::memory_order_acquire);
         if (b->seq != next) {
             /* The plans ran a ring ahead of this thread: take up at the newest post. */
@@ -296,7 +301,7 @@ void Ctx::w2_serve(W2State& x) {
             return snap.seq == seq && snap.n >= 1 && snap.n <= RAD_W2_MAX_COPY &&
                    rad_w2_box_sum(seq, snap.n, snap.group, snap.jobs) == snap.sum;
         };
-        if (!wait_for(&b->sum, whole, now_ns() + 200'000, x.stop)) {
+        if (!wait_for(whole, now_ns() + 200'000, x.stop)) {
             x.dropped.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
@@ -336,9 +341,29 @@ void* Ctx::w2_layer(int layer, const rad_weight* first, int64_t n_place, int64_t
     if (rows < x.cfg.min_rows || layer < 0 || layer >= x.n_layers || !first || n_place <= 0 ||
         n_place > RAD_W2_MAX_EXPERT)
         return nullptr;
+    auto peek_ptr = [&](rad_weight w) -> const void* {
+        if ((size_t)w >= w_tmpl_.size()) return nullptr;
+        const void* p = w_tmpl_[w].data;
+        if (residency_) {
+            if (const WeightSlot* s = residency_->lookup(w)) p = s->ptr;
+        }
+        return p;
+    };
+    bool any_host = false;
+    for (int64_t p = 0; p < n_place; ++p) {
+        const rad_weight w = first[p];
+        if (!w || (size_t)w >= wmemb_head_.size() || wmemb_head_[w] < 0) continue;
+        const WMemb& m = wmemb_[(size_t)wmemb_head_[w]];
+        if (m.next >= 0) continue;
+        const void* ptr = peek_ptr(w);
+        if (ptr && in_pools(x.pools, (uint64_t)(uintptr_t)ptr)) {
+            any_host = true;
+            break;
+        }
+    }
     if (!x.bound[(size_t)layer]) {
-        auto L = std::make_unique<RadW2Layer>();
-        std::memset(L.get(), 0, sizeof(RadW2Layer));
+        RadW2Layer* L = x.layers_h + layer;
+        std::memset(L, 0, sizeof(RadW2Layer));
         for (int64_t p = 0; p < n_place; ++p) {
             const rad_weight w = first[p];
             if (!w || (size_t)w >= wmemb_head_.size() || wmemb_head_[w] < 0) continue;
@@ -347,6 +372,8 @@ void* Ctx::w2_layer(int layer, const rad_weight* first, int64_t n_place, int64_t
             const WeightTable& t = wtabs_[(size_t)m.slot];
             if (!t.dev) return nullptr;                     /* not bound yet: a later pass */
             L->ent[p] = (const uint64_t*)((void**)t.dev + m.entry);
+            if ((size_t)w >= x.w_layer.size()) x.w_layer.resize((size_t)w + 1, -1);
+            x.w_layer[w] = (int16_t)layer;
         }
         const int g = layer % RAD_W2_GROUPS;
         L->magic = RAD_W2_MAGIC;
@@ -360,15 +387,20 @@ void* Ctx::w2_layer(int layer, const rad_weight* first, int64_t n_place, int64_t
         L->group = (uint32_t)g;
         L->pools = x.pools;
         w2_fill_kmax(x.cfg, L->kmax);
-        /* Once per layer, at an issue: this host wait is off the step path, and off the tape. */
+        /* Once per layer, at an issue: staged from persistent pinned host memory (layers_h),
+         * so no rad_stream_sync is needed -- ordered in-stream ahead of the router launch. */
         if (rec_) tape_pause(true);
-        const bool wrote = rad_memcpy_async(x.layers + layer, L.get(), sizeof(RadW2Layer), stream_) >= 0 &&
-                           rad_stream_sync(stream_) >= 0;
+        const bool wrote = rad_memcpy_async(x.layers + layer, L, sizeof(RadW2Layer), stream_) >= 0;
         if (rec_) tape_pause(false);
         if (!wrote) return nullptr;
         x.bound[(size_t)layer] = 1;
+        x.has_host[(size_t)layer] = any_host ? 1 : 0;
+        ++x.epoch;
+    } else if (x.has_host[(size_t)layer] != (any_host ? 1 : 0)) {
+        x.has_host[(size_t)layer] = any_host ? 1 : 0;
         ++x.epoch;
     }
+    x.cur_layer = layer;
     if (rec_) rec_->w2 = true;
     w2_kick();
     return x.layers + layer;
