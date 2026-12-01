@@ -132,6 +132,8 @@ if(RAD_HIP_FOUND AND EXL3I_TARGETS)
       exl3i_nt_mad_frac.hip
       exl3i_moe_mad_int.hip
       exl3i_moe_mad_frac.hip
+      exl3i_moe_mad_fused_nw2.hip
+      exl3i_moe_mad_fused_nw3.hip
       exl3i_a8_prep.hip
       exl3i_a8_gemm.hip
       exl3i_rerank.hip

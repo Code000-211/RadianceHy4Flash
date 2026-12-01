@@ -49,6 +49,43 @@ typedef struct Exl3iMoe {
  * RAD_OK or a negative RAD_E_*; never allocates or synchronises. */
 int exl3i_launch_moe_mad(const Exl3iMoe* a, void* stream);
 
+/* Fused moe_exl3_gate_up_down (decode M <= 16, W <= 2944): one workgroup per unit (256 threads), h_rot staged in LDS
+ * at byte 16384 (16384 + rw * (W + 8) * 2 <= 65536), supporting independent R_gu (base.q.m) and R_dn (m_dn), limit,
+ * glu, and r4dchain. */
+#ifndef EXL3I_MOE_FUSED_MAX_W
+#define EXL3I_MOE_FUSED_MAX_W 2944
+#endif
+#ifndef EXL3I_MOE_FUSED_RW16_MAX_W
+#define EXL3I_MOE_FUSED_RW16_MAX_W 1408
+#endif
+static inline int exl3i_moe_fused_rw(int64_t W) {
+    return W <= EXL3I_MOE_FUSED_RW16_MAX_W ? 16 : 8;
+}
+
+typedef struct Exl3iMoeDnCls {
+    const void* codes;
+    const void* suh;
+    const void* svh;
+    int64_t     codes_s0;
+    int64_t     suh_s0;
+    int64_t     svh_s0;
+} Exl3iMoeDnCls;
+
+typedef struct Exl3iMoeFused {
+    Exl3iMoe      base;       /* gate_up weight + x, y [T, D], sorted, off, xr, T, n_tok, n_expert, top_k, n_class, y_cols=D, x_bf16, limit, glu */
+    Exl3iMoeDnCls dn_cls[2];  /* down projection class tables [D, W] at rate m_dn */
+    int32_t       m_dn;       /* down rate m / 16 */
+    int32_t       W;          /* intermediate width N / 2 */
+} Exl3iMoeFused;
+
+#ifdef __cplusplus
+static_assert(sizeof(Exl3iMoeFused) <= 768, "Exl3iMoeFused must fit 768 B (kKargMax / RAD_CHAIN_KARG_OFF)");
+#else
+_Static_assert(sizeof(Exl3iMoeFused) <= 768, "Exl3iMoeFused must fit 768 B (kKargMax / RAD_CHAIN_KARG_OFF)");
+#endif
+
+int exl3i_launch_moe_fused_mad(const Exl3iMoeFused* a, void* stream);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif

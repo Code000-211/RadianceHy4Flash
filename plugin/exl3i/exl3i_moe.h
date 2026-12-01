@@ -6,30 +6,34 @@
 #include "exl3i.h"
 #include "exl3i_moe_abi.h"
 
-#if EXL3I_MOE_IFACE_VERSION != 6
-#error "exl3i's routed-expert rows are written against EXL3I_MOE_IFACE_VERSION 6 (include/exl3i_moe_abi.h)"
+#if EXL3I_MOE_IFACE_VERSION != 7
+#error "exl3i's routed-expert rows are written against EXL3I_MOE_IFACE_VERSION 7 (include/exl3i_moe_abi.h)"
 #endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* the host reference (moe_ref.c): op = EXL3I_MOE_GATE_UP / _DOWN / _UP; tables in the container's form */
+/* the host reference (moe_ref.c): op = EXL3I_MOE_GATE_UP / _DOWN / _UP / _GUD; tables in the container's form */
 int exl3i_moe_ref_launch(const RadArgs* a, int op);
 int exl3i_moe_ref_gate_up(const RadArgs* a, RadStream s);
 int exl3i_moe_ref_down(const RadArgs* a, RadStream s);
 int exl3i_moe_ref_up(const RadArgs* a, RadStream s);
+int exl3i_moe_ref_gud(const RadArgs* a, RadStream s);
 
 /* the device rows (moe.c) */
 int     exl3i_moe_gu_launch(const RadArgs* a, RadStream s);
 int     exl3i_moe_dn_launch(const RadArgs* a, RadStream s);
 int     exl3i_moe_up_launch(const RadArgs* a, RadStream s);
+int     exl3i_moe_gud_launch(const RadArgs* a, RadStream s);
 int64_t exl3i_moe_gu_scratch(const RadArgs* a);
 int64_t exl3i_moe_dn_scratch(const RadArgs* a);
 int64_t exl3i_moe_up_scratch(const RadArgs* a);
+int64_t exl3i_moe_gud_scratch(const RadArgs* a);
 int     exl3i_moe_gu_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int     exl3i_moe_dn_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int     exl3i_moe_up_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int     exl3i_moe_gud_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 #define EXL3I_MOE_HOOKS(tag)                                                                                            \
     int exl3i_moe_##tag##_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,       \
                                  const RadTensor* planes, int n_planes, RadLayout* out);                               \
@@ -40,6 +44,7 @@ int     exl3i_moe_up_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* 
 EXL3I_MOE_HOOKS(gu)
 EXL3I_MOE_HOOKS(dn)
 EXL3I_MOE_HOOKS(up)
+EXL3I_MOE_HOOKS(gud)
 #undef EXL3I_MOE_HOOKS
 
 #ifdef __cplusplus

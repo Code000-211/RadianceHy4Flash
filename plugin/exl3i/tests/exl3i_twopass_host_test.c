@@ -48,15 +48,17 @@ static uint16_t f2h(float f) { return exl3_half_from_double((double)f); }
 static float h2f(uint16_t h) { return exl3_half_to_float(h); }
 
 /* ---------------------------------------------------------------- the device launchers, stubbed */
-static int n_nt[4], n_actq, n_wdec, n_gemm, n_mad, n_moe;
+static int n_nt[4], n_actq, n_wdec, n_gemm, n_mad, n_moe, n_moe_fused;
 static Exl3iGemm last_nt, last_mad;
 static Exl3iA8Args last_actq, wdec_log[64], gemm_log[64];
 static Exl3iMoe last_moe;
-static void reset_calls(void) { n_nt[3] = n_actq = n_wdec = n_gemm = n_mad = n_moe = 0; }
+static Exl3iMoeFused last_moe_fused;
+static void reset_calls(void) { n_nt[3] = n_actq = n_wdec = n_gemm = n_mad = n_moe = n_moe_fused = 0; }
 int exl3i_launch_nt_mad(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[3]; last_nt = *a; return RAD_OK; }
 int exl3i_launch_mad_gemv(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_mad; last_mad = *a; return RAD_OK; }
 /* the routed-expert rows' (rows.c lists them; moe.c is compiled in) */
 int exl3i_launch_moe_mad(const Exl3iMoe* a, void* s) { (void)s; ++n_moe; last_moe = *a; return RAD_OK; }
+int exl3i_launch_moe_fused_mad(const Exl3iMoeFused* a, void* s) { (void)s; ++n_moe_fused; last_moe_fused = *a; return RAD_OK; }
 /* exl3i_rerank's (rows.c lists its row; rerank.c is compiled in): not exercised here (tests/exl3i_rerank_host_test.c) */
 int exl3i_launch_rerank(const Exl3iRerankCall* c, void* s) { (void)c; (void)s; return RAD_OK; }
 /* the embedding gathers' device launchers (embed_exl3i.hip, embed_tq.hip; rows.c lists their rows): not built here, and not
@@ -1028,9 +1030,9 @@ extern int rad_kernel_reference(int i);
 extern int rad_kernel_chain(int i);
 static void test_row_flags(void) {
     const int n0 = CHECKS;
-    int i, u = -1, d = -1, up = -1;
+    int i, u = -1, d = -1, up = -1, gud = -1;
     const int n = rad_kernel_count();
-    check(n == 14, "rows.c: the table's count");
+    check(n == 16, "rows.c: the table's count");
     for (i = 0; i < n; ++i) {
         const int ok = rad_kernel_concurrent(i);
         const char* name = rad_kernel_at(i)->name;
@@ -1041,21 +1043,22 @@ static void test_row_flags(void) {
         if (!strcmp(name, "exl3i_moe_gate_up")) u = i;
         if (!strcmp(name, "exl3i_moe_down")) d = i;
         if (!strcmp(name, "exl3i_moe_up")) up = i;
+        if (!strcmp(name, "exl3i_moe_gate_up_down")) gud = i;
     }
-    check(u == 8 && d == 9 && up == 10, "the device MoE rows sit at table indices 8, 9 and 10");
-    check(rad_kernel_concurrent(u) && rad_kernel_concurrent(d) && rad_kernel_concurrent(up),
+    check(u == 8 && d == 9 && up == 10 && gud == 11, "the device MoE rows sit at table indices 8, 9, 10 and 11");
+    check(rad_kernel_concurrent(u) && rad_kernel_concurrent(d) && rad_kernel_concurrent(up) && rad_kernel_concurrent(gud),
           "the device MoE rows are concurrent");
-    check(!rad_kernel_concurrent(11) && !rad_kernel_concurrent(12) && !rad_kernel_concurrent(13),
+    check(!rad_kernel_concurrent(12) && !rad_kernel_concurrent(13) && !rad_kernel_concurrent(14) && !rad_kernel_concurrent(15),
           "the host MoE references stay ordered");
-    check(rad_kernel_reference(11) && rad_kernel_reference(12) && rad_kernel_reference(13),
+    check(rad_kernel_reference(12) && rad_kernel_reference(13) && rad_kernel_reference(14) && rad_kernel_reference(15),
           "the host MoE rows are marked as references");
-    /* rad_kernel_chain: 2 (chain_fenced) for {0, 1, 2, 8, 9, 10}, 0 otherwise and out-of-range */
+    /* rad_kernel_chain: 2 (chain_fenced) for {0, 1, 2, 8, 9, 10, 11}, 0 otherwise and out-of-range */
     check(rad_kernel_chain(0) == 2 && rad_kernel_chain(1) == 2 && rad_kernel_chain(2) == 2,
           "rows.c: dense rows and exl3i_actq report rad_kernel_chain == 2");
-    check(rad_kernel_chain(u) == 2 && rad_kernel_chain(d) == 2 && rad_kernel_chain(up) == 2,
+    check(rad_kernel_chain(u) == 2 && rad_kernel_chain(d) == 2 && rad_kernel_chain(up) == 2 && rad_kernel_chain(gud) == 2,
           "rows.c: device MoE rows report rad_kernel_chain == 2");
     for (i = 3; i <= 7; ++i) check(rad_kernel_chain(i) == 0, "rows.c: rerank and embed rows report rad_kernel_chain == 0");
-    for (i = 11; i <= 13; ++i) check(rad_kernel_chain(i) == 0, "rows.c: host MoE reference rows report rad_kernel_chain == 0");
+    for (i = 12; i <= 15; ++i) check(rad_kernel_chain(i) == 0, "rows.c: host MoE reference rows report rad_kernel_chain == 0");
     check(rad_kernel_chain(-1) == 0 && rad_kernel_chain(n) == 0, "rows.c: out-of-range rad_kernel_chain == 0");
     /* Argument struct sizes <= 768 (kKargMax) and <= RAD_CHAIN_KARG_OFF (992) */
     check(sizeof(Exl3r4dGemm) <= 768 && sizeof(Exl3r4dGemm) <= RAD_CHAIN_KARG_OFF, "sizeof(Exl3r4dGemm) <= 768 <= 992");
@@ -1063,6 +1066,7 @@ static void test_row_flags(void) {
     check(sizeof(Exl3iA8Args) <= 768 && sizeof(Exl3iA8Args) <= RAD_CHAIN_KARG_OFF, "sizeof(Exl3iA8Args) <= 768 <= 992");
     check(sizeof(Exl3iAqArgs) <= 768 && sizeof(Exl3iAqArgs) <= RAD_CHAIN_KARG_OFF, "sizeof(Exl3iAqArgs) <= 768 <= 992");
     check(sizeof(Exl3iMoe) <= 768 && sizeof(Exl3iMoe) <= RAD_CHAIN_KARG_OFF, "sizeof(Exl3iMoe) <= 768 <= 992");
+    check(sizeof(Exl3iMoeFused) <= 768 && sizeof(Exl3iMoeFused) <= RAD_CHAIN_KARG_OFF, "sizeof(Exl3iMoeFused) <= 768 <= 992");
     printf("N row flags: %d checks\n", CHECKS - n0);
 }
 
@@ -1112,8 +1116,9 @@ static void test_chain_prop(void) {
     const RadKernelInfo* rgu = row_named("exl3i_moe_gate_up");
     const RadKernelInfo* rdn = row_named("exl3i_moe_down");
     const RadKernelInfo* rup = row_named("exl3i_moe_up");
-    check(rf && ra && rq && rgu && rdn && rup, "P: all 6 chained rows present");
-    if (!rf || !ra || !rq || !rgu || !rdn || !rup) return;
+    const RadKernelInfo* rgud = row_named("exl3i_moe_gate_up_down");
+    check(rf && ra && rq && rgu && rdn && rup && rgud, "P: all 7 chained rows present");
+    if (!rf || !ra || !rq || !rgu || !rdn || !rup || !rgud) return;
 
     /* 1. exl3i_gemm_nt (f16) and exl3i_gemm_nt_a8 (A8 prefill + MAD GEMV): absent/chain=0 vs chain=1 */
     {
@@ -1281,6 +1286,102 @@ static void test_chain_prop(void) {
             free(x); free(y); free(sorted); free(offset); free(rec); free(suh); free(suh1); free(svh);
         }
     }
+    /* 4. exl3i_moe_gate_up_down: absent/chain=0 vs chain=1 */
+    {
+        const Exl3iMoePos* at = exl3i_moe_positions(EXL3I_MOE_GUD);
+        const int64_t M = 1, W = 128, D = 128, N = 2 * W, ne = 1, tk = 1, T = M * tk;
+        const int m_gu = 56, m_dn = 64;
+        const int64_t rw_gu = exl3i_row_words(D, m_gu), rw_dn = exl3i_row_words(W, m_dn);
+        RadTensor t[EXL3I_GUD_N_OPD];
+        void* x = amalloc((size_t)(M * D * 2));
+        void* y = amalloc((size_t)(T * D * 2));
+        void* sorted = amalloc((size_t)(T * 4));
+        void* offset = amalloc((size_t)((ne + 1) * 4));
+        void* rec_gu = amalloc((size_t)(ne * (N / 16) * rw_gu * 4));
+        void* suh_gu = amalloc((size_t)(ne * D * 2));
+        void* suh1_gu = amalloc((size_t)(ne * D * 2));
+        void* svh_gu = amalloc((size_t)(ne * N * 2));
+        void* rec_dn = amalloc((size_t)(ne * (D / 16) * rw_dn * 4));
+        void* suh_dn = amalloc((size_t)(ne * W * 2));
+        void* svh_dn = amalloc((size_t)(ne * D * 2));
+        RadParam pm[12];
+        int np = 0, ch;
+        memset(t, 0, sizeof t);
+        t[at->x].data = x; t[at->x].dtype = RAD_F16; t[at->x].rank = 2;
+        t[at->x].shape[0] = M; t[at->x].shape[1] = D; t[at->x].stride[0] = D; t[at->x].stride[1] = 1;
+        t[at->y].data = y; t[at->y].dtype = RAD_BF16; t[at->y].rank = 2;
+        t[at->y].shape[0] = T; t[at->y].shape[1] = D; t[at->y].stride[0] = D; t[at->y].stride[1] = 1;
+        t[at->sorted].data = sorted; t[at->sorted].dtype = RAD_I32; t[at->sorted].rank = 1;
+        t[at->sorted].shape[0] = T; t[at->sorted].stride[0] = 1;
+        t[at->offset].data = offset; t[at->offset].dtype = RAD_I32; t[at->offset].rank = 1;
+        t[at->offset].shape[0] = ne + 1; t[at->offset].stride[0] = 1;
+        {
+            const int pr = at->plane[0][EXL3I_MP_RECORD];
+            t[pr].data = rec_gu; t[pr].dtype = EXL3I_DT_TILES; t[pr].rank = 3;
+            t[pr].shape[0] = ne; t[pr].shape[1] = N / 16; t[pr].shape[2] = rw_gu;
+            t[pr].stride[0] = (N / 16) * rw_gu; t[pr].stride[1] = rw_gu; t[pr].stride[2] = 1;
+        }
+        {
+            const int ps = at->plane[0][EXL3I_MP_SUH];
+            t[ps].data = suh_gu; t[ps].dtype = RAD_F16; t[ps].rank = 2;
+            t[ps].shape[0] = ne; t[ps].shape[1] = D; t[ps].stride[0] = D; t[ps].stride[1] = 1;
+        }
+        {
+            const int ps1 = at->plane[0][EXL3I_MP_SUH1];
+            t[ps1].data = suh1_gu; t[ps1].dtype = RAD_F16; t[ps1].rank = 2;
+            t[ps1].shape[0] = ne; t[ps1].shape[1] = D; t[ps1].stride[0] = D; t[ps1].stride[1] = 1;
+        }
+        {
+            const int pv = at->plane[0][EXL3I_MP_SVH];
+            t[pv].data = svh_gu; t[pv].dtype = RAD_F16; t[pv].rank = 2;
+            t[pv].shape[0] = ne; t[pv].shape[1] = N; t[pv].stride[0] = N; t[pv].stride[1] = 1;
+        }
+        {
+            const int prd = at->plane[0][EXL3I_MP_DN_RECORD];
+            t[prd].data = rec_dn; t[prd].dtype = EXL3I_DT_TILES; t[prd].rank = 3;
+            t[prd].shape[0] = ne; t[prd].shape[1] = D / 16; t[prd].shape[2] = rw_dn;
+            t[prd].stride[0] = (D / 16) * rw_dn; t[prd].stride[1] = rw_dn; t[prd].stride[2] = 1;
+        }
+        {
+            const int psd = at->plane[0][EXL3I_MP_DN_SUH];
+            t[psd].data = suh_dn; t[psd].dtype = RAD_F16; t[psd].rank = 2;
+            t[psd].shape[0] = ne; t[psd].shape[1] = W; t[psd].stride[0] = W; t[psd].stride[1] = 1;
+        }
+        {
+            const int pvd = at->plane[0][EXL3I_MP_DN_SVH];
+            t[pvd].data = svh_dn; t[pvd].dtype = RAD_F16; t[pvd].rank = 2;
+            t[pvd].shape[0] = ne; t[pvd].shape[1] = D; t[pvd].stride[0] = D; t[pvd].stride[1] = 1;
+        }
+        pm[np++] = (RadParam)RAD_INT("M", M);
+        pm[np++] = (RadParam)RAD_INT("N", N);
+        pm[np++] = (RadParam)RAD_INT("K", D);
+        pm[np++] = (RadParam)RAD_INT("n_expert", ne);
+        pm[np++] = (RadParam)RAD_INT("top_k", tk);
+        pm[np++] = (RadParam)RAD_STR("dtype", "3.5");
+        pm[np++] = (RadParam)RAD_STR("dtype_dn", "4");
+        pm[np++] = (RadParam)RAD_STR("codebook", "mad");
+        pm[np++] = (RadParam)RAD_INT("h_rot", 1);
+        pm[np++] = (RadParam)RAD_INT("a_rot", 0);
+        for (ch = 0; ch < 3; ++ch) {
+            const int want = (ch == 2) ? 1 : 0;
+            RadArgs a;
+            void* scr;
+            memset(&a, 0, sizeof a);
+            if (ch > 0) pm[np] = (RadParam)RAD_INT("chain", want);
+            a.p = pm; a.n_p = ch > 0 ? np + 1 : np;
+            a.scratch_bytes = rgud->scratch(&a);
+            scr = amalloc((size_t)a.scratch_bytes);
+            a.t = t; a.n_t = at->n_opd; a.scratch = scr; a.world_size = 1;
+            reset_calls();
+            check(rgud->launch(&a, 0) == RAD_OK && n_moe_fused == 1 && last_moe_fused.base.chain == want &&
+                  last_moe_fused.base.q.m == m_gu && last_moe_fused.m_dn == m_dn,
+                  "P: exl3i_moe_gate_up_down chain and mixed-K propagation");
+            free(scr);
+        }
+        free(x); free(y); free(sorted); free(offset);
+        free(rec_gu); free(suh_gu); free(suh1_gu); free(svh_gu);
+        free(rec_dn); free(suh_dn); free(svh_dn);
+    }
     printf("P chain prop: %d checks\n", CHECKS - n0);
 }
 
@@ -1371,8 +1472,7 @@ static void host_moe_zero_unowned(uint16_t* y, int y_pitch, int y_cols, int T, c
     }
 }
 
-static int verify_moe_unit_case(const int32_t* off, int ne, int T, int y_cols) {
-    const int rw = 16;
+static int verify_moe_unit_case_rw(const int32_t* off, int ne, int T, int y_cols, int rw) {
     const int max_units = (int)exl3i_moe_max_units(T, ne, rw);
     const int lo0 = off[0] < T ? off[0] : T;
     const int lo = lo0 > 0 ? lo0 : 0;
@@ -1421,6 +1521,11 @@ static int verify_moe_unit_case(const int32_t* off, int ne, int T, int y_cols) {
         free(y);
     }
     return 1;
+}
+
+static int verify_moe_unit_case(const int32_t* off, int ne, int T, int y_cols) {
+    return verify_moe_unit_case_rw(off, ne, T, y_cols, 16) &&
+           verify_moe_unit_case_rw(off, ne, T, y_cols, 8);
 }
 
 static void test_moe_decode_invariants(void) {
@@ -1586,7 +1691,158 @@ static void test_moe_decode_invariants(void) {
                 }
             }
         }
-        check(unit_ok, "Q: chunked moe_find_unit + moe_zero_unowned + nu <= max_units - 1 across ne={1,9,128,256,512} & T={1..256}");
+        check(unit_ok, "Q: chunked moe_find_unit + moe_zero_unowned + nu <= max_units - 1 across rw={16,8}, ne={1,9,128,256,512} & T={1..256}");
+    }
+
+    /* 3. exl3i_moe_gate_up_down: rw=16 (W=768) / rw=8 (W=1536, 2944), scratch without h, M=17 / W=3072 refusals, layout */
+    {
+        const RadKernelInfo* rgud = row_named("exl3i_moe_gate_up_down");
+        const Exl3iMoePos* at = exl3i_moe_positions(EXL3I_MOE_GUD);
+        const int64_t Ws[3] = { 768, 1536, 2944 };
+        const int64_t GMs[4] = { 1, 4, 16, 17 };
+        int wi;
+        check(rgud != 0, "Q: exl3i_moe_gate_up_down present");
+        for (wi = 0; wi < 3 && rgud; ++wi) {
+            const int64_t W = Ws[wi], D = 128, N = 2 * W, ne = 4, tk = 2;
+            const int want_rw = exl3i_moe_fused_rw(W);
+            const int m_gu = 56, m_dn = 64;
+            const int64_t rw_gu = exl3i_row_words(D, m_gu), rw_dn = exl3i_row_words(W, m_dn);
+            for (mi = 0; mi < 4; ++mi) {
+                const int64_t M = GMs[mi], T = M * tk;
+                RadTensor t[EXL3I_GUD_N_OPD];
+                void* x = amalloc((size_t)(M * D * 2));
+                void* y = amalloc((size_t)(T * D * 2));
+                void* sorted = amalloc((size_t)(T * 4));
+                void* offset = amalloc((size_t)((ne + 1) * 4));
+                void* rec_gu = amalloc((size_t)(ne * (N / 16) * rw_gu * 4));
+                void* suh_gu = amalloc((size_t)(ne * D * 2));
+                void* suh1_gu = amalloc((size_t)(ne * D * 2));
+                void* svh_gu = amalloc((size_t)(ne * N * 2));
+                void* rec_dn = amalloc((size_t)(ne * (D / 16) * rw_dn * 4));
+                void* suh_dn = amalloc((size_t)(ne * W * 2));
+                void* svh_dn = amalloc((size_t)(ne * D * 2));
+                RadParam pm[12];
+                int np = 0;
+                RadArgs a;
+                memset(t, 0, sizeof t);
+                t[at->x].data = x; t[at->x].dtype = RAD_F16; t[at->x].rank = 2;
+                t[at->x].shape[0] = M; t[at->x].shape[1] = D; t[at->x].stride[0] = D; t[at->x].stride[1] = 1;
+                t[at->y].data = y; t[at->y].dtype = RAD_BF16; t[at->y].rank = 2;
+                t[at->y].shape[0] = T; t[at->y].shape[1] = D; t[at->y].stride[0] = D; t[at->y].stride[1] = 1;
+                t[at->sorted].data = sorted; t[at->sorted].dtype = RAD_I32; t[at->sorted].rank = 1;
+                t[at->sorted].shape[0] = T; t[at->sorted].stride[0] = 1;
+                t[at->offset].data = offset; t[at->offset].dtype = RAD_I32; t[at->offset].rank = 1;
+                t[at->offset].shape[0] = ne + 1; t[at->offset].stride[0] = 1;
+                t[at->plane[0][EXL3I_MP_RECORD]].data = rec_gu; t[at->plane[0][EXL3I_MP_RECORD]].dtype = EXL3I_DT_TILES;
+                t[at->plane[0][EXL3I_MP_RECORD]].rank = 3;
+                t[at->plane[0][EXL3I_MP_RECORD]].shape[0] = ne;
+                t[at->plane[0][EXL3I_MP_RECORD]].shape[1] = N / 16;
+                t[at->plane[0][EXL3I_MP_RECORD]].shape[2] = rw_gu;
+                t[at->plane[0][EXL3I_MP_RECORD]].stride[0] = (N / 16) * rw_gu;
+                t[at->plane[0][EXL3I_MP_RECORD]].stride[1] = rw_gu;
+                t[at->plane[0][EXL3I_MP_RECORD]].stride[2] = 1;
+                t[at->plane[0][EXL3I_MP_SUH]].data = suh_gu; t[at->plane[0][EXL3I_MP_SUH]].dtype = RAD_F16;
+                t[at->plane[0][EXL3I_MP_SUH]].rank = 2; t[at->plane[0][EXL3I_MP_SUH]].shape[0] = ne;
+                t[at->plane[0][EXL3I_MP_SUH]].shape[1] = D; t[at->plane[0][EXL3I_MP_SUH]].stride[0] = D;
+                t[at->plane[0][EXL3I_MP_SUH]].stride[1] = 1;
+                t[at->plane[0][EXL3I_MP_SUH1]].data = suh1_gu; t[at->plane[0][EXL3I_MP_SUH1]].dtype = RAD_F16;
+                t[at->plane[0][EXL3I_MP_SUH1]].rank = 2; t[at->plane[0][EXL3I_MP_SUH1]].shape[0] = ne;
+                t[at->plane[0][EXL3I_MP_SUH1]].shape[1] = D; t[at->plane[0][EXL3I_MP_SUH1]].stride[0] = D;
+                t[at->plane[0][EXL3I_MP_SUH1]].stride[1] = 1;
+                t[at->plane[0][EXL3I_MP_SVH]].data = svh_gu; t[at->plane[0][EXL3I_MP_SVH]].dtype = RAD_F16;
+                t[at->plane[0][EXL3I_MP_SVH]].rank = 2; t[at->plane[0][EXL3I_MP_SVH]].shape[0] = ne;
+                t[at->plane[0][EXL3I_MP_SVH]].shape[1] = N; t[at->plane[0][EXL3I_MP_SVH]].stride[0] = N;
+                t[at->plane[0][EXL3I_MP_SVH]].stride[1] = 1;
+                t[at->plane[0][EXL3I_MP_DN_RECORD]].data = rec_dn; t[at->plane[0][EXL3I_MP_DN_RECORD]].dtype = EXL3I_DT_TILES;
+                t[at->plane[0][EXL3I_MP_DN_RECORD]].rank = 3;
+                t[at->plane[0][EXL3I_MP_DN_RECORD]].shape[0] = ne;
+                t[at->plane[0][EXL3I_MP_DN_RECORD]].shape[1] = D / 16;
+                t[at->plane[0][EXL3I_MP_DN_RECORD]].shape[2] = rw_dn;
+                t[at->plane[0][EXL3I_MP_DN_RECORD]].stride[0] = (D / 16) * rw_dn;
+                t[at->plane[0][EXL3I_MP_DN_RECORD]].stride[1] = rw_dn;
+                t[at->plane[0][EXL3I_MP_DN_RECORD]].stride[2] = 1;
+                t[at->plane[0][EXL3I_MP_DN_SUH]].data = suh_dn; t[at->plane[0][EXL3I_MP_DN_SUH]].dtype = RAD_F16;
+                t[at->plane[0][EXL3I_MP_DN_SUH]].rank = 2; t[at->plane[0][EXL3I_MP_DN_SUH]].shape[0] = ne;
+                t[at->plane[0][EXL3I_MP_DN_SUH]].shape[1] = W; t[at->plane[0][EXL3I_MP_DN_SUH]].stride[0] = W;
+                t[at->plane[0][EXL3I_MP_DN_SUH]].stride[1] = 1;
+                t[at->plane[0][EXL3I_MP_DN_SVH]].data = svh_dn; t[at->plane[0][EXL3I_MP_DN_SVH]].dtype = RAD_F16;
+                t[at->plane[0][EXL3I_MP_DN_SVH]].rank = 2; t[at->plane[0][EXL3I_MP_DN_SVH]].shape[0] = ne;
+                t[at->plane[0][EXL3I_MP_DN_SVH]].shape[1] = D; t[at->plane[0][EXL3I_MP_DN_SVH]].stride[0] = D;
+                t[at->plane[0][EXL3I_MP_DN_SVH]].stride[1] = 1;
+
+                pm[np++] = (RadParam)RAD_INT("M", M);
+                pm[np++] = (RadParam)RAD_INT("N", N);
+                pm[np++] = (RadParam)RAD_INT("K", D);
+                pm[np++] = (RadParam)RAD_INT("n_expert", ne);
+                pm[np++] = (RadParam)RAD_INT("top_k", tk);
+                pm[np++] = (RadParam)RAD_STR("dtype", "3.5");
+                pm[np++] = (RadParam)RAD_STR("dtype_dn", "4");
+                pm[np++] = (RadParam)RAD_STR("codebook", "mad");
+                pm[np++] = (RadParam)RAD_INT("h_rot", 1);
+                pm[np++] = (RadParam)RAD_INT("a_rot", 0);
+                pm[np++] = (RadParam)RAD_F64("limit", 4.0);
+                pm[np++] = (RadParam)RAD_INT("chain", 1);
+                memset(&a, 0, sizeof a);
+                a.p = pm; a.n_p = np;
+                const int64_t sb = rgud->scratch(&a);
+                if (M > 16) {
+                    check(sb < 0, "Q: gud M=17 scratch refused");
+                    a.scratch_bytes = 65536;
+                    a.scratch = amalloc((size_t)a.scratch_bytes);
+                    a.t = t; a.n_t = at->n_opd; a.world_size = 1;
+                    check(rgud->launch(&a, 0) == RAD_E_UNSUPPORTED, "Q: gud M=17 launch -> UNSUPPORTED");
+                    free(a.scratch);
+                } else {
+                    const int64_t want_sb = exl3i_moe_unit_bytes(T, ne, want_rw) + (T * 2 * D * 2 + 255) / 256 * 256;
+                    check(sb == want_sb, "Q: gud scratch matches unit_bytes(rw) + xr (no h)");
+                    a.scratch_bytes = sb;
+                    a.scratch = amalloc((size_t)sb);
+                    a.t = t; a.n_t = at->n_opd; a.world_size = 1;
+                    reset_calls();
+                    check(rgud->launch(&a, 0) == RAD_OK && n_moe_fused == 1 &&
+                          last_moe_fused.base.rw == want_rw && last_moe_fused.base.chain == 1 &&
+                          last_moe_fused.m_dn == m_dn && last_moe_fused.W == W &&
+                          last_moe_fused.base.q.g.limit == 4.0f,
+                          "Q: gud launch rw=16/8, mixed-K, limit, chain");
+                    a.scratch_bytes = want_sb - 1;
+                    check(rgud->launch(&a, 0) == RAD_E_SCRATCH, "Q: gud RAD_E_SCRATCH");
+                    free(a.scratch);
+                }
+                free(x); free(y); free(sorted); free(offset);
+                free(rec_gu); free(suh_gu); free(suh1_gu); free(svh_gu);
+                free(rec_dn); free(suh_dn); free(svh_dn);
+            }
+        }
+        /* W=3072 refusal + layout/relayout for both gu and dn planes */
+        if (rgud) {
+            RadParam pm[11] = {
+                RAD_INT("M", 4), RAD_INT("N", 2 * 3072), RAD_INT("K", 128), RAD_INT("n_expert", 4),
+                RAD_INT("top_k", 2), RAD_STR("dtype", "3.5"), RAD_STR("dtype_dn", "4"),
+                RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1), RAD_INT("a_rot", 0), RAD_INT("chain", 1),
+            };
+            RadArgs a;
+            memset(&a, 0, sizeof a);
+            a.p = pm; a.n_p = 11;
+            check(rgud->scratch(&a) < 0, "Q: gud W=3072 scratch refused");
+
+            pm[1] = (RadParam)RAD_INT("N", 2 * 768);
+            RadEncoding e_gu, e_dn;
+            RadTensor pl;
+            RadLayout L;
+            int sel = EXL3I_PLANE_RECORD;
+            exl3i_encoding_make(56, EXL3I_CB_MAD, 1, 2 * 768, 128, &e_gu);
+            exl3i_encoding_make(64, EXL3I_CB_MAD, 0, 128, 768, &e_dn);
+            memset(&pl, 0, sizeof pl);
+            pl.dtype = RAD_U32; pl.rank = 2;
+            pl.shape[0] = (2 * 768) / 16; pl.shape[1] = exl3i_row_words(128, 56);
+            check(rgud->layout(pm, 10, EXL3I_GUD_GU_RECORD, &e_gu, &sel, &pl, 1, &L) == RAD_OK &&
+                  L.dtype == EXL3I_DT_TILES, "Q: gud gu_record layout OK");
+            pl.shape[0] = 128 / 16; pl.shape[1] = exl3i_row_words(768, 64);
+            check(rgud->layout(pm, 10, EXL3I_GUD_DN_RECORD, &e_dn, &sel, &pl, 1, &L) == RAD_OK &&
+                  L.dtype == EXL3I_DT_TILES, "Q: gud dn_record layout OK");
+            check(rgud->layout(pm, 10, EXL3I_GUD_DN_RECORD, &e_gu, &sel, &pl, 1, &L) != RAD_OK,
+                  "Q: gud dn_record rejects gu encoding");
+        }
     }
     printf("Q moe decode: %d checks\n", CHECKS - n0);
 }

@@ -30,21 +30,25 @@ Per-weight activation modes come from the container's `exl3.act.<weight>` key (`
 
 Not in this plugin: the int4-activation (A4) path and the V1 / V2 f16 kernels.
 
-## MoE: routed experts (`moe_exl3_gate_up`, `moe_exl3_down`)
+## MoE: routed experts (`moe_exl3_gate_up`, `moe_exl3_down`, `moe_exl3_up`, `moe_exl3_gate_up_down`)
 
 The gate/up and the down projection of a routed mixture of experts whose weights are exl3i records -- the same record,
 `suh` / `suh.1` / `svh` planes and rates as a trunk weight, so `exl3quant` / `exl3import` make an expert exactly as they
 make a trunk linear (gate_up stacked: gate rows then up rows with `suh.1`; down plain). The contract is
-`common/exl3import/include/exl3i_moe_abi.h` (interface version 5): radiance-exl3's two ops (routing by `sorted_tok` /
+`common/exl3import/include/exl3i_moe_abi.h` (interface version 7): radiance-exl3's ops (routing by `sorted_tok` /
 `expert_offset`, one weight TABLE a plane a parity class, `h_rot`) on the STOCK op names and schema
 (exl3/include/exl3_abi.h) -- the `dtype` slot carries the format's rate (exl3i_rate_parse; a stock value is refused),
-`codebook` is `mad`, `a_rot` = 0, `bi` / `xring` 0 only -- so the stock and the exl3i libraries load into one registry.
+`codebook` is `mad`, `a_rot` = 0, `bi` / `xring` 0 only -- so the stock and the exl3i libraries load into one registry,
+plus `moe_exl3_up` (`act = "relu2"`) and `moe_exl3_gate_up_down` (fused decode `M <= 16`, `W <= 2944`, optional `dtype_dn`
+for independent mixed-K `R_gu` / `R_dn`).
 
 | row | domain | what it does |
 |-----|--------|--------------|
 | `exl3i_moe_gate_up` | device | units pass, then a workgroup a (unit, 128 output columns): token rows gathered, x `suh` / `suh.1`, rotated; both halves decoded in registers; f16 WMMA; output rotation x `svh`; `h = f16(glu(gate) * up)` (`silu` default or `gelu_tanh` via `glu`), both sides clipped to `limit` with `limit > 0`; with `h_rot = 1` rotated by down's `suh` |
 | `exl3i_moe_down` | device | the same over the sorted `h` rows (read as given with `h_rot = 1`), bf16 `y` |
-| `ref_moe_exl3i_gate_up`, `ref_moe_exl3i_down` | host | the references (`moe_ref.c`): the contract step for step, the oracle's decode |
+| `exl3i_moe_up` | device | ungated `relu2` up projection |
+| `exl3i_moe_gate_up_down` | device | fused decode (`M <= 16`, `W <= 2944`): in-kernel unit discovery + unowned zeroing, `h_rot` staged in LDS (`rw = 16` for `W <= 1408`, `rw = 8` for `W <= 2944`), independent `R_gu` / `R_dn` (`RateAny`), `limit` + `glu`, bf16 `y` |
+| `ref_moe_exl3i_*` | host | the references (`moe_ref.c`): the contract step for step, the oracle's decode |
 
 - **Forms.** DECODE (a pass of at most 16 tokens: one 16-row tile a workgroup, the workgroup discovers its unit from
   `expert_offset`, rotates its own rows, and zeroes unowned rows in idle blocks -- one dispatch an op) and PREFILL (4
@@ -113,7 +117,7 @@ then needs no change (its cases name the codebook once, in `moe_fixture.h`).
 - `exl3i_a8*.hip`, `exl3i_8a8.hip.h`, `exl3i_a8.h`, `exl3i_a8_dev.h`: the A8 path. `exl3i_mad.hip.h`: the mad GEMV.
 - `exl3i_rerank.hip`, `rerank.c`, `rerank_ref.c`: the rerank row and its host reference.
 - `embed_exl3i.*`, `embed_tq.*`: the two token-embedding gathers.
-- `moe.c`, `moe_ref.c`, `exl3i_moe.hip.h`, `exl3i_moe_mad_int.hip`, `exl3i_moe_mad_frac.hip`, `exl3i_moe_dev.h`, `exl3i_moe.h`: the routed-expert rows
+- `moe.c`, `moe_ref.c`, `exl3i_moe.hip.h`, `exl3i_moe_fused.hip.h`, `exl3i_moe_mad_int.hip`, `exl3i_moe_mad_frac.hip`, `exl3i_moe_mad_fused_nw2.hip`, `exl3i_moe_mad_fused_nw3.hip`, `exl3i_moe_dev.h`, `exl3i_moe.h`: the routed-expert rows
   (host side and layout hooks, host reference, kernels; the imported parts are named in the root NOTICE).
 - The oracle (every decoder is checked against it) is `common/exl3import/common/exl3i_decode.c`; the record's encoding is
   `common/exl3import/include/exl3i_encoding.h` (transform `<codebook>/h128/k<rate>`, `/r16` for the head's row order).

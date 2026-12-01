@@ -33,7 +33,7 @@ static void fail(const std::string& what) { ++FAILS; std::fprintf(stderr, "FAIL:
 
 struct Plugin {
     void* h = nullptr;
-    const RadKernelInfo *gu = nullptr, *dn = nullptr, *up = nullptr, *dense = nullptr;
+    const RadKernelInfo *gu = nullptr, *dn = nullptr, *up = nullptr, *gud = nullptr, *dense = nullptr;
     const RadPluginInfo* info = nullptr;
 };
 static Plugin PI;
@@ -53,9 +53,10 @@ static void open_plugin(const char* path) {
         if (!std::strcmp(r->op, EXL3I_OP_MOE_GU) && !PI.gu) PI.gu = r;
         if (!std::strcmp(r->op, EXL3I_OP_MOE_DN) && !PI.dn) PI.dn = r;
         if (!std::strcmp(r->op, EXL3I_OP_MOE_UP) && !PI.up) PI.up = r;
+        if (!std::strcmp(r->op, EXL3I_OP_MOE_GUD) && !PI.gud) PI.gud = r;
         if (!std::strcmp(r->op, EXL3I_OP_NT) && !PI.dense) PI.dense = r;
     }
-    if (!PI.gu || !PI.dn || !PI.up || !PI.dense) { std::fprintf(stderr, "%s: the routed-expert rows are missing\n", path); std::exit(2); }
+    if (!PI.gu || !PI.dn || !PI.up || !PI.gud || !PI.dense) { std::fprintf(stderr, "%s: the routed-expert rows are missing\n", path); std::exit(2); }
 }
 
 // device memory owned by a case
@@ -78,10 +79,13 @@ static int build_dev(const Case& c, int op, bool stacked, bool one_class, const 
                      DevOp* d, const HostOp& ho) {
     const bool gate_up = op == EXL3I_MOE_GATE_UP;
     const bool is_up = op == EXL3I_MOE_UP;
-    const bool first_proj = gate_up || is_up;
-    const RadKernelInfo* row = gate_up ? PI.gu : is_up ? PI.up : PI.dn;
+    const bool is_gud = op == EXL3I_MOE_GUD;
+    const bool first_proj = gate_up || is_up || is_gud;
+    const bool has_glu = gate_up || is_gud;
+    const RadKernelInfo* row = gate_up ? PI.gu : is_up ? PI.up : is_gud ? PI.gud : PI.dn;
     const Exl3iMoePos* at = exl3i_moe_positions(op);
-    const int64_t N = gate_up ? 2 * c.W : is_up ? c.W : c.D, K = first_proj ? c.D : c.W, ne = c.rt.n_expert;
+    const int64_t N = has_glu ? 2 * c.W : is_up ? c.W : c.D, K = first_proj ? c.D : c.W, ne = c.rt.n_expert;
+    const int m_dn = c.m_dn ? c.m_dn : c.m;
     d->p = ho.p;
     d->t.assign((size_t)at->n_opd, RadTensor{});
     d->t[(size_t)at->x] = x;
@@ -89,35 +93,41 @@ static int build_dev(const Case& c, int op, bool stacked, bool one_class, const 
     d->t[(size_t)at->sorted] = vec_t(ar.up(c.rt.sorted.data(), (size_t)c.rt.T * 4), RAD_I32, c.rt.T);
     d->t[(size_t)at->offset] = vec_t(ar.up(c.rt.off.data(), (size_t)(ne + 1) * 4), RAD_I32, ne + 1);
     RadEncoding enc_gu, enc_dn;
-    if (exl3i_encoding_make(c.m, EXL3I_CB_MAD, gate_up ? 1 : 0, gate_up ? 2 * c.W : c.W, c.D, &enc_gu) != RAD_OK ||
-        exl3i_encoding_make(c.m, EXL3I_CB_MAD, 0, c.D, c.W, &enc_dn) != RAD_OK)
+    if (exl3i_encoding_make(c.m, EXL3I_CB_MAD, has_glu ? 1 : 0, has_glu ? 2 * c.W : c.W, c.D, &enc_gu) != RAD_OK ||
+        exl3i_encoding_make(m_dn, EXL3I_CB_MAD, 0, c.D, c.W, &enc_dn) != RAD_OK)
         return RAD_E_INVAL;
     const int n_class = one_class ? 1 : 2;
     for (int cl = 0; cl < n_class; ++cl)
         for (int p = 0; p < EXL3I_MP_N; ++p) {
             const int opd = at->plane[cl][p];
-            if (opd < 0 || (p == EXL3I_MP_DN_SUH && !c.h_rot)) continue;
+            if (opd < 0 || (!is_gud && p == EXL3I_MP_DN_SUH && !c.h_rot)) continue;
             const int64_t ent = exl3i_moe_class_entries(ne, n_class, cl);
-            const bool rec = p == EXL3I_MP_RECORD;
-            const RadEncoding* enc = (first_proj && p != EXL3I_MP_DN_SUH) ? &enc_gu : &enc_dn;
-            const int plane = rec ? EXL3I_PLANE_RECORD : p == EXL3I_MP_SVH ? EXL3I_PLANE_SVH
+            const bool rec = p == EXL3I_MP_RECORD || p == EXL3I_MP_DN_RECORD;
+            const bool is_dn_plane = p == EXL3I_MP_DN_RECORD || p == EXL3I_MP_DN_SUH || p == EXL3I_MP_DN_SVH;
+            const bool use_dn = !first_proj || (is_gud && is_dn_plane);
+            const int64_t tN = is_gud && is_dn_plane ? c.D : N;
+            const int64_t tK = is_gud && is_dn_plane ? c.W : K;
+            const int tm = use_dn ? m_dn : c.m;
+            const RadEncoding* enc = use_dn ? &enc_dn : &enc_gu;
+            const int plane = rec ? EXL3I_PLANE_RECORD : (p == EXL3I_MP_SVH || p == EXL3I_MP_DN_SVH) ? EXL3I_PLANE_SVH
                               : p == EXL3I_MP_SUH1 ? EXL3I_PLANE_SUH1 : EXL3I_PLANE_SUH;
             std::vector<std::vector<char>> stored((size_t)ent);
             RadLayout L{};
             for (int64_t j = 0; j < ent; ++j) {
                 const int64_t e = j * n_class + cl;
-                const void* src = rec ? (const void*)(first_proj ? c.gu : c.dn)[(size_t)e].rec.data()
+                const void* src = rec ? (const void*)(use_dn ? c.dn : c.gu)[(size_t)e].rec.data()
                                       : (const void*)scale_of(c, first_proj, p, e)->data();
                 const int64_t numel = rec ? 0 : (int64_t)scale_of(c, first_proj, p, e)->size();
-                RadTensor pl = rec ? mat_t((void*)src, RAD_U32, N / 16, exl3i_row_words(K, c.m))
-                                   : p == EXL3I_MP_SVH ? mat_t((void*)src, RAD_F16, numel, 1) : mat_t((void*)src, RAD_F16, 1, numel);
+                RadTensor pl = rec ? mat_t((void*)src, RAD_U32, tN / 16, exl3i_row_words(tK, tm))
+                                   : (p == EXL3I_MP_SVH || p == EXL3I_MP_DN_SVH) ? mat_t((void*)src, RAD_F16, numel, 1)
+                                                                                  : mat_t((void*)src, RAD_F16, 1, numel);
                 int sel = plane;
                 int rc = row->layout(d->p.data(), (int)d->p.size(), opd, enc, &sel, &pl, 1, &L);
                 if (rc != RAD_OK) return rc;
                 stored[(size_t)j].resize((size_t)L.bytes);
                 rc = row->relayout(d->p.data(), (int)d->p.size(), opd, enc, &sel, &pl, 1, stored[(size_t)j].data(), L.bytes);
                 if (rc != RAD_OK) return rc;
-                const size_t pb = rec ? (size_t)(N / 16 * exl3i_row_words(K, c.m)) * 4 : (size_t)numel * 2;
+                const size_t pb = rec ? (size_t)(tN / 16 * exl3i_row_words(tK, tm)) * 4 : (size_t)numel * 2;
                 std::vector<char> back(pb);
                 RadTensor pbk = pl; pbk.data = back.data();
                 rc = row->unrelayout(d->p.data(), (int)d->p.size(), opd, enc, &sel, stored[(size_t)j].data(), L.bytes, &pbk, 1);
@@ -386,6 +396,60 @@ static void test_refusals() {
     std::printf("C refusals: %d\n", n);
 }
 
+static DevRun run_dev_gud(const Case& c, bool stacked, bool one_class) {
+    DevRun r;
+    Arena ar;
+    const int64_t T = c.rt.T;
+    r.y.assign((size_t)(T * c.D), 0x7FC0);
+    void* dx = ar.up(c.a.data(), c.a.size() * 2);
+    void* dy = ar.up(r.y.data(), r.y.size() * 2);
+    HostOp hg;
+    const RadTensor tx = mat_t(dx, c.a_bf16 ? RAD_BF16 : RAD_F16, c.rt.n_tok, c.D);
+    const RadTensor ty = mat_t(dy, RAD_BF16, T, c.D);
+    build_op(c, EXL3I_MOE_GUD, false, one_class, tx, ty, &hg);
+    DevOp g;
+    if ((r.rc = build_dev(c, EXL3I_MOE_GUD, stacked, one_class, tx, ty, ar, &g, hg)) != RAD_OK) return r;
+    if ((r.rc = launch(PI.gud, g)) != RAD_OK) return r;
+    HIPCHECK(hipDeviceSynchronize());
+    HIPCHECK(hipMemcpy(r.y.data(), dy, r.y.size() * 2, hipMemcpyDeviceToHost));
+    return r;
+}
+
+static void test_gud() {
+    struct GCase { const char* name; int m_gu, m_dn; int64_t W, D, ne, k, ntok; double limit; const char* glu; };
+    const GCase cases[] = {
+        { "D gud K3.5/K4.0 lim4 tok1",         56,  64, 128,  256, 4, 2, 1,  4.0, nullptr },
+        { "D gud K4.0/K4.5 lim7 tok4",         64,  72, 256,  384, 9, 2, 4,  7.0, nullptr },
+        { "D gud K2.5/K4.0 gelu tok3",         40,  64, 128,  256, 6, 2, 3,  4.0, "gelu_tanh" },
+        { "D gud K6.5/K4.0 tok2",              104, 64, 128,  256, 4, 2, 2,  0.0, nullptr },
+        { "D gud K4.0/K6.5 tok2",              64, 104, 128,  256, 4, 2, 2,  0.0, nullptr },
+        { "D gud K0.5/K4.0 tok3",              8,   64, 128,  256, 4, 2, 3,  0.0, nullptr },
+        { "D gud W768 rw16 tok4",              56,  64, 768,  256, 4, 4, 4, 10.0, nullptr },
+        { "D gud W1536 rw8 tok2",              56,  64, 1536, 128, 4, 2, 2,  4.0, nullptr },
+    };
+    double worst = 0.0;
+    int n = 0;
+    for (const GCase& gc : cases) {
+        Case c = make_case(gc.m_gu, gc.W, gc.D, gc.ne, gc.k, gc.ntok, 1, 1, gc.ntok > 1 ? 1 : 0, 16, gc.ntok > 1 ? 1 : 0,
+                           true, false, gc.m_dn);
+        c.glu = gc.glu;
+        if (gc.limit > 0.0) { c.has_limit = 1; c.limit = gc.limit; }
+        std::vector<uint16_t> yref;
+        if (ref_gud(c, false, false, &yref) != RAD_OK) { fail(std::string(gc.name) + ": ref_gud failed"); continue; }
+        const DevRun d = run_dev_gud(c, false, false);
+        if (d.rc != RAD_OK) { fail(std::string(gc.name) + ": dev launch failed"); continue; }
+        const Err e = cmp(d.y, yref, c, c.D, true);
+        if (!(e.e <= e.m / 128.0) || e.zbad) {
+            char s[200];
+            std::snprintf(s, sizeof s, "%s: err %.3g / %.3g zbad %ld", gc.name, e.e, e.m, e.zbad);
+            fail(s);
+        }
+        if (e.m > 0) worst = std::max(worst, e.e / e.m);
+        ++n;
+    }
+    std::printf("D gud (fused gate_up_down): %d cases, worst y err %.3g (bound 1/128)\n", n, worst);
+}
+
 // ============================================================================= --bench
 static double now_us() {
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -485,6 +549,7 @@ int main(int argc, char** argv) {
     test_values();
     test_invariants();
     test_refusals();
+    test_gud();
     std::printf(FAILS ? "FAIL (%d)\n" : "PASS\n", FAILS);
     return FAILS ? 1 : 0;
 }

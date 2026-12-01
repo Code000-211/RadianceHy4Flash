@@ -514,16 +514,18 @@ static void test_decode_unit_bounds() {
     static_assert(EXL3I_MOE_MT > 1 && EXL3I_MOE_GU_MT > 1, "MT == 1 uniquely identifies decode");
     long cases = 0;
     auto check_off = [&](const std::vector<int32_t>& off, int64_t ne, int64_t T) {
-        int64_t nu = 0;
-        for (int64_t e = 0; e < ne; ++e) {
-            const int64_t len = off[(size_t)e + 1] - off[(size_t)e];
-            if (len > 0) nu += (len + 15) / 16;
+        for (int rw : { 16, 8 }) {
+            int64_t nu = 0;
+            for (int64_t e = 0; e < ne; ++e) {
+                const int64_t len = off[(size_t)e + 1] - off[(size_t)e];
+                if (len > 0) nu += (len + rw - 1) / rw;
+            }
+            const int64_t max_u = exl3i_moe_max_units(T, ne, rw);
+            const int64_t owned = off[(size_t)ne] - off[0];
+            if (nu > max_u) fail("J: nu > exl3i_moe_max_units");
+            if (owned < T && nu > max_u - 1) fail("J: owned < T but nu == max_units (no idle block)");
+            ++cases;
         }
-        const int64_t max_u = exl3i_moe_max_units(T, ne, 16);
-        const int64_t owned = off[(size_t)ne] - off[0];
-        if (nu > max_u) fail("J: nu > exl3i_moe_max_units");
-        if (owned < T && nu > max_u - 1) fail("J: owned < T but nu == max_units (no idle block)");
-        ++cases;
     };
     for (int64_t ne : { 1, 9, 128, 256, 512 }) {
         for (int64_t T : { 1, 2, 3, 7, 15, 16, 17, 32, 64, 128, 256 }) {
@@ -547,7 +549,143 @@ static void test_decode_unit_bounds() {
             check_off(rt.off, ne, rt.T);
         }
     }
-    std::printf("J decode unit bounds: %ld routing cases across ne={1,9,128,256,512} verified\n", cases);
+    std::printf("J decode unit bounds: %ld routing cases across rw={16,8}, ne={1,9,128,256,512} verified\n", cases);
+}
+
+static void test_gud_mixed_k_and_limit() {
+    struct Pair { int m_gu, m_dn; const char* glu; double limit; int64_t W, D, ne, k, ntok; };
+    const Pair pairs[] = {
+        { 56,  64, nullptr,     0.0,  128, 256, 6, 2, 4 },   // K3.5 / K4.0
+        { 64,  72, nullptr,     4.0,  128, 256, 6, 2, 4 },   // K4.0 / K4.5 + limit 4.0
+        { 40,  64, nullptr,     7.0,  128, 256, 6, 2, 3 },   // K2.5 / K4.0 + limit 7.0
+        { 64,  40, "gelu_tanh", 4.0,  128, 256, 6, 2, 3 },   // K4.0 / K2.5 + gelu_tanh + limit 4.0
+        { 104, 64, nullptr,     10.0, 128, 256, 6, 2, 3 },   // K6.5 / K4.0 (NW=3 / NW=2) + limit 10.0
+        { 64, 104, "gelu_tanh", 7.0,  128, 256, 6, 2, 3 },   // K4.0 / K6.5 (NW=2 / NW=3) + gelu_tanh
+        { 8,   64, nullptr,     0.0,  128, 256, 6, 2, 3 },   // K0.5 / K4.0 (sub-1 / NW=2)
+        { 64,  64, nullptr,     10.0, 768, 256, 4, 2, 1 },   // M=1, W=768 (rw=16)
+        { 56,  64, nullptr,     4.0,  1536, 128, 4, 2, 2 },  // W=1536 (rw=8)
+        { 64,  64, nullptr,     0.0,  2944, 128, 2, 2, 1 },  // W=2944 (max fused W, rw=8)
+        { 56,  64, nullptr,     10.0, 128, 256, 512, 16, 16 }, // Hy4-flash M=16
+        { 64,  72, nullptr,     4.0,  128, 256, 512, 8,  4 },  // Ling 3.0
+    };
+    double worst_y = 0;
+    int n_cases = 0;
+    for (const Pair& p : pairs) {
+        RNG = 0x90D00000ull + (uint64_t)p.m_gu * 131u + (uint64_t)p.m_dn * 17u + (uint64_t)p.W;
+        Case c = make_case(p.m_gu, p.W, p.D, p.ne, p.k, p.ntok, 1, 1, p.ntok > 1 ? 2 : 0, 16, p.ntok > 1 ? 2 : 0,
+                           true, false, p.m_dn);
+        c.glu = p.glu;
+        if (p.limit > 0.0) { c.has_limit = 1; c.limit = p.limit; }
+        const bool gelu = p.glu && std::strcmp(p.glu, "gelu_tanh") == 0;
+        std::vector<uint16_t> hp, yp, yg, y_st, y_oc, y_hr0, y_exp;
+        if (ref_pair(c, false, false, &hp, &yp) != RAD_OK) { fail("K: ref_pair failed"); continue; }
+        if (ref_gud(c, false, false, &yg) != RAD_OK) { fail("K: ref_gud failed"); continue; }
+        if (yg != yp) fail("K: ref_gud != ref_pair bit-for-bit");
+        if (ref_gud(c, true, false, &y_st) != RAD_OK || y_st != yg) fail("K: stacked != pointer");
+        if (ref_gud(c, false, true, &y_oc) != RAD_OK || y_oc != yg) fail("K: one class != two class");
+        if (ref_gud(c, false, false, &y_exp, true) != RAD_OK || y_exp != yg) fail("K: explicit dtype_dn != implicit");
+        c.h_rot = 0;
+        if (ref_gud(c, false, false, &y_hr0) != RAD_OK || y_hr0 != yg) fail("K: h_rot=0 != h_rot=1");
+        c.h_rot = 1;
+
+        // Double oracle check (<= 1/64) and zero-rule check (skip huge W=2944 oracle for speed? 2944*128 is only 376K, fast!)
+        double ey = 0, my = 0;
+        long zbad = 0, wbad = 0;
+        for (int64_t e = 0; e < p.ne; ++e) {
+            if (c.rt.off[(size_t)e + 1] == c.rt.off[(size_t)e]) continue;
+            const std::vector<float> G = full_weight(c.gu[(size_t)e], p.m_gu, 2 * p.W, p.D, true);
+            const std::vector<float> Dn = full_weight(c.dn[(size_t)e], p.m_dn, p.D, p.W, false);
+            for (int64_t i = c.rt.off[(size_t)e]; i < c.rt.off[(size_t)e + 1]; ++i) {
+                if (c.rt.sorted[(size_t)i] < 0) continue;
+                const uint16_t* a = &c.a[(size_t)(c.rt.sorted[(size_t)i] / p.k * p.D)];
+                std::vector<double> hv((size_t)p.W);
+                for (int64_t n = 0; n < p.W; ++n) {
+                    double g = 0, u = 0;
+                    for (int64_t kk = 0; kk < p.D; ++kk) {
+                        const double x = bf2f(a[kk]);
+                        g += (double)G[(size_t)(n * p.D + kk)] * x;
+                        u += (double)G[(size_t)((p.W + n) * p.D + kk)] * x;
+                    }
+                    const double gc = p.limit > 0.0 ? std::min(g, p.limit) : g;
+                    const double uc = p.limit > 0.0 ? std::min(std::max(u, -p.limit), p.limit) : u;
+                    hv[(size_t)n] = (gelu ? gelu_tanh(gc) : gc / (1.0 + std::exp(-gc))) * uc;
+                }
+                for (int64_t n = 0; n < p.D; ++n) {
+                    double s = 0;
+                    for (int64_t kk = 0; kk < p.W; ++kk) s += (double)Dn[(size_t)(n * p.W + kk)] * hv[(size_t)kk];
+                    const double got = bf2f(yg[(size_t)(i * p.D + n)]);
+                    ey = std::max(ey, std::fabs(s - got)); my = std::max(my, std::fabs(got));
+                }
+            }
+        }
+        for (int64_t i = 0; i < c.rt.T; ++i) {
+            const bool zero = i < c.rt.off[0] || i >= c.rt.off[(size_t)p.ne] || c.rt.sorted[(size_t)i] < 0;
+            for (int64_t n = 0; n < p.D; ++n)
+                (zero ? zbad : wbad) += zero ? yg[(size_t)(i * p.D + n)] != 0 : yg[(size_t)(i * p.D + n)] == 0x7FC0;
+        }
+        if (zbad || wbad) fail("K: zero rule or written check failed");
+        if (!(ey <= my / 64) || my == 0) {
+            char msg[200];
+            std::snprintf(msg, sizeof msg, "K (%d/%d W=%lld D=%lld lim=%.2g): y err %.3g of %.3g (ratio %.4g > 1/64)",
+                          p.m_gu, p.m_dn, (long long)p.W, (long long)p.D, p.limit, ey, my, my > 0 ? ey / my : 0.0);
+            fail(msg);
+        }
+        worst_y = std::max(worst_y, ey / my);
+        ++n_cases;
+    }
+    {   // all-dropped zero-rule on GUD
+        Case c = make_case(56, 128, 256, 4, 2, 4, 1, 1, 0, 256, 0, true, false, 64);
+        std::vector<uint16_t> yg;
+        if (ref_gud(c, false, false, &yg) != RAD_OK) fail("K: all-dropped GUD failed");
+        for (uint16_t v : yg) if (v != 0) { fail("K: all-dropped GUD nonzero"); break; }
+    }
+    {   // verify swiglu_limit moves GUD output vs unclipped
+        RNG = 0x51C10001ull;
+        Case c = make_case(56, 128, 256, 4, 2, 3, 1, 1, 0, 0, 0, true, false, 64);
+        std::vector<uint16_t> y0, y4;
+        if (ref_gud(c, false, false, &y0) != RAD_OK) fail("K: limit control open failed");
+        c.has_limit = 1; c.limit = 4.0;
+        if (ref_gud(c, false, false, &y4) != RAD_OK) fail("K: limit control 4.0 failed");
+        if (y4 == y0) fail("K: swiglu_limit=4.0 did not move GUD output");
+    }
+    // Refusals for moe_exl3_gate_up_down
+    {
+        Case c = make_case(56, 128, 256, 4, 2, 3, 1, 1, 0, 0, 0, true, false, 64);
+        std::vector<uint16_t> y((size_t)(c.rt.T * c.D));
+        const RadTensor xa = mat_t((void*)c.a.data(), RAD_BF16, c.rt.n_tok, c.D);
+        const RadTensor ty = mat_t(y.data(), RAD_BF16, c.rt.T, c.D);
+        HostOp o;
+        build_op(c, EXL3I_MOE_GUD, false, false, xa, ty, &o);
+        auto run = [&](HostOp& q) { RadArgs a = args_of(q); return exl3i_moe_ref_launch(&a, EXL3I_MOE_GUD); };
+        if (run(o) != RAD_OK) fail("K ref: base GUD failed");
+        { HostOp q = o; q.p[0] = RAD_INT("M", 17); if (run(q) != RAD_E_UNSUPPORTED) fail("K ref: M=17 -> UNSUPPORTED"); }
+        { HostOp q = o; q.p[1] = RAD_INT("N", 2 * 3072);
+          RadArgs a = args_of(q); Exl3iMoeGeom g;
+          if (exl3i_moe_geom_parse(EXL3I_MOE_GUD, a.p, a.n_p, &g) != RAD_E_UNSUPPORTED) fail("K ref: W=3072 -> UNSUPPORTED"); }
+        { HostOp q = o; q.p[1] = RAD_INT("N", 2 * 2944);
+          RadArgs a = args_of(q); Exl3iMoeGeom g;
+          if (exl3i_moe_geom_parse(EXL3I_MOE_GUD, a.p, a.n_p, &g) != RAD_OK) fail("K ref: W=2944 -> OK"); }
+        { HostOp q = o; q.p[9] = RAD_STR("dtype_dn", "2.3"); if (run(q) != RAD_E_DTYPE) fail("K ref: bad dtype_dn -> DTYPE"); }
+        { HostOp q = o; q.p[9] = RAD_INT("dtype_dn", 4); if (run(q) != RAD_E_SCHEMA) fail("K ref: non-str dtype_dn -> SCHEMA"); }
+        { HostOp q = o; q.t[EXL3I_GUD_DN_RECORD].data = nullptr; if (run(q) != RAD_E_INVAL) fail("K ref: missing dn_record -> INVAL"); }
+        { HostOp q = o; q.t[EXL3I_GUD_DN_SUH].data = nullptr; if (run(q) != RAD_E_INVAL) fail("K ref: missing dn_suh -> INVAL"); }
+        { HostOp q = o; q.t[EXL3I_GUD_DN_SVH].data = nullptr; if (run(q) != RAD_E_INVAL) fail("K ref: missing dn_svh -> INVAL"); }
+        { HostOp q = o; q.t[EXL3I_GUD_Y].dtype = RAD_F16; if (run(q) != RAD_E_DTYPE) fail("K ref: y f16 -> DTYPE"); }
+        { HostOp q = o; q.t[EXL3I_GUD_Y].shape[1] = c.W; if (run(q) != RAD_E_SHAPE) fail("K ref: y wrong width -> SHAPE"); }
+        { HostOp q = o; q.p[8] = RAD_INT("a_rot", 1); if (run(q) != RAD_E_INVAL) fail("K ref: a_rot 1 -> INVAL"); }
+        { HostOp q = o; q.p.push_back(RAD_INT("bi", 1)); if (run(q) != RAD_E_UNSUPPORTED) fail("K ref: bi 1 -> UNSUPPORTED"); }
+        { HostOp q = o; q.p.push_back(RAD_F64("limit", -1.0)); if (run(q) != RAD_E_INVAL) fail("K ref: limit -1 -> INVAL"); }
+        {   /* dtype_dn on non-GUD refused */
+            HostOp q;
+            std::vector<uint16_t> h((size_t)(c.rt.T * c.W));
+            build_op(c, EXL3I_MOE_GATE_UP, false, false, xa, mat_t(h.data(), RAD_F16, c.rt.T, c.W), &q);
+            q.p.push_back(RAD_STR("dtype_dn", "4"));
+            RadArgs a = args_of(q);
+            if (exl3i_moe_ref_launch(&a, EXL3I_MOE_GATE_UP) != RAD_E_INVAL) fail("K ref: dtype_dn on gate_up -> INVAL");
+        }
+    }
+    std::printf("K moe_exl3_gate_up_down: %d mixed-K / limit / family cases (ref_gud == ref_pair bit-for-bit, worst oracle err %.3g <= 1/64) + 14 refusals\n",
+                n_cases, worst_y);
 }
 
 int main() {
@@ -582,6 +720,7 @@ int main() {
     test_values_up(40, 384, 128, 5, 3, 4, up_worst, true); ++nu;
     test_refusals_up();
     test_decode_unit_bounds();
+    test_gud_mixed_k_and_limit();
     std::printf("H moe_exl3_up: %d cases + 3 Nemotron-H family shapes, max |err| / max |ref|: h %.3g, y %.3g (bound 1/64)\n",
                 nu, up_worst[0], up_worst[1]);
     std::printf(FAILS ? "FAIL (%d)\n" : "PASS\n", FAILS);

@@ -286,3 +286,148 @@ struct RateFrac {
     d[1] = exl3i_pack8(p[2], p[3]);
   }
 };
+
+// Integer-rate lane plans (m = 16 * BITS for BITS = 1..8; entry 0 unused), matching exl3i_plan_tab's packed format
+// so RateAny<CB, MODE> serves BOTH integer and fractional/sub-1 rates without touching exl3i_plan_tab.
+namespace exl3i_it {
+struct Tab {
+  uint32_t e[9][32][4];
+};
+EXL3I_CX Tab build() {
+  Tab t{};
+  for (int bits = 1; bits <= 8; bits++) {
+    const int B = 16 * bits, WORDS = B / 2, R = 32 * WORDS;
+    for (int lane = 0; lane < 32; lane++) {
+      const int n = lane & 15, h = lane >> 4;
+      const int base = 32 * (n & 7) + 4 * (n >> 3) + 16 * h;
+      for (int r = 0; r < 2; r++) {
+        const int q0 = base + 8 * r;
+        int e3 = ((q0 + 4) * bits) % R;
+        if (e3 == 0) e3 = R;
+        const int de = (e3 - 1) >> 5;
+        const unsigned shift = (unsigned)(32 * (de + 1) - e3);
+        uint32_t w = shift << 24;
+        for (int x = 0; x < 3; x++) w |= (uint32_t)(((de - 2 + x) % WORDS + WORDS) % WORDS) << (8 * x);
+        uint32_t o = 0;
+        for (int i = 0; i < 4; i++) o |= (uint32_t)((3 - i) * bits) << (8 * i);
+        t.e[bits][lane][2 * r] = w;
+        t.e[bits][lane][2 * r + 1] = o;
+      }
+    }
+  }
+  return t;
+}
+}  // namespace exl3i_it
+
+static __constant__ exl3i_it::Tab exl3i_int_tab = exl3i_it::build();
+
+// Unified rate policy covering all 64 valid rates m in {2, 4, ..., 128} across 3 modes:
+//   MODE 0 (NW = 2, no salt): m in [16, 78]   (K1.0 .. K4.875)
+//   MODE 1 (NW = 2, salted):  m in [2, 14]    (K0.125 .. K0.875)
+//   MODE 2 (NW = 3, no salt): m in [80, 128]  (K5.0 .. K8.0)
+template <int CB, int MODE>
+struct RateAny {
+  static constexpr int CBV = CB;
+  static constexpr int NW = MODE == 2 ? 3 : 2;
+  static constexpr bool K4 = false;
+  static __device__ __forceinline__ int words(int m) { return m / 2; }
+  int woff[2][NW];
+  unsigned shift[2], off[2][3], xp[2][2];
+  __device__ __forceinline__ RateAny(int lane, int m) {
+    const uint4 e = (m & 15) == 0
+        ? *(const uint4*)exl3i_int_tab.e[m >> 4][lane]
+        : *(const uint4*)exl3i_plan_tab.e[m >> 1][lane];
+    const unsigned ev[4] = {e.x, e.y, e.z, e.w};
+    unsigned xv[4] = {0, 0, 0, 0};
+    if constexpr (MODE == 1) {
+      const uint4 x = *(const uint4*)exl3i_plan_tab.xr[m >> 1][lane];
+      xv[0] = x.x; xv[1] = x.y; xv[2] = x.z; xv[3] = x.w;
+    }
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+      const unsigned w = ev[2 * r], o = ev[2 * r + 1];
+      shift[r] = w >> 24;
+#pragma unroll
+      for (int x = 0; x < NW; x++) woff[r][x] = (int)((w >> (8 * (3 - NW + x))) & 0xFFu);
+#pragma unroll
+      for (int i = 0; i < 3; i++) off[r][i] = (o >> (8 * i)) & 0xFFu;
+      xp[r][0] = xv[2 * r];
+      xp[r][1] = xv[2 * r + 1];
+    }
+  }
+  __device__ __forceinline__ void pairs(const unsigned (&w)[NW], int r, unsigned& p01, unsigned& p23) const {
+    const unsigned lo = __builtin_amdgcn_alignbit(w[NW - 2], w[NW - 1], shift[r]);
+    unsigned a[3];
+    if constexpr (MODE == 2) {
+      const unsigned hi = __builtin_amdgcn_alignbit(w[0], w[1], shift[r]);
+#pragma unroll
+      for (int i = 0; i < 3; i++) a[i] = __builtin_amdgcn_alignbit(hi, lo, off[r][i]);
+    } else {
+#pragma unroll
+      for (int i = 0; i < 3; i++) a[i] = lo >> off[r][i];
+    }
+    p01 = __builtin_amdgcn_perm(a[1], a[0], 0x05040100u);
+    p23 = __builtin_amdgcn_perm(lo, a[2], 0x05040100u);
+    if constexpr (MODE == 1) { p01 ^= xp[r][0]; p23 ^= xp[r][1]; }
+  }
+  static __device__ __forceinline__ void hash_p(unsigned p, unsigned& ha, unsigned& hb) {
+    static_assert(CB == EXL3I_DEV_CB_MAD, "the state hash is mad's");
+    ha = exl3i_mad_hash(p & 0xFFFFu);
+    hb = exl3i_mad_hash(p >> 16);
+  }
+  __device__ __forceinline__ void hashes(const unsigned (&w)[NW], int r, unsigned (&h)[4]) const {
+    if constexpr (CB == EXL3I_DEV_CB_MAD && MODE != 1) {
+      const unsigned lo = __builtin_amdgcn_alignbit(w[NW - 2], w[NW - 1], shift[r]);
+      unsigned st[4];
+      if constexpr (MODE == 2) {
+        const unsigned hi = __builtin_amdgcn_alignbit(w[0], w[1], shift[r]);
+#pragma unroll
+        for (int i = 0; i < 3; i++) st[i] = __builtin_amdgcn_alignbit(hi, lo, off[r][i]) & 0xFFFFu;
+      } else {
+#pragma unroll
+        for (int i = 0; i < 3; i++) st[i] = __builtin_amdgcn_ubfe(lo, off[r][i], 16);
+      }
+      st[3] = lo & 0xFFFFu;
+      exl3i_hash4<CB>(st, h);
+    } else {
+      unsigned p01, p23;
+      pairs(w, r, p01, p23);
+      hash_p(p01, h[0], h[1]);
+      hash_p(p23, h[2], h[3]);
+    }
+  }
+  __device__ __forceinline__ void madh(const unsigned (&w)[2][NW], unsigned (&h)[8]) const {
+    static_assert(CB == EXL3I_DEV_CB_MAD, "madh is mad's");
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+      unsigned hr[4];
+      hashes(w[r], r, hr);
+      exl3i_madh_put(hr, r, h);
+    }
+  }
+  template <bool Q = false>
+  __device__ __forceinline__ v8h decode(const unsigned (&w)[2][NW]) const {
+    static_assert(!Q || CB == EXL3I_DEV_CB_MAD, "DQ is mad's");
+    v4u xu;
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+      unsigned h[4];
+      hashes(w[r], r, h);
+      xu[r] = exl3i_fin16x<CB, Q>(h[0], h[1]);
+      xu[2 + r] = exl3i_fin16x<CB, Q>(h[2], h[3]);
+    }
+    return __builtin_bit_cast(v8h, xu);
+  }
+  __device__ __forceinline__ void decode8(const unsigned (&w)[2][NW], unsigned (&d)[2]) const {
+    unsigned p[4];
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+      unsigned h[4];
+      hashes(w[r], r, h);
+      p[r] = exl3i_fin8<CB>(h[0], h[1]);
+      p[2 + r] = exl3i_fin8<CB>(h[2], h[3]);
+    }
+    d[0] = exl3i_pack8(p[0], p[1]);
+    d[1] = exl3i_pack8(p[2], p[3]);
+  }
+};
