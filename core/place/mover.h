@@ -914,6 +914,14 @@ private:
     std::vector<uint16_t>   copying_;
     /* balance()'s drop candidates, (heat, unit), kept between calls so a step allocates nothing. */
     std::vector<std::pair<float, int32_t>> drop_cand_;
+    /* fill()'s scratch buffers, kept between calls so steady-state fills allocate nothing. */
+    struct FillCand { float h; int32_t layer; int32_t unit; };
+    std::vector<FillCand>  fill_cand_;
+    std::vector<int32_t>   fill_added_;
+    std::vector<int32_t>   fill_head_;
+    std::vector<int32_t>   fill_next_;
+    std::vector<int32_t>   fill_layers_;
+    std::vector<std::pair<int32_t, int32_t>> fill_heap_;
     bool hold_turnover_ = false;
     /* The running mean of swaps proposed a step (swap_demand), and the steps left for which a
      * promotion that found no free slab slot keeps every turnover slot free. */

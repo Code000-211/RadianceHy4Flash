@@ -1629,55 +1629,85 @@ int Mover::promote_to(int32_t unit, int64_t slot) {
 
 int Mover::fill(size_t klass, int64_t room, HeatEngine* heat) {
     if (room <= 0) return RAD_OK;
-    struct Cand { float h; int32_t layer; int32_t unit; };
-    std::vector<Cand> cand;
+    fill_cand_.clear();
+    int32_t max_li = 0;
     for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
         const UnitState& us = unit_[(size_t)u];
         if (us.klass != (int32_t)klass || us.tier != Tier::HostPinned || us.pool_slot < 0) continue;
         if (!plan_->units[(size_t)u].movable) continue;
         if (heat && heat->busy(u)) continue;
-        cand.push_back(Cand{ heat ? heat->heat(u) : 0.0f, plan_->units[(size_t)u].layer, u });
+        const int32_t layer = plan_->units[(size_t)u].layer;
+        const int32_t li = layer >= 0 ? layer + 1 : 0;
+        if (li > max_li) max_li = li;
+        fill_cand_.push_back(FillCand{ heat ? heat->heat(u) : 0.0f, layer, u });
     }
-    std::stable_sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) { return a.h > b.h; });
+    if (fill_cand_.empty()) return RAD_OK;
+    std::stable_sort(fill_cand_.begin(), fill_cand_.end(),
+                     [](const FillCand& a, const FillCand& b) { return a.h > b.h; });
 
     /* Hottest first; on an exact tie, the layer with the fewest resident units. Every promotion
      * here is issued before any retires, so the heat engine's resident count does not move during
-     * the batch and `added` tracks it instead; otherwise a fill of a cold slab (all heats zero)
-     * would put the whole batch into whichever layer was thinnest at the start. */
-    std::unordered_map<int32_t, int32_t> added;
+     * the batch and `fill_added_` tracks it instead; otherwise a fill of a cold slab (all heats
+     * zero) would put the whole batch into whichever layer was thinnest at the start. */
+    const size_t n_li = (size_t)max_li + 1;
+    fill_added_.assign(n_li, 0);
+    if (fill_head_.size() < n_li) fill_head_.assign(n_li, -1);
+    fill_next_.resize(fill_cand_.size());
+
+    using Key = std::pair<int32_t, int32_t>;                      /* (residents, layer) */
+    const auto cmp = std::greater<Key>{};
     int64_t issued = 0;
-    for (size_t i = 0; i < cand.size() && issued < room;) {
+    auto reset_heads = [&] {
+        for (int32_t li : fill_layers_) fill_head_[(size_t)li] = -1;
+        fill_layers_.clear();
+    };
+    for (size_t i = 0; i < fill_cand_.size() && issued < room;) {
         size_t j = i;
-        while (j < cand.size() && cand[j].h == cand[i].h) ++j;
-        std::map<int32_t, std::vector<int32_t>> by_layer;            /* one heat, per layer */
-        for (size_t k = j; k-- > i;) by_layer[cand[k].layer].push_back(cand[k].unit);
-        using Key = std::pair<int32_t, int32_t>;                      /* (residents, layer) */
-        std::priority_queue<Key, std::vector<Key>, std::greater<Key>> q;
-        for (auto& kv : by_layer) {
-            const int32_t rc = heat ? heat->layer_residents(kv.second.back()) : 0;
-            q.push({ rc + added[kv.first], kv.first });
+        while (j < fill_cand_.size() && fill_cand_[j].h == fill_cand_[i].h) ++j;
+        fill_layers_.clear();
+        /* Push k = j-1 down to i onto each layer's intrusive list head so popping yields i..j-1
+         * in ascending order, identical to the former vector back-pop. */
+        for (size_t k = j; k-- > i;) {
+            const int32_t li = fill_cand_[k].layer >= 0 ? fill_cand_[k].layer + 1 : 0;
+            if (fill_head_[(size_t)li] < 0) fill_layers_.push_back(li);
+            fill_next_[k] = fill_head_[(size_t)li];
+            fill_head_[(size_t)li] = (int32_t)k;
         }
-        while (!q.empty() && issued < room) {
-            const Key k = q.top();
-            q.pop();
-            std::vector<int32_t>& us = by_layer[k.second];
-            const int32_t u = us.back();
-            us.pop_back();
+        fill_heap_.clear();
+        for (int32_t li : fill_layers_) {
+            const int32_t head = fill_head_[(size_t)li];
+            const int32_t rc = heat ? heat->layer_residents(fill_cand_[(size_t)head].unit) : 0;
+            fill_heap_.push_back({ rc + fill_added_[(size_t)li], fill_cand_[(size_t)head].layer });
+        }
+        std::make_heap(fill_heap_.begin(), fill_heap_.end(), cmp);
+        while (!fill_heap_.empty() && issued < room) {
+            std::pop_heap(fill_heap_.begin(), fill_heap_.end(), cmp);
+            const Key k = fill_heap_.back();
+            fill_heap_.pop_back();
+            const int32_t li = k.second >= 0 ? k.second + 1 : 0;
+            const int32_t idx = fill_head_[(size_t)li];
+            fill_head_[(size_t)li] = fill_next_[(size_t)idx];
+            const int32_t u = fill_cand_[(size_t)idx].unit;
             /* A lent slot, never a working one. Shadow and staging slots are what let a swap
              * happen, and a unit filled into one sits in the budgeted range where no loan shrink
              * returns it, so the reserve would be lost. */
             const int64_t slot = pools_[klass].slab.take_at_least(pools_[klass].n_fixed);
-            if (slot < 0) return RAD_OK;
+            if (slot < 0) { reset_heads(); return RAD_OK; }
             if (heat) heat->set_busy(u, true);
             if (promote_to(u, slot) < 0) {                   /* no record left: next time */
                 pools_[klass].slab.add_free(slot);
                 if (heat) heat->set_busy(u, false);
+                reset_heads();
                 return RAD_OK;
             }
             ++issued;
-            ++added[k.second];
-            if (!us.empty()) q.push({ k.first + 1, k.second });
+            ++fill_added_[(size_t)li];
+            if (fill_head_[(size_t)li] >= 0) {
+                fill_heap_.push_back({ k.first + 1, k.second });
+                std::push_heap(fill_heap_.begin(), fill_heap_.end(), cmp);
+            }
         }
+        reset_heads();
         i = j;
     }
     return RAD_OK;
