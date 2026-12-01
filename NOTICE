@@ -300,3 +300,18 @@ f88f8d9104726747791283ab156d2fcdb29e90a7:
 https://huggingface.co/nvidia/Nemotron-3.5-Rerank-8B-BF16/tree/f88f8d9104726747791283ab156d2fcdb29e90a7
 It is covered by the same retained OpenMDW-1.1 license.
 Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+EXL3-V3 plugins and decoder
+---------------------------
+
+plugin/exl3_common/exl3import/, plugin/exl3i/, plugin/exl3quant/, and the EXL3-V3 architecture
+helpers in arch/common/ derive from radiance-exl3-oot (Copyright 2026 keptn42 and the radiance
+contributors, Apache-2.0), including:
+- EXL3 dense RDNA4 kernels (exl3i / exl3r4d fast dense and prefill forms) and table-quantised
+  token embeddings (embed_tq) by Hero422 (Apache-2.0)
+- Routed-expert EXL3 rows (moe_exl3_gate_up / moe_exl3_down, exl3i_moe_abi.h, moe_ref.c,
+  exl3i_moe.hip.h, moe.c, rad_block_moe_q_exl3.h) deriving from radiance-exl3
+  (Copyright 2026 Dylan Johnston, Apache-2.0)
+- EXL3 trellis wire format and Hadamard decode algorithms in exl3_decode.c, exl3i_decode.c,
+  and plugin/exl3i/, a clean-room C/HIP transcription of exllamav3's EXL3 decoding specification
+  (Copyright (c) 2025 Turboderp, MIT License)

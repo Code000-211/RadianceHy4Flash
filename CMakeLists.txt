@@ -289,13 +289,19 @@ endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   add_subdirectory(libavx)
 endif()
+# EXL3-V3 shared wire format / C99 reference decoder (used by arch, exl3i, exl3quant).
+if(RAD_BUILD_TESTS)
+  enable_testing()
+endif()
+add_subdirectory(plugin/exl3_common/exl3import)
 add_subdirectory(arch)
 # spechub: the linear-MTP coupling kernels (--draft-coupling). Built by default; without the flag
 # no op resolves to its rows.
 add_subdirectory(plugin/spechub)
+# EXL3-V3 RDNA4 kernel plugin (exl3i.so on gfx12*, host tests everywhere).
+add_subdirectory(plugin/exl3i)
 add_subdirectory(tools)
 if(RAD_BUILD_TESTS)
-  enable_testing()
   add_subdirectory(tests)
 endif()
 
