@@ -23,8 +23,9 @@
  *     reads its predecessor's arguments. Slots are 1 KiB so no argument fetch shares a cache line
  *     with the next slot. No fence makes a write through the BAR arrive: the card's host data
  *     path is flushed in front of every doorbell (host_writes_out);
- *   - host-written memory: the first dispatch after the host waits on any queue takes a
- *     system-scope acquire, since host writes for the next step follow such a wait;
+ *   - host-written memory: each device carries its own host_epoch, bumped by rad_dev_host_wrote
+ *     after a host op writes data that card will read directly; the next dispatch on that card's
+ *     queues takes a system-scope acquire. Pure host waits (stream/event sync) do not bump it;
  *   - copies touching host or peer memory carry the scope themselves, as do the barrier packets
  *     that implement events and synchronisation.
  *
@@ -247,6 +248,10 @@ struct Dev {
     /* The card's host data path flush register (HSA_AMD_AGENT_INFO_HDP_FLUSH), where the host
      * writes arguments into VRAM; see host_writes_out. */
     volatile uint32_t* hdp_flush = nullptr;
+    /* Bumped by rad_dev_host_wrote() on this card: the next dispatch on this card's queues takes a
+     * system-scope acquire so the L2 sees host writes to host-mapped memory. Starts at 1 so a
+     * freshly created stream (epoch == 0) takes an initial system-scope acquire. */
+    std::atomic<uint64_t> host_epoch{1};
 };
 
 struct Global {
@@ -255,11 +260,8 @@ struct Global {
     hsa_agent_t cpu{};
     hsa_amd_memory_pool_t host_fine{};
     bool has_host_fine = false;
-    std::vector<Dev> dev;                     /* by HIP ordinal */
+    std::deque<Dev> dev;                      /* by HIP ordinal */
     uint64_t ts_freq = 1;
-    /* Bumped whenever the host has waited on a queue: the next dispatch on every queue takes a
-     * system-scope acquire, because what the host writes for the next step follows such a wait. */
-    std::atomic<uint64_t> host_epoch{1};
     std::mutex streams_mu;
     std::vector<struct Stream*> streams;
     /* Host waits; see "host waits". */
@@ -1379,7 +1381,7 @@ inline uint16_t header(hsa_packet_type_t type, int acq, int rel, bool barrier = 
  * `*asked` says the acquire is one the argument ring's half lap, a host write or the caller asks
  * for, at whichever scope it comes back, and not the agent scope every dispatch takes besides. */
 inline int acquire_scope(Stream* s, uint64_t idx, bool forced, bool* asked) {
-    const uint64_t ep = G().host_epoch.load(std::memory_order_acquire);
+    const uint64_t ep = G().dev[(size_t)s->ord].host_epoch.load(std::memory_order_acquire);
     const bool lap = (int64_t)idx - s->last_sys_acq >= (int64_t)(kQueuePackets / 2);
     *asked = forced || lap || s->epoch != ep;
     if (*asked) {
@@ -1546,7 +1548,7 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
     p->completion_signal = done;
     if (acq == HSA_FENCE_SCOPE_SYSTEM) {
         s->last_sys_acq = (int64_t)idx;
-        s->epoch = G().host_epoch.load(std::memory_order_acquire);
+        s->epoch = G().dev[(size_t)s->ord].host_epoch.load(std::memory_order_acquire);
     }
     publish(s, idx, header(HSA_PACKET_TYPE_BARRIER_AND, acq, rel), 0);
     s->unlock();
@@ -1867,7 +1869,6 @@ int host_wait(hsa_signal_t sig) {
             if (w.wait_result == KFD_IOC_WAIT_RESULT_TIMEOUT) st.check();
         } while (hsa_signal_load_scacquire(sig) != 0);
     }
-    G().host_epoch.fetch_add(1, std::memory_order_acq_rel);
     return RAD_OK;
 }
 
@@ -2502,8 +2503,15 @@ int a_event_sync(RadEvent re) {
     return host_wait(sig);
 }
 
-/* The next dispatch on every queue acquires at system scope, as after a host wait. */
-void a_host_wrote(void) { G().host_epoch.fetch_add(1, std::memory_order_acq_rel); }
+/* The next dispatch on this device's queues acquires at system scope. */
+void a_host_wrote(void) {
+    int ord = -1;
+    if (hipGetDevice(&ord) == hipSuccess && ord >= 0 && (size_t)ord < G().dev.size()) {
+        G().dev[(size_t)ord].host_epoch.fetch_add(1, std::memory_order_acq_rel);
+    } else {
+        for (Dev& d : G().dev) d.host_epoch.fetch_add(1, std::memory_order_acq_rel);
+    }
+}
 
 /* ---- recorded passes: the calls. See "recorded passes" above. */
 
