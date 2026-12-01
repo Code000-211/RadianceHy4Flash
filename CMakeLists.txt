@@ -298,8 +298,9 @@ add_subdirectory(arch)
 # spechub: the linear-MTP coupling kernels (--draft-coupling). Built by default; without the flag
 # no op resolves to its rows.
 add_subdirectory(plugin/spechub)
-# EXL3-V3 RDNA4 kernel plugin (exl3i.so on gfx12*, host tests everywhere).
+# EXL3-V3 RDNA4 kernel plugin (exl3i.so on gfx12*, host tests everywhere) and quantiser importer.
 add_subdirectory(plugin/exl3i)
+add_subdirectory(plugin/exl3quant)
 add_subdirectory(tools)
 if(RAD_BUILD_TESTS)
   add_subdirectory(tests)
