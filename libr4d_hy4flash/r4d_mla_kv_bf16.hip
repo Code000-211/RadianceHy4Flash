@@ -134,7 +134,7 @@ constexpr int kvp_chunk() {
     return best;
 }
 
-template <bool ABSORB, int MB, int NC, bool VEC, bool GATE, bool ROT, class CH>
+template <bool ABSORB, int MB, int NC, bool VEC, bool GATE, bool ROT, class CH, int NW = 4>
 __device__ __forceinline__ void kvp_body(const uint16_t* __restrict__ x,
                                          const uint16_t* __restrict__ w,
                                          const uint16_t* __restrict__ g, uint16_t* __restrict__ y,
@@ -144,8 +144,8 @@ __device__ __forceinline__ void kvp_body(const uint16_t* __restrict__ x,
     static_assert(KS % (2 * KC) == 0, "chunks in pairs");
     static_assert(S == 1 || NC == 1, "a split workgroup takes one column tile");
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, head = blockIdx.y;
-    /* S 1: the four waves take four column tiles (of NC each); S 4: one, a quarter of k each */
-    const int o0 = (S == 1 ? blockIdx.x * 4 + wave : blockIdx.x) * 16 * NC, t0 = blockIdx.z * 16 * MB;
+    /* S 1: the NW waves take NW column tiles (of NC each); S 4: one, a quarter of k each */
+    const int o0 = (S == 1 ? blockIdx.x * NW + wave : blockIdx.x) * 16 * NC, t0 = blockIdx.z * 16 * MB;
     const int kq = S == 1 ? 0 : wave * K;
     const uint16_t* const wb = w + ((long)head * kRows + (ABSORB ? 0 : kKd)) * m.wp + (ABSORB ? 0 : kq);
     /* A token past M reads the last row: its column of the tile is never stored, and no other
@@ -328,12 +328,11 @@ __device__ __forceinline__ void kvp_body(const uint16_t* __restrict__ x,
     }
 }
 
-template <bool ABSORB, int MB, int NC, bool VEC, bool GATE, bool ROT, typename CH>
-__global__ __launch_bounds__(kvp_threads(ABSORB)) void kv_project_wmma(const uint16_t* __restrict__ x,
-                                                       const uint16_t* __restrict__ w,
-                                                       const uint16_t* __restrict__ g,
-                                                       uint16_t* __restrict__ y, KvProjectMeta m) {
-    kvp_body<ABSORB, MB, NC, VEC, GATE, ROT, CH>(x, w, g, y, m);
+template <bool ABSORB, int MB, int NC, bool VEC, bool GATE, bool ROT, typename CH, int NW = 4>
+__global__ __launch_bounds__(ABSORB ? NW * 32 : kvp_threads(false)) void kv_project_wmma(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+    const uint16_t* __restrict__ g, uint16_t* __restrict__ y, KvProjectMeta m) {
+    kvp_body<ABSORB, MB, NC, VEC, GATE, ROT, CH, NW>(x, w, g, y, m);
     if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -599,19 +598,20 @@ __global__ __launch_bounds__(kQThreads) void kv_expand_gate_quant(
 }
 
 /* The launch: grid (column blocks, heads, token groups of 16 MB). */
-template <bool ABSORB, int MB, int NC, bool VEC, bool GATE, bool ROT, typename CH>
+template <bool ABSORB, int MB, int NC, bool VEC, bool GATE, bool ROT, typename CH, int NW = 4>
 int kvp_emit(RadStream s, unsigned heads, const uint16_t* x, const uint16_t* w, const uint16_t* g,
              uint16_t* y, const KvProjectMeta& m) {
-    constexpr int OUT = ABSORB ? kLatent : kVd, PER = 16 * NC * (kvp_split<ABSORB>() == 1 ? 4 : 1);
+    constexpr int OUT = ABSORB ? kLatent : kVd, PER = 16 * NC * (kvp_split<ABSORB>() == 1 ? NW : 1);
     static_assert(OUT % PER == 0, "the workgroups' column tiles divide the output");
     const unsigned groups = (unsigned)((m.rows + 16 * MB - 1) / (16 * MB));
+    const unsigned thr = (unsigned)(ABSORB ? NW * 32 : kvp_threads(false));
     /* The heads axis is deliberately not stepped past the full-card cliff here: the K-17 A/B
      * (notes/backlog/measurements/K-17.md) measured these 128-thread grids at 32 heads and a
      * full-card wave count at 0.998-1.001x the padded launch (seven interleaved kbench sessions
      * per arm, 24 shapes): a step here buys nothing measured. The window's exposure is the
      * kernel's, not the wave count's alone -- the 1024-thread quantiser launch below pays it. */
-    return R4D_EMIT(s, (kv_project_wmma<ABSORB, MB, NC, VEC, GATE, ROT, CH>),
-                    dim3(OUT / PER, heads, groups), dim3(kvp_threads(ABSORB)), 0, x, w, g, y, m);
+    return R4D_EMIT(s, (kv_project_wmma<ABSORB, MB, NC, VEC, GATE, ROT, CH, NW>),
+                    dim3(OUT / PER, heads, groups), dim3(thr), 0, x, w, g, y, m);
 }
 
 template <bool ABSORB, bool GATE>
@@ -619,13 +619,18 @@ int kvp_pick(RadStream s, unsigned heads, int mb, bool vec, bool chain, bool sta
              const uint16_t* x, const uint16_t* w, const uint16_t* g, uint16_t* y,
              const KvProjectMeta& m) {
     /* X-07's rotated frame: the absorb's epilogue rotates a 128-column block, which a wave holds
-     * at eight column tiles (NC 8) and one token tile (MB 1), so it is its own shape -- a workgroup
-     * is the whole 512-column row and 16 tokens, four waves to the four blocks. Not the chained
-     * form: that one is NC 1. The expansion keeps its own shapes (the flag is inert there). */
+     * at eight column tiles (NC 8). At decode (M <= 16), NW=1 wave/WG spreads the 4 blocks across
+     * 4*heads WGs (64/128 WGs instead of 16/32) and chains via r4dchain; at prefill (M > 16),
+     * MB=2 halves kv_b HBM traffic without VGPR spills (208 VGPRs, KC=1). 100% byte-identical. */
     if constexpr (ABSORB) {
         if (rot) {
             if (!vec) return kvp_emit<true, 1, 8, false, GATE, true, R4dUnchained>(s, heads, x, w, g, y, m);
-            return kvp_emit<true, 1, 8, true, GATE, true, R4dUnchained>(s, heads, x, w, g, y, m);
+            if (m.rows <= 16) {
+                return chain ? kvp_emit<true, 1, 8, true, GATE, true, r4dchain, 1>(s, heads, x, w, g, y, m)
+                             : kvp_emit<true, 1, 8, true, GATE, true, R4dUnchained, 1>(s, heads, x, w, g, y, m);
+            }
+            return chain ? kvp_emit<true, 2, 8, true, GATE, true, r4dchain, 4>(s, heads, x, w, g, y, m)
+                         : kvp_emit<true, 2, 8, true, GATE, true, R4dUnchained, 4>(s, heads, x, w, g, y, m);
         }
     }
     if (!vec) return kvp_emit<ABSORB, 1, 1, false, GATE, false, R4dUnchained>(s, heads, x, w, g, y, m);
