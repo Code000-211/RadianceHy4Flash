@@ -109,23 +109,99 @@ __device__ __forceinline__ int4 arij_add(const int4 a, const uint16_t* b) {
     return make_int4((int)w.x, (int)w.y, (int)w.z, (int)w.w);
 }
 
-// The rows [r0, r1) of `a`, reduced, through the junction one by one.
+// The rows [r0, r1) of `a`, reduced, through the junction.
+// K-46: when TAIL && lds_rows >= B, process B rows per pass so each float4 load of the 384 KiB
+// `fn` matrix is shared across B rows (75% less L2 traffic at B=4). Per-row arithmetic is identical.
 template <int HC, bool POST, bool TAIL>
 __device__ __forceinline__ void arij_rows(JuncLds<HC, POST>& L, uint16_t* ybuf, uint16_t* a,
                                           JuncRow r, int r0, int r1, uint64_t pp, uint64_t hp,
-                                          uint64_t xnp, uint64_t yp, uint64_t xp) {
-    const uint32_t n = r.n, wpr = n / 8u;
-    for (int row = r0; row < r1; ++row) {
+                                          uint64_t xnp, uint64_t yp, uint64_t xp, int lds_rows) {
+    const uint32_t n = r.n, wpr = n / 8u, t = threadIdx.x;
+    int row = r0;
+    if constexpr (TAIL) {
+        constexpr int B = (HC <= 4) ? 4 : 2;
+        constexpr int R = POST ? 2 * HC : HC;
+        if (lds_rows >= B) {
+            __shared__ float pv_b[B][HC];
+            const uint32_t pieces = (uint32_t)HC * n / 8u;
+            for (; row + B <= r1; row += B) {
+#pragma unroll
+                for (int b = 0; b < B; ++b) {
+                    const uint4* ar = (const uint4*)(a + (size_t)(row + b) * n);
+                    uint16_t* yb = ybuf + (size_t)b * n;
+                    for (uint32_t q = t; q < wpr; q += kThreads) ((uint4*)yb)[q] = ar[q];
+                    if (t < (uint32_t)HC) pv_b[b][t] = (r.post_row + (size_t)(row + b) * pp)[t];
+                }
+                __syncthreads();
+#pragma unroll
+                for (int b = 0; b < B; ++b) {
+                    uint16_t* yb = ybuf + (size_t)b * n;
+                    uint16_t* yrb = r.yr ? r.yr + (size_t)(row + b) * yp : nullptr;
+                    norm_row(yb, r.w_post, n, r.eps, r.wadd, r.mult, L.red1,
+                             [&](uint32_t q, uint4 w) {
+                                 *(uint4*)(yb + 8u * q) = w;
+                                 if (yrb) *(uint4*)(yrb + 8u * q) = w;
+                             });
+                    __syncthreads();
+                }
+                float acc[B][R + 1];
+#pragma unroll
+                for (int b = 0; b < B; ++b)
+#pragma unroll
+                    for (int k = 0; k <= R; ++k) acc[b][k] = 0.0f;
+                for (uint32_t p = t; p < pieces; p += kThreads) {
+                    const uint32_t c0 = 8u * p, j = c0 / n, i0 = c0 - j * n;
+                    float f[B][8];
+#pragma unroll
+                    for (int b = 0; b < B; ++b) {
+                        uint16_t* hrb = r.hr + (size_t)(row + b) * hp;
+                        const uint16_t* yb = ybuf + (size_t)b * n;
+                        float hf[8], yf[8];
+                        unpack8(*(const uint4*)(hrb + c0), hf);
+                        unpack8(*(const uint4*)(yb + i0), yf);
+                        const float pj = pv_b[b][j];
+                        uint16_t bb[8];
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            bb[e] = f32_to_bf16(__fadd_rn(__fmul_rn(pj, yf[e]), hf[e]));
+                            f[b][e] = bf16_to_f32(bb[e]);
+                        }
+                        *(uint4*)(hrb + c0) = pack8(bb);
+                    }
+                    acc_piece_batch<R, B>(acc, f, r.fn, r.fp, c0);
+                }
+#pragma unroll
+                for (int b = 0; b < B; ++b) {
+                    JuncRow tr = r;
+                    tr.post_row += (size_t)(row + b) * pp;
+                    tr.hr += (size_t)(row + b) * hp;
+                    tr.xnr += (size_t)(row + b) * xnp;
+                    if (tr.cq) {
+                        tr.cq += (size_t)(row + b) * tr.cqp;
+                        tr.cs += (size_t)(row + b) * tr.csp;
+                    }
+                    if (tr.yr) tr.yr += (size_t)(row + b) * yp;
+                    if (tr.xr) tr.xr += (size_t)(row + b) * xp;
+                    uint16_t* yb = ybuf + (size_t)b * n;
+                    finish<HC, POST>(acc[b], L.part, L.gate, tr.scale, tr.base, tr.post_row,
+                                     (uint32_t)HC * n, tr.ieps, tr.heps, tr.pmag);
+                    junction_tail<HC, POST>(L, yb, tr);
+                    __syncthreads();
+                }
+            }
+        }
+    }
+    for (; row < r1; ++row) {
         const uint4* ar = (const uint4*)(a + (size_t)row * n);
-        for (uint32_t q = threadIdx.x; q < wpr; q += kThreads) ((uint4*)ybuf)[q] = ar[q];
-        JuncRow t = r;
-        t.post_row += (size_t)row * pp;
-        t.hr += (size_t)row * hp;
-        if (TAIL) t.xnr += (size_t)row * xnp;
-        if (t.cq) { t.cq += (size_t)row * t.cqp; t.cs += (size_t)row * t.csp; }
-        if (t.yr) t.yr += (size_t)row * yp;
-        if (t.xr) t.xr += (size_t)row * xp;
-        junction_row<HC, POST, TAIL>(L, ybuf, t);
+        for (uint32_t q = t; q < wpr; q += kThreads) ((uint4*)ybuf)[q] = ar[q];
+        JuncRow tr = r;
+        tr.post_row += (size_t)row * pp;
+        tr.hr += (size_t)row * hp;
+        if (TAIL) tr.xnr += (size_t)row * xnp;
+        if (tr.cq) { tr.cq += (size_t)row * tr.cqp; tr.cs += (size_t)row * tr.csp; }
+        if (tr.yr) tr.yr += (size_t)row * yp;
+        if (tr.xr) tr.xr += (size_t)row * xp;
+        junction_row<HC, POST, TAIL>(L, ybuf, tr);
         __syncthreads();   /* ybuf and L are the next row's */
     }
 }
@@ -161,7 +237,7 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_2rank_kernel(
     R4D_ARIJ_ROWPARAMS, int4* peer_base, const int4* my_base, unsigned int* peer_flags,
     unsigned int* my_flags, unsigned int* seq_ctrs, int slot_stride16, int drain, int acq,
     unsigned int nbw, long stage, JuncSplit* jsplit, int parts,
-    long long* gate, unsigned int* gate_ctr) {
+    long long* gate, unsigned int* gate_ctr, int lds_rows) {
     if (CH::on) r4d_chain_wait();
     R4D_DYN_LDS(uint4, jbuf);
     __shared__ JuncLds<HC, POST> L;
@@ -264,7 +340,7 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_2rank_kernel(
                                        parts, jsplit->part[s_slot][row][0],
                                        &jsplit->arrive[s_slot][row], &jsplit->folded[s_slot][row]);
     } else {
-        arij_rows<HC, POST, TAIL>(L, (uint16_t*)jbuf, a, r, r0, r1, pp, hp, xnp, yp, xp);
+        arij_rows<HC, POST, TAIL>(L, (uint16_t*)jbuf, a, r, r0, r1, pp, hp, xnp, yp, xp, lds_rows);
     }
     if (CH::on) r4d_chain_done();
 }
@@ -285,7 +361,7 @@ template <int HC, bool POST, bool TAIL, bool ADD, class CH>
 __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
     R4D_ARIJ_ROWPARAMS, ArijPeers pa, const int4* __restrict__ my_base,
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs, int slot_stride16,
-    int rank, int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr) {
+    int rank, int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr, int lds_rows) {
     constexpr int WS = 4, NPEERS = WS - 1;
     if (CH::on) r4d_chain_wait();
     R4DArWidePeers<int4, NPEERS> peers;
@@ -332,7 +408,7 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
                             : my_base + ((size_t)parity * WS + q) * (size_t)slot_stride16;
     for (int k = k0 + tid; k < k1; k += kThreads) a4[k] = arij_foldN<WS>(src4, (size_t)k);
     __syncthreads();
-    arij_rows<HC, POST, TAIL>(L, (uint16_t*)jbuf, a, r, r0, r1, pp, hp, xnp, yp, xp);
+    arij_rows<HC, POST, TAIL>(L, (uint16_t*)jbuf, a, r, r0, r1, pp, hp, xnp, yp, xp, lds_rows);
     if (CH::on) r4d_chain_done();
 }
 
@@ -377,7 +453,9 @@ extern "C" int r4d_ar_ihc_junction_2rank(long peer_scratch, long my_scratch, lon
     }
     const bool ch = chain != 0;
     const bool add = j.b != nullptr;
-    const uint32_t lds = j.r.n * 2u;
+    const int want_b = (j.hc <= 4) ? 4 : 2;
+    const int lds_rows = (j.tail && parts == 1 && M >= nb * want_b && j.r.n <= 6144u) ? want_b : 1;
+    const uint32_t lds = j.r.n * 2u * (uint32_t)lds_rows;
 #define R4D_ARIJ2_K(HC_, PO_, TA_, AD_, CO_, CH_)                                                  \
     R4D_EMIT((RadStream)stream, (ar_ihc_junction_2rank_kernel<HC_, PO_, TA_, AD_, CO_, CH_>),     \
              dim3((uint32_t)nb), dim3(kThreads), lds, j.a, j.b, j.r, (uint64_t)j.bp,               \
@@ -385,7 +463,7 @@ extern "C" int r4d_ar_ihc_junction_2rank(long peer_scratch, long my_scratch, lon
              (int64_t)M, (int4*)peer_scratch, (const int4*)my_scratch, (unsigned int*)peer_flags,              \
              (unsigned int*)my_flags, (unsigned int*)seq_ctrs, (int)slot_stride16, drain, acq,    \
              (unsigned)nbw, stage, (JuncSplit*)(uintptr_t)jparts, parts,                          \
-             (long long*)gate, (unsigned int*)gate_ctr)
+             (long long*)gate, (unsigned int*)gate_ctr, lds_rows)
 #define R4D_ARIJ2_C(HC_, PO_, TA_, AD_)                                                            \
     (coded ? (ch ? R4D_ARIJ2_K(HC_, PO_, TA_, AD_, true, r4dchain)                                 \
                  : R4D_ARIJ2_K(HC_, PO_, TA_, AD_, true, R4dUnchained))                            \
@@ -454,13 +532,16 @@ extern "C" int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
     }
     const bool ch = chain != 0;
     const bool add = j.b != nullptr;
-    const uint32_t lds = j.r.n * 2u;
+    const int want_b = (j.hc <= 4) ? 4 : 2;
+    const int lds_rows = (j.tail && M >= nb * want_b && j.r.n <= 6144u) ? want_b : 1;
+    const uint32_t lds = j.r.n * 2u * (uint32_t)lds_rows;
 #define R4D_ARIJ4_K(HC_, PO_, TA_, AD_, CH_)                                                       \
     R4D_EMIT((RadStream)stream, (ar_ihc_junction_4rank_kernel<HC_, PO_, TA_, AD_, CH_>),          \
              dim3((uint32_t)nb), dim3(kThreads), lds, j.a, j.b, j.r, (uint64_t)j.bp,               \
              (uint64_t)j.pp, (uint64_t)j.hp, (uint64_t)j.xnp, (uint64_t)j.yp, (uint64_t)j.xp,       \
              (int64_t)M, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (unsigned int*)seq_ctrs,     \
-             (int)slot_stride16, rank, drain, acq, pub, (long long*)gate, (unsigned int*)gate_ctr)
+             (int)slot_stride16, rank, drain, acq, pub, (long long*)gate, (unsigned int*)gate_ctr, \
+             lds_rows)
 #define R4D_ARIJ4_C(HC_, PO_, TA_, AD_)                                                            \
     (ch ? R4D_ARIJ4_K(HC_, PO_, TA_, AD_, r4dchain) : R4D_ARIJ4_K(HC_, PO_, TA_, AD_, R4dUnchained))
 #define R4D_ARIJ4_A(HC_, PO_, TA_)                                                                 \

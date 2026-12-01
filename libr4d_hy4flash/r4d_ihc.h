@@ -65,6 +65,28 @@ __device__ __forceinline__ void acc_piece(float (&acc)[R + 1], const float (&f)[
     }
 }
 
+// K-46: multi-row piece accumulation sharing each float4 load of `fn` across `B` rows.
+// Exact same per-row summation order as `acc_piece<R, true>`.
+template <int R, int B>
+__device__ __forceinline__ void acc_piece_batch(float (&acc)[B][R + 1], const float (&f)[B][8],
+                                                const float* __restrict__ fn, uint64_t fp,
+                                                uint32_t c0) {
+#pragma unroll
+    for (int j = 0; j < R; ++j) {
+        const float* __restrict__ fr = fn + (uint64_t)j * fp + c0;
+        const float4 a = *(const float4*)fr, b = *(const float4*)(fr + 4);
+        const float w[8] = { a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w };
+#pragma unroll
+        for (int r = 0; r < B; ++r)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) acc[r][j] += w[e] * f[r][e];
+    }
+#pragma unroll
+    for (int r = 0; r < B; ++r)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[r][R] += f[r][e] * f[r][e];
+}
+
 // The lanes' sums of `acc` into `put(wave, k, sum)`: the waves [wlo, whi) this block owns (all of
 // them with the row on one block, its run of them when the row is split over blocks), then the
 // barrier that publishes them. Every thread calls; a wave's 32 lanes take the same branch, so the
