@@ -7,6 +7,15 @@ target_include_directories(exl3_import_headers INTERFACE
 )
 target_link_libraries(exl3_import_headers INTERFACE radiance::abi)
 
+# Expose the pure-ABI EXL3-V3 contract headers (exl3i_encoding.h, exl3i_abi.h, exl3i_moe_abi.h,
+# exl3_act.h, exl3i_rerank.h) on rad_abi so arch/common/ headers and plugins resolve them directly.
+target_include_directories(rad_abi INTERFACE
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/radiance
+        FILES_MATCHING PATTERN "*.h")
+
 # Bit-exact C99 decoder objects: -ffp-contract=off is required everywhere (plugins and tests)
 # so FMA contraction never shifts the Hadamard decode off the reference oracle.
 add_library(exl3_import_c OBJECT

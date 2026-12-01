@@ -1125,9 +1125,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.arm = std::max(m.arm, arm);   /* one int8 layer makes the arm int8 */
             calib = calib || msrc[(size_t)l].cfg.calib;
         }
-    /* bf16 experts and a calibration run whole a rank, quantised ones a slice of every expert's
-     * width (Ffn::place); the probe read layer l's first expert this rank maps either way. */
-    RAD_ARCH_TRY(Ffn::place(s, calib || !any_quant));
+    /* bf16, exl3i and calibration experts stay whole on a rank; quantised ones take a slice of
+     * every expert's width (Ffn::place); the probe read layer l's first expert this rank maps
+     * either way. */
+    bool exl3i = false;
+    for (int l = 0; l < (int)s.n_layer; ++l)
+        if (s.is_moe[(size_t)l] && msrc[(size_t)l].cfg.expert_exl3i) exl3i = true;
+    RAD_ARCH_TRY(Ffn::place(s, calib || !any_quant || exl3i));
     for (int l = 0; l < (int)s.n_layer; ++l)
         if (s.is_moe[(size_t)l]) Ffn::apply(s, msrc[(size_t)l].cfg);
 

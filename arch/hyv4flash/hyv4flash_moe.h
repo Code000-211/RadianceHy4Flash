@@ -397,7 +397,7 @@ struct Ffn {
      * rotated int8, the codebook forms rotated E4M3. */
     static int arm(const MoeFP8::Src& src) {
         const MoeFP8::Config& c = src.cfg;
-        if (c.expert_bf16) return kArmBf16;
+        if (c.expert_bf16 || c.expert_exl3i) return kArmBf16;
         return c.expert_i8 || c.expert_iqr ? kArmI8 : kArmE4M3;
     }
 
@@ -490,8 +490,8 @@ struct Ffn {
                     mw.sum = w.sum;
                 }
             }
-            /* Quantised experts read their codes (MoeWire); bf16 ones the bf16 plane. */
-            ge.w_bf16 = src->cfg.expert_bf16 != 0;
+            /* Quantised experts read their codes (MoeWire); bf16 and exl3i ones read the bf16 plane. */
+            ge.w_bf16 = (src->cfg.expert_bf16 || src->cfg.expert_exl3i) != 0;
             RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, *src, false, false));
             /* The codes the gather wrote, if it took the quantising form (declare sets it). */
             if (w.sum.q8 && moe.gather_q8) lat_out.fed_codes = &w.sum;

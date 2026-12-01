@@ -15,7 +15,7 @@
 # depending on core/build/'s builder. With the archive linked, a new ABI call missing from the fake
 # would pull in rad_builder.cpp.o and collide on every rad_decl_* symbol; without it the error is a
 # single undefined reference.
-set(RAD_TESTS_NO_CORE hyv4flash_arch_test hyv4flash_calib_test)
+set(RAD_TESTS_NO_CORE hyv4flash_arch_test hyv4flash_calib_test exl3_arch_test)
 
 # fixture_test tests tools/kfixture.cpp and tools/opshapes.cpp (the seeded draw, the reduction and
 # the on-disk recording) directly, kbench_test tools/kbench_core.cpp (rad-kbench's rules), and
@@ -241,7 +241,8 @@ foreach(t ${RAD_TESTS})
                                           RAD_GOLDEN_FIXTURES="${RAD_GOLDEN_FIXTURES}")
   # Normally inherited from rad_core; tests that do not link it still need the ABI headers.
   target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/core ${CMAKE_SOURCE_DIR}/abi
-                                          ${CMAKE_BINARY_DIR}/rad_include)
+                                          ${CMAKE_BINARY_DIR}/rad_include
+                                          ${CMAKE_SOURCE_DIR}/plugin/exl3_common/exl3import/include)
   set_target_properties(${n} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
   # mem_test loads a kernel plugin that calls back into the device API, so it exports it like the
   # engine binary.
