@@ -3,7 +3,9 @@
  *   2. MoeFP8 with gated expert_exl3i (M<=16 fused moe_exl3_gate_up_down: 56 WTABs, 18 operands,
  *      no b_xih, swiglu_limit, mixed-K).
  *   3. MoeFP8 fused GUD fallbacks (M>16, n_ff_exp > 2944, refused/undeclared op).
- *   4. MoeFP8 with ungated expert_exl3i (moe_exl3_up + moe_exl3_down + stacked-up refusal). */
+ *   4. MoeFP8 SideOps shared-expert interleaving & single-queue hazard-free overlap (M<=16 op_gud
+ *      and M>16 op_gu+op_dn, multi-pass skip).
+ *   5. MoeFP8 with ungated expert_exl3i (moe_exl3_up + moe_exl3_down + stacked-up refusal). */
 
 #define RAD_ARCH_NO_EXPORTS 1
 #undef NDEBUG
@@ -412,6 +414,280 @@ static void test_moe_exl3i_gud_mixed_k_and_limit() {
     std::printf("  -> OK\n");
 }
 
+/* Simulate Ctx::haz_mark (core/runtime/ctx.cpp:1248-1312) on the issue sequence of one pass.
+ * Returns a boolean per issue: true when Ctx::haz_mark clears the HSA barrier on its first
+ * dispatch (unordered / concurrent with the in-flight ops on the queue). */
+static std::vector<bool> haz_sim_unordered(const RadBuilder& b, const RadCtx& c,
+                                           const std::vector<std::string>& multi_dispatch_ops = {}) {
+    auto is_multi = [&](const std::string& name) {
+        return std::find(multi_dispatch_ops.begin(), multi_dispatch_ops.end(), name) !=
+               multi_dispatch_ops.end();
+    };
+    auto op_sets = [&](size_t idx, std::vector<rad_buf>* rd, std::vector<rad_buf>* wr) {
+        const RecIssue& is = c.issues[idx];
+        const RecOp* o = b.op_of(is.op);
+        assert(o);
+        for (const RadOperand& od : is.opd) {
+            if (od.kind != RAD_OPK_BUF || !od.handle) continue;
+            const bool r = std::find(o->reads.begin(), o->reads.end(), od.handle) != o->reads.end();
+            const bool w = std::find(o->writes.begin(), o->writes.end(), od.handle) != o->writes.end();
+            if (r || !w) rd->push_back(od.handle);
+            if (w || !r) wr->push_back(od.handle);
+        }
+    };
+    auto conflict = [](const std::vector<rad_buf>& a, const std::vector<rad_buf>& d) {
+        for (rad_buf x : a)
+            if (std::find(d.begin(), d.end(), x) != d.end()) return true;
+        return false;
+    };
+
+    const int kTapeOverlapRun = 6;
+    std::vector<bool> unordered(c.issues.size(), false);
+    std::vector<size_t> infl;
+    int run = 0;
+    for (size_t i = 0; i < c.issues.size(); ++i) {
+        std::vector<rad_buf> rd, wr;
+        op_sets(i, &rd, &wr);
+        bool ok = i > 0 && run < kTapeOverlapRun;
+        if (ok) {
+            for (size_t f : infl) {
+                std::vector<rad_buf> frd, fwr;
+                op_sets(f, &frd, &fwr);
+                if (conflict(rd, fwr) || conflict(wr, frd) || conflict(wr, fwr)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        unordered[i] = ok;
+        const RecOp* o = b.op_of(c.issues[i].op);
+        if (o && is_multi(o->op)) {
+            /* Subsequent dispatches (prep, gemm) of a multi-dispatch op are ordered and leave only
+             * this op in flight (first_of[i] == -1 in Ctx::haz_mark). */
+            infl.clear();
+            infl.push_back(i);
+            run = 0;
+        } else if (ok) {
+            infl.push_back(i);
+            ++run;
+        } else {
+            infl.clear();
+            infl.push_back(i);
+            run = 0;
+        }
+    }
+    return unordered;
+}
+
+struct FakeSide {
+    RadBuilder* b = nullptr;
+    RadCtx* c = nullptr;
+    rad_buf xf = 0, sgu = 0, sff = 0, sout = 0;
+    rad_op op_gu = 0, op_act = 0, op_dn = 0;
+    bool folded = false;
+    int calls = 0;
+    int stages[3] = { -1, -1, -1 };
+    int64_t n_tok = 0;
+
+    void init(RadBuilder* bld, int64_t rows, int64_t D, int64_t Fsh, bool fold) {
+        b = bld;
+        folded = fold;
+        xf = rad::arch::decl_b(b, "side.xf", RAD_BF16, { rows, D }, RAD_BUF_PERSIST);
+        sgu = rad::arch::decl_b(b, "side.sgu", RAD_BF16, { rows, 2 * Fsh });
+        sff = rad::arch::decl_b(b, "side.sff", RAD_BF16, { rows, Fsh });
+        sout = rad::arch::decl_b(b, "side.sout", RAD_BF16, { rows, D });
+        assert(rad_buf_concurrent(b, sgu) == RAD_OK);
+        assert(rad_buf_concurrent(b, sff) == RAD_OK);
+        assert(rad_buf_concurrent(b, sout) == RAD_OK);
+
+        op_gu = rad::arch::rw(b, RAD_OP(b, "side_gu", RAD_PARAMS(RAD_RANGE("M", 1, rows)), RAD_NOWEIGHTS),
+                               { xf }, { fold ? sff : sgu });
+        if (!fold)
+            op_act = rad::arch::rw(b, RAD_OP(b, "side_act", RAD_PARAMS(RAD_RANGE("M", 1, rows)), RAD_NOWEIGHTS),
+                                   { sgu }, { sff });
+        op_dn = rad::arch::rw(b, RAD_OP(b, "side_dn", RAD_PARAMS(RAD_RANGE("M", 1, rows)), RAD_NOWEIGHTS),
+                               { sff }, { sout });
+        assert(op_gu && (fold || op_act) && op_dn);
+    }
+
+    static void callback(void* u, int stage) {
+        auto* s = static_cast<FakeSide*>(u);
+        ++s->calls;
+        assert(stage >= 0 && stage < 3);
+        const int64_t M = s->n_tok;
+        if (stage == 0) {
+            s->stages[0] = (int)s->c->issues.size();
+            RAD_ISSUE_N(s->c, s->op_gu, M, rad::arch::brows(s->xf, M),
+                        rad::arch::brows(s->folded ? s->sff : s->sgu, M));
+        } else if (stage == 1 && !s->folded) {
+            s->stages[1] = (int)s->c->issues.size();
+            RAD_ISSUE_N(s->c, s->op_act, M, rad::arch::brows(s->sgu, M), rad::arch::brows(s->sff, M));
+        } else if (stage == 2) {
+            s->stages[2] = (int)s->c->issues.size();
+            RAD_ISSUE_N(s->c, s->op_dn, M, rad::arch::brows(s->sff, M), rad::arch::brows(s->sout, M));
+        }
+    }
+};
+
+static void test_moe_exl3i_side_ops() {
+    std::printf("[TEST] Checking MoeFP8 EXL3i SideOps interleaving and hazard-free overlap...\n");
+    auto run_side = [](int64_t rows, int64_t n_tok, bool sigmoid_router, bool router_fuse,
+                       bool folded, bool dn_first, FakeSide* side_out, MoeGatedEnv* env_out,
+                       RadCtx* ctx_out) {
+        init_gated_exl3i(*env_out, 48, 64, rows, 256, 4.0, sigmoid_router, router_fuse, false, true,
+                         nullptr, nullptr, std::max(rows, n_tok));
+        if (dn_first) {
+            env_out->moe.sh_down_first_lo = 1;
+            env_out->moe.sh_down_first_hi = rows;
+        }
+        side_out->init(&env_out->b, rows, env_out->g.n_embd, 256, folded);
+        *ctx_out = RadCtx{};
+        side_out->c = ctx_out;
+        side_out->n_tok = n_tok;
+        const rad::arch::SideOps so{ FakeSide::callback, side_out };
+
+        std::vector<int32_t> toks((size_t)n_tok, 0);
+        int32_t out[1] = {0};
+        int32_t cu[3] = {0, (int32_t)n_tok, (int32_t)n_tok};
+        RadBatch batch{};
+        batch.n_tok = n_tok; batch.n_seq = 1; batch.n_out = 1;
+        batch.token_ids = toks.data(); batch.out_ids = out; batch.cu_seqlens = cu;
+        env_out->moe.step(ctx_out, &batch, &so);
+
+        const auto lint = rad_fake::lint_step(env_out->b, { ctx_out });
+        if (!lint.empty()) {
+            for (const auto& msg : lint) std::fprintf(stderr, "lint error: %s\n", msg.c_str());
+        }
+        assert(lint.empty());
+    };
+
+    /* Case B1: sfused (sigmoid_router=1, router_fuse=1), M=4 <= 16 (op_gud), unfolded & folded */
+    for (bool folded : { false, true }) {
+        MoeGatedEnv env; FakeSide side; RadCtx c;
+        run_side(16, 4, true, true, folded, false, &side, &env, &c);
+        assert(count_op_issues(env.b, c, EXL3I_OP_MOE_GUD) == 1);
+        assert(count_op_issues(env.b, c, EXL3I_OP_MOE_GU) == 0);
+        assert(count_op_issues(env.b, c, EXL3I_OP_MOE_DN) == 0);
+        const int r = find_issue_idx(env.b, c, "gemm_nt_f32");
+        const int sc = find_issue_idx(env.b, c, "router_sigmoid_topk_scatter");
+        const int gud = find_issue_idx(env.b, c, EXL3I_OP_MOE_GUD);
+        const int ga = find_issue_idx(env.b, c, "moe_gather");
+        const auto unord = haz_sim_unordered(env.b, c);
+        if (!folded) {
+            assert(r >= 0 && r < side.stages[0] && side.stages[0] < sc && sc < side.stages[1] &&
+                   side.stages[1] < gud && gud < side.stages[2] && side.stages[2] < ga);
+            assert(unord[(size_t)side.stages[0]] && unord[(size_t)side.stages[1]] &&
+                   unord[(size_t)side.stages[2]]);
+        } else {
+            assert(r >= 0 && r < side.stages[0] && side.stages[0] < sc && sc < gud &&
+                   gud < side.stages[2] && side.stages[2] < ga);
+            assert(side.stages[1] == -1);
+            assert(unord[(size_t)side.stages[0]] && unord[(size_t)side.stages[2]]);
+        }
+    }
+
+    /* Case B2: unfused sigmoid router (sigmoid_router=1, router_fuse=0), M=4 <= 16 (op_gud) */
+    {
+        MoeGatedEnv env; FakeSide side; RadCtx c;
+        run_side(16, 4, true, false, false, false, &side, &env, &c);
+        const int r = find_issue_idx(env.b, c, "gemm_nt_f32");
+        const int sel = find_issue_idx(env.b, c, "router_sigmoid_topk");
+        const int sc = find_issue_idx(env.b, c, "moe_scatter");
+        const int gud = find_issue_idx(env.b, c, EXL3I_OP_MOE_GUD);
+        const int ga = find_issue_idx(env.b, c, "moe_gather");
+        assert(r >= 0 && r < side.stages[0] && side.stages[0] < sel && sel < sc &&
+               sc < side.stages[1] && side.stages[1] < gud && gud < side.stages[2] &&
+               side.stages[2] < ga);
+        const auto unord = haz_sim_unordered(env.b, c);
+        assert(unord[(size_t)side.stages[0]] && unord[(size_t)side.stages[1]] &&
+               unord[(size_t)side.stages[2]]);
+    }
+
+    /* Case B3: side_dn_first (sh_down_first_lo=1, hi=16), M=4 <= 16 (op_gud) */
+    {
+        MoeGatedEnv env; FakeSide side; RadCtx c;
+        run_side(16, 4, true, true, false, true, &side, &env, &c);
+        const int gud = find_issue_idx(env.b, c, EXL3I_OP_MOE_GUD);
+        const int ga = find_issue_idx(env.b, c, "moe_gather");
+        assert(side.stages[1] >= 0 && side.stages[1] < side.stages[2] &&
+               side.stages[2] < gud && gud < ga);
+        const auto unord = haz_sim_unordered(env.b, c);
+        assert(unord[(size_t)gud]);
+    }
+
+    /* Case B4: rfused (sigmoid_router=0, router_fuse=0, w.inv=0), M=4 <= 16 (op_gud).
+     * Preceded by a producer writing hx (rmsnorm / lat_in), mirroring real callers so
+     * side->at(0) overlaps that producer while op_router_fused barriers on hx before side->at(1). */
+    {
+        MoeGatedEnv env; FakeSide side; RadCtx c;
+        init_gated_exl3i(env, 48, 64, 16, 256, 4.0, false, false, false, true);
+        side.init(&env.b, 16, env.g.n_embd, 256, false);
+        const rad_op op_lat_in = rad::arch::rw(
+            &env.b, RAD_OP(&env.b, "lat_in", RAD_PARAMS(RAD_RANGE("M", 1, 16)), RAD_NOWEIGHTS),
+            { side.xf }, { env.w.h.x });
+        assert(op_lat_in);
+        side.c = &c;
+        side.n_tok = 4;
+        RAD_ISSUE_N(&c, op_lat_in, 4, rad::arch::brows(side.xf, 4), rad::arch::brows(env.w.h.x, 4));
+        const rad::arch::SideOps so{ FakeSide::callback, &side };
+        std::vector<int32_t> toks(4, 0);
+        int32_t out[1] = {0}, cu[3] = {0, 4, 4};
+        RadBatch batch{};
+        batch.n_tok = 4; batch.n_seq = 1; batch.n_out = 1;
+        batch.token_ids = toks.data(); batch.out_ids = out; batch.cu_seqlens = cu;
+        env.moe.step(&c, &batch, &so);
+        assert(rad_fake::lint_step(env.b, { &c }).empty());
+
+        const int rf = find_issue_idx(env.b, c, "router_gemm_topk_scatter");
+        const int gud = find_issue_idx(env.b, c, EXL3I_OP_MOE_GUD);
+        const int ga = find_issue_idx(env.b, c, "moe_gather");
+        assert(rf >= 0 && side.stages[0] >= 0 && side.stages[0] < rf && rf < side.stages[1] &&
+               side.stages[1] < gud && gud < side.stages[2] && side.stages[2] < ga);
+        const auto unord = haz_sim_unordered(env.b, c);
+        assert(unord[(size_t)side.stages[0]] && unord[(size_t)side.stages[1]] &&
+               unord[(size_t)side.stages[2]]);
+    }
+
+    /* Case A1: M=32, top_k=4 -> rows*k = 128 >= 100 (side_first=true), op_gu + op_dn */
+    {
+        MoeGatedEnv env; FakeSide side; RadCtx c;
+        run_side(32, 32, true, true, false, false, &side, &env, &c);
+        assert(count_op_issues(env.b, c, EXL3I_OP_MOE_GUD) == 0);
+        const int sc = find_issue_idx(env.b, c, "router_sigmoid_topk_scatter");
+        const int gu = find_issue_idx(env.b, c, EXL3I_OP_MOE_GU);
+        const int dn = find_issue_idx(env.b, c, EXL3I_OP_MOE_DN);
+        const int ga = find_issue_idx(env.b, c, "moe_gather");
+        assert(sc >= 0 && sc < side.stages[0] && side.stages[0] < gu && gu < side.stages[1] &&
+               side.stages[1] < dn && dn < side.stages[2] && side.stages[2] < ga);
+        const auto unord = haz_sim_unordered(env.b, c, { EXL3I_OP_MOE_GU, EXL3I_OP_MOE_DN });
+        assert(unord[(size_t)side.stages[0]] && unord[(size_t)side.stages[1]] &&
+               unord[(size_t)side.stages[2]]);
+    }
+
+    /* Case A2: M=20, top_k=4 -> rows*k = 80 < 100 (side_first=false), op_gu + op_dn */
+    {
+        MoeGatedEnv env; FakeSide side; RadCtx c;
+        run_side(32, 20, true, true, false, false, &side, &env, &c);
+        assert(count_op_issues(env.b, c, EXL3I_OP_MOE_GUD) == 0);
+        const int gu = find_issue_idx(env.b, c, EXL3I_OP_MOE_GU);
+        const int dn = find_issue_idx(env.b, c, EXL3I_OP_MOE_DN);
+        const int ga = find_issue_idx(env.b, c, "moe_gather");
+        assert(gu >= 0 && gu < side.stages[0] && side.stages[0] < side.stages[1] &&
+               side.stages[1] < dn && dn < side.stages[2] && side.stages[2] < ga);
+        const auto unord = haz_sim_unordered(env.b, c, { EXL3I_OP_MOE_GU, EXL3I_OP_MOE_DN });
+        assert(unord[(size_t)side.stages[0]]);
+    }
+
+    /* Multi-pass T=32 > c.rows=16: SideOps must NOT be invoked by MoeFP8::step */
+    {
+        MoeGatedEnv env; FakeSide side; RadCtx c;
+        run_side(16, 32, true, true, false, false, &side, &env, &c);
+        assert(side.calls == 0);
+        assert(count_op_issues(env.b, c, EXL3I_OP_MOE_GUD) == 2);
+    }
+    std::printf("  -> OK\n");
+}
+
 static void test_moe_exl3i_ungated() {
     std::printf("[TEST] Checking MoeFP8 ungated relu2 (moe_exl3_up + moe_exl3_down)...\n");
     using rad::arch::Geom;
@@ -541,6 +817,7 @@ int main() {
     test_moe_exl3i_gated();
     test_moe_exl3i_gud_fallback();
     test_moe_exl3i_gud_mixed_k_and_limit();
+    test_moe_exl3i_side_ops();
     test_moe_exl3i_ungated();
     std::printf("PASS\n");
     return 0;

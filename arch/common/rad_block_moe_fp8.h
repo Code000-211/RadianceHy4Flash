@@ -2167,24 +2167,54 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
                     scatter_inv ? brows(w.inv, rows * k) : RAD_NONE, w2o);
     } else if (sfused) {
         glm_router.project(c_, r0, rows, r0);
+        if (use_gud) {
+            if (shared) shared_up(c_, T, r0, rows, sigmoid_scatter_gate);
+            if (side) side->at(0);
+        }
         RAD_ISSUE_N(c_, op_sigmoid_scatter, rows, brow_slice(w.logits, r0, rows, ne_all),
                     RAD_W(glm_router.correction), brow_slice(w.ids, r0, rows, k),
                     brow_slice(w.ew, r0, rows, k), brows(w.sorted, rows * k),
                     brows(w.eoff, ne + 1), ecnt,
                     sigmoid_scatter_gate ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
                     scatter_inv ? brows(w.inv, rows * k) : RAD_NONE);
+        if (use_gud) {
+            if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
+            if (side) side->at(1);
+        }
     } else if (c.sigmoid_router) {
-        glm_router.step(c_, r0, rows, r0);
-    } else if (rfused)
+        if (use_gud) {
+            glm_router.project(c_, r0, rows, r0);
+            if (shared) shared_up(c_, T, r0, rows, false);
+            if (side) side->at(0);
+            RAD_ISSUE_N(c_, glm_router.op_select, rows, brow_slice(w.logits, r0, rows, ne_all),
+                        RAD_W(glm_router.correction), brow_slice(w.ids, r0, rows, k),
+                        brow_slice(w.ew, r0, rows, k));
+        } else {
+            glm_router.step(c_, r0, rows, r0);
+        }
+    } else if (rfused) {
+        if (use_gud) {
+            if (shared) shared_up(c_, T, r0, rows, router_fused_gate);
+            if (side) side->at(0);
+        }
         RAD_ISSUE_N(c_, op_router_fused, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_W(w_router), router_fused_gate ? RAD_W(w_sgate) : RAD_NONE,
                     brow_slice(w.logits, r0, rows, ne_all),
                     brow_slice(w.ids, r0, rows, k), brow_slice(w.ew, r0, rows, k),
                     brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt,
                     router_fused_gate ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE);
-    else
+        if (use_gud) {
+            if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
+            if (side) side->at(1);
+        }
+    } else {
         RAD_ISSUE_N(c_, op_router, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_router),
                     brow_slice(w.logits, r0, rows, ne_all));
+        if (use_gud) {
+            if (shared) shared_up(c_, T, r0, rows, false);
+            if (side) side->at(0);
+        }
+    }
     /* topk + scatter fused, or the pair. In the fused op `w.ids` is an output. */
     if (rfused || sfused) {
         /* the fused router wrote all five */
@@ -2204,6 +2234,10 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
             RAD_ISSUE_N(c_, op_scatter, rows, brow_slice(w.ids, r0, rows, k),
                         brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt);
     }
+    if (use_gud && !sfused && !rfused) {
+        if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
+        if (side) side->at(1);
+    }
 
     /* The rotated quantisation of the input, when the experts are rotated and the caller did not
      * write it. Unrotated, the GEMM reads `h`'s pair. */
@@ -2213,22 +2247,17 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
                     brow_slice(gin_q, r0, rows, g.n_embd),
                     brow_slice(gin_s, r0, rows, g.n_embd / gin_g));
 
+    const bool sh_dn_first = shared && T >= sh_down_first_lo && T <= sh_down_first_hi;
+    const bool side_dn_first = side && T >= sh_down_first_lo && T <= sh_down_first_hi;
     if (use_gud) {
         (void)rad_expert_prefetch_step(c_, layer);
+        if (sh_dn_first) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
+        if (side_dn_first) side->at(2);
         issue_exl3i(c_, op_gud, EXL3I_MOE_GUD, rows,
                     brow_slice(w.h.x, r0, rows, g.n_embd), brows(w.edn, rows * k));
-        if (shared) {
-            shared_up(c_, T, r0, rows,
-                      (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
-            if (!(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
-        }
-        if (side) {
-            side->at(0);
-            side->at(1);
-        }
         (void)rad_expert_prefetch_mark(c_);
-        if (shared) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
-        if (side) side->at(2);
+        if (shared && !sh_dn_first) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
+        if (side && !side_dn_first) side->at(2);
     } else {
     /* The grouped GEMMs. Each table is the first handle of its run and its length; runs are
      * contiguous (see declare), so `w_gu[q] + i` is expert 2 * i + q, or 4 * i + q at four
@@ -2239,9 +2268,9 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
      * compute-bound at such heights, and with the arm beside it the pair ends later than the two
      * in turn. Flash-Next's 16- and 32-row verify passes on two R9700: 22.1 -> 21.9 ms and
      * 31.6 -> 30.95 ms. Below, the arm fits inside the routed GEMM's time and stays beside it. */
-    const bool sh_first = shared && gu_trellis && rows * k >= kSharedFirstRows;
+    const bool sh_first = shared && (gu_trellis || c.expert_exl3i) && rows * k >= kSharedFirstRows;
     /* A caller's shared arm (`side`) takes the same three places as this block's own. */
-    const bool side_first = side && gu_trellis && rows * k >= kSharedFirstRows;
+    const bool side_first = side && (gu_trellis || c.expert_exl3i) && rows * k >= kSharedFirstRows;
     /* The routed GEMMs' `split` (split_tok), on a pass that is the whole step. */
     const bool split_on = split_tok && r0 == 0 && rows == T;
     const RadOperand sp = split_on ? praw(split_tok, RAD_I32, 1) : RAD_NONE;
@@ -2313,9 +2342,7 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
      * delays that GEMM's launch (+0.38% a step), hence the lower bound. The arm's buffers are
      * excluded from sharing (declare), so the order is free. Qwen3.8-Flash-Next at tp 2 with
      * coupling, chain 1 / 2 / 3 (two / three / four rows): -0.28% / -0.21% / -0.25% a step. */
-    const bool sh_dn_first = shared && T >= sh_down_first_lo && T <= sh_down_first_hi;
     if (sh_dn_first) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
-    const bool side_dn_first = side && T >= sh_down_first_lo && T <= sh_down_first_hi;
     if (side_dn_first) side->at(2);
     /* The routed down GEMM, as issue_gu. */
     const auto issue_dn = [&](int tail) {
