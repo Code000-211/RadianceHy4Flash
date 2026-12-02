@@ -203,6 +203,10 @@ static __device__ __forceinline__ void moe_rotate(const Exl3r4dGemm& p, const Pl
 }
 
 #ifdef EXL3I_MOE_SHARED_IMPL
+template <int WV, int RW>
+static __device__ __forceinline__ bool moe_find_unit(const Exl3iMoe& q, int u, float* lds, int& e_out, int& rc_out,
+                                                     int& r1_out, int& nu_out);
+
 /* The prefill form's rotation: one workgroup a unit, before the GEMM (stream-ordered). */
 template <int MATS, bool TOK_X = (MATS == 2), class CH = R4dUnchained>
 __global__ void __launch_bounds__(256) exl3i_moe_prep_kernel(Exl3iMoe q) {
@@ -227,6 +231,30 @@ __global__ void __launch_bounds__(256) exl3i_moe_prep_kernel(Exl3iMoe q) {
   }
   if constexpr (CH::on) r4d_chain_done();
 }
+
+/* Decode form's rotation: one workgroup per active unit (in-kernel unit discovery, no moe_units launch),
+ * avoiding 16x redundant moe_rotate + global p.xr write contention across the GEMM's column blocks. */
+template <int MATS, bool TOK_X = (MATS == 2), class CH = R4dUnchained>
+__global__ void __launch_bounds__(256) exl3i_moe_decode_prep_kernel(Exl3iMoe q) {
+  if constexpr (CH::on) r4d_chain_wait();
+  __shared__ float lds[16];
+  const Exl3r4dGemm& p = q.q.g;
+  const int u = (int)blockIdx.x;
+  int e = 0, rc = 0, r1 = 0, nu = 0;
+  if (moe_find_unit<8, 16>(q, u, lds, e, rc, r1, nu)) {
+    const RadW2Layer* w2L = (const RadW2Layer*)q.w2;
+    const bool skip = w2L != nullptr && q.w2_tail == 0 && e >= 0 && e < RAD_W2_MAX_EXPERT &&
+                      w2L->mask[e] != RAD_W2_RESIDENT;
+    if (!skip) {
+      Planes w = planes_of(p, e);
+      if (w2L != nullptr && q.w2_tail != 0) exl3i_w2_reloc(w2L, e, w, lds, false, false);
+      const int lane = (int)threadIdx.x % WAVE32;
+      const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
+      moe_rotate<MATS, TOK_X>(p, w, rc, r1 - rc, wave, 256 / WAVE32, lane);
+    }
+  }
+  if constexpr (CH::on) r4d_chain_done();
+}
 #else
 extern "C" int exl3i_moe_units_prep_go(const Exl3iMoe* a, void* stream);
 #endif
@@ -235,11 +263,21 @@ extern "C" int exl3i_moe_units_prep_go(const Exl3iMoe* a, void* stream);
 extern "C" int exl3i_moe_units_prep_go(const Exl3iMoe* a, void* stream) {
   const Exl3r4dGemm& g = a->q.g;
   const bool gate_up = a->gate_up != 0, up = a->up != 0, decode = a->rw == 16, rot = a->rot != 0;
-  if (decode) return RAD_OK;
   const bool ch = a->chain != 0;
   Exl3iMoe q = *a;
   void* args[] = {&q};
   const hipStream_t st = (hipStream_t)stream;
+  if (decode) {
+    if (!rot) return RAD_OK;
+    const void* pf = gate_up ? (ch ? (const void*)exl3i_moe_decode_prep_kernel<2, true, r4dchain>
+                                   : (const void*)exl3i_moe_decode_prep_kernel<2, true, R4dUnchained>)
+                             : up ? (ch ? (const void*)exl3i_moe_decode_prep_kernel<1, true, r4dchain>
+                                        : (const void*)exl3i_moe_decode_prep_kernel<1, true, R4dUnchained>)
+                                  : (ch ? (const void*)exl3i_moe_decode_prep_kernel<1, false, r4dchain>
+                                        : (const void*)exl3i_moe_decode_prep_kernel<1, false, R4dUnchained>);
+    if (hipLaunchKernel(pf, dim3((unsigned)a->max_units), dim3(256), args, 0, st) != hipSuccess) return RAD_E_DEVICE;
+    return RAD_OK;
+  }
   const void* uf = ch ? (const void*)exl3i_moe_units_kernel<r4dchain>
                       : (const void*)exl3i_moe_units_kernel<R4dUnchained>;
   if (hipLaunchKernel(uf, dim3(1u + (unsigned)((g.T + 7) / 8)), dim3(256), args, 0, st) !=
@@ -327,8 +365,9 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
   } while (0)
 #define MOE_COMPUTE(W_, A_)                                                        \
   do {                                                                               \
+    constexpr bool DQ_ = (R::CBV == EXL3I_DEV_CB_MAD);                               \
     _Pragma("unroll") for (int j = 0; j < NPW; j++) {                                \
-      const v8h wf = plan.decode(W_[j]);   /* THE CODEBOOK HOOK */                   \
+      const v8h wf = plan.template decode<DQ_>(W_[j]); /* THE CODEBOOK HOOK (DQ) */  \
       _Pragma("unroll") for (int t = 0; t < MT; t++) acc[t][j] = mma(wf, A_[t], acc[t][j]); \
     }                                                                                \
   } while (0)
@@ -352,6 +391,14 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
     if (ks + u < kps) MOE_COMPUTE(wb[u], ab[u]);
 #undef MOE_LOAD
 #undef MOE_COMPUTE
+
+  if constexpr (R::CBV == EXL3I_DEV_CB_MAD) {
+    const float step = (float)__builtin_bit_cast(_Float16, (unsigned short)EXL3I_I8_STEP);
+#pragma unroll
+    for (int t = 0; t < MT; t++)
+#pragma unroll
+      for (int j = 0; j < NPW; j++) acc[t][j] *= step;
+  }
 
 #pragma unroll
   for (int t = 0; t < MT; t++)
@@ -501,13 +548,12 @@ exl3i_moe_gemm_kernel(Exl3iMoe q) {
 template <class R, class CH>
 static const void* moe_fn_ch(bool gate_up, bool up, bool decode, bool rot) {
   constexpr int NPW = EXL3I_MOE_NPW, MT = EXL3I_MOE_MT, GU_MT = EXL3I_MOE_GU_MT;
-  if (gate_up) return decode ? (const void*)exl3i_moe_gemm_kernel<R, NPW, 2, 1, true, true, false, CH>
+  (void)rot;
+  if (gate_up) return decode ? (const void*)exl3i_moe_gemm_kernel<R, NPW, 2, 1, false, true, false, CH>
                              : (const void*)exl3i_moe_gemm_kernel<R, NPW, 2, GU_MT, false, true, false, CH>;
-  if (up) return decode ? (const void*)exl3i_moe_gemm_kernel<R, NPW, 1, 1, true, true, true, CH>
+  if (up) return decode ? (const void*)exl3i_moe_gemm_kernel<R, NPW, 1, 1, false, true, true, CH>
                         : (const void*)exl3i_moe_gemm_kernel<R, NPW, 1, MT, false, true, true, CH>;
-  if (!rot) return decode ? (const void*)exl3i_moe_gemm_kernel<R, NPW, 1, 1, false, false, false, CH>
-                          : (const void*)exl3i_moe_gemm_kernel<R, NPW, 1, MT, false, false, false, CH>;
-  return decode ? (const void*)exl3i_moe_gemm_kernel<R, NPW, 1, 1, true, false, false, CH>
+  return decode ? (const void*)exl3i_moe_gemm_kernel<R, NPW, 1, 1, false, false, false, CH>
                 : (const void*)exl3i_moe_gemm_kernel<R, NPW, 1, MT, false, false, false, CH>;
 }
 
