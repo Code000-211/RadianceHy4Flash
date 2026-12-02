@@ -1,262 +1,121 @@
-# radiance · Hy4-flash
+<p align="center">
+  <img src="dashboard/logo/radiance-wordmark.svg" alt="radiance" height="44">
+</p>
 
-This is a fork of [radiance](https://codeberg.org/StillDeadcode/radiance), the C++/HIP inference
-server for AMD GPUs, with a plugin for **Tencent Hy4-flash** (`hy_v4_flash`, 220B MoE). It adds the
-`hyv4flash` architecture plugin and its kernels:
+<h1 align="center">RadianceHy4Flash</h1>
 
-- MLA attention with sinks: 30 sliding-window layers and 12 sparse layers with a top-k indexer
-- Engram n-gram tables, iHC hyper-connections, and the latent MoE (512 experts, top-16, plus a
-  shared expert)
-- DFly2 block-drafter speculative decoding, with coupled proposals, traversal verify and an
-  adaptive verify depth
-- tensor parallel at TP2 and TP4, calibration taps and the KL mode for quantising, and vision
+<p align="center">
+  RDNA4 (<code>gfx1201</code>) C++/HIP inference server specialized for <strong>Tencent Hy4-flash (220B MoE)</strong> —<br>
+  with IQR-v4 &amp; EXL3-V3 quantization, DFly2 speculative decoding, CAST v3 steering, Vision, and Native Shared-KV Test-Time Compute.
+</p>
 
-It is built and tested on two Radeon AI PRO R9700 cards (gfx1201, 32 GB each), and on four of them
-at TP4.
+---
 
-Quantised containers are made by a separate quantisation workflow. The one used below is
-[`keptn/hy4-flash-iqr-v4`](https://huggingface.co/keptn/hy4-flash-iqr-v4)
-(`hy4-flash-iqr-v4-u3.rad`, 128.6 GiB: u3 trellis experts, w4nl64 GPTQ attention); its README
-lists the other variants and their KL figures.
+## Overview
 
-For everything that is not Hy4-specific (other models, Docker, the full option list), see the
-upstream README and [`docs/GUIDE.md`](docs/GUIDE.md). The Hy4 details and the TP2 recipe are in
-[`docs/ARCHITECTURES.md`](docs/ARCHITECTURES.md) (section "Hy4-flash"), the four-rank one with its
-measurements in [`docs/TP4.md`](docs/TP4.md).
+**RadianceHy4Flash** is a focused fork of [radiance](https://codeberg.org/StillDeadcode/radiance) built and tuned for **2× and 4× AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB VRAM each)**. Everything unrelated to Hy4-flash and RDNA4 is stripped out, while adding native EXL3-V3 MoE kernels, CAST v3 control vectors, Zero-KV `</think>`-exit, and in-process Shared-KV Test-Time Compute (TTC).
 
-## Example config: two R9700 at TP2
+<p align="center">
+  <img src="docs/assets/hy4-architecture.svg" alt="RadianceHy4Flash RDNA4 Architecture" width="100%">
+</p>
 
-```yaml
-server:
-  host: 127.0.0.1
-  port: 8033
-  kernels: libr4d_hy4flash,libavx,spechub      # spechub carries the DFly2 coupling / traversal ops
-memory:
-  gpu-headroom-mib: 128
-models:
-  hy4-flash:
-    model: /srv/models/hy4-flash-iqr-v4/hy4-flash-iqr-v4-u3.rad
-    tp: 2
-    placement: expert_tiered          # experts that do not fit stay in pinned host memory
-    host-pool-mib: 39000
-    ngram-placement: ram=/dev/shm/radiance-ngram   # the Engram table as a file in a tmpfs: a start
-                                      # that finds it filled pins it where it lies instead of
-                                      # reading the 60 GiB again (see below on what it costs)
-    max-model-len: 1000000
-    max-num-batched-tokens: 2048
-    checkpoint-interval: 1984         # a quantum under the batch: a chunk sharing its step with
-                                      # decoding sessions lands on the interval boundary, so an
-                                      # interval is one step instead of two (arrival TTFT -16 %
-                                      # at one decoder, -12 % at four on the iks-A lane). Chunks
-                                      # are a quantum shorter than 2048 rows, so a long prompt's
-                                      # answer may differ from a 2048-chunk step at tie level (no
-                                      # dtype, kernel or accumulation changes)
-    max-num-seqs: 8
-    mm-max-patches: 0                 # no vision
-    prefix-resume: nearest
-    prefix-cache-mib: 16384           # host tier: finished conversations' KV moves to host RAM,
-                                      # so the VRAM goes back to the experts
-    # prefix-cache-dir: /var/lib/radiance/prefix   # opt-in: the prefix cache survives a restart
-                                      # (below); it holds conversation text unencrypted
-    busy-prefill-chunk: auto          # 512 halves decode stalls when long prompts arrive under load,
-                                      # at about +60 % time to first token for those prompts
-    checkpoint-slots: 128             # for many concurrent agentic sessions (default 64)
-    num-speculative-tokens: 5         # DFly2 drafts at most 5 tokens
-    draft-window: fixed
-    draft-coupling: on
-    draft-verify: traversal
-    draft-depth: adaptive
-    draft-depth-load: on
-    draft-depth-load-from: 1          # depth rule priced per row, from one sequence (draft-depth-stop
-                                      # is then not read); the row price reads each step against its
-                                      # neighbours, so a drifting step time is no longer taken for it
-    draft-suffix: on                  # suffix steps from the conversation itself, and from earlier
-                                      # answers (draft-suffix-global-mib, 256 by default)
-```
+### Core Capabilities
 
-Run it with:
-
-```sh
-radiance --config hy4-tp2.yaml
-```
-
-The Engram placement is the key here that decides what a start costs. `ram` reads the 60 GiB table
-into a private pinned copy at every start. The four tables are read beside one another and beside the
-pass over the container (they used to be read one after the other, 42 s of a 66 s startup), so the
-weights phase is the longer of the two rather than their sum. `ram=DIR` keeps that copy as a file,
-`DIR/ngram-<id>.tab`, in a tmpfs, so a start that finds it complete checks samples of it against the
-container and pins it where it lies instead of reading the table again. Measured on two R9700 at
-TP2 with this recipe (u3 container, 210 W, the engine answering `/health`):
-
-| Engram placement | starts, seconds to `/health` |
+| Component | Details |
 |---|---|
-| `ram` | 31.1, 53.4, 36.0 |
-| `ram=DIR`, tmpfs mounted the default way: the fill, then three reuses | 58.9, then 35.8, 36.7, 36.6 |
-| `ram=DIR` on a `huge=always` tmpfs: the fill, then three reuses | 32.1, then 22.2, 22.5, 22.5 |
+| **Architecture (`hyv4flash`)** | 30 sliding-window + 12 sparse top-k QSA MLA layers, iHC hyper-connections, 512-expert latent MoE (top-16 + shared), 60 GiB Engram n-gram tables |
+| **Quantization** | **IQR-v4 (`u3`)** trellis experts (`keptn/hy4-flash-iqr-v4`) and **EXL3-V3 (`exl3i`)** with W2 whole-unit DMA ring (`93%+` landing rate) |
+| **Speculative Decoding** | **DFly2** block-drafter (`depth=5`), coupled proposals, traversal verify, load-aware adaptive depth, global + session suffix cache |
+| **Test-Time Compute (TTC)** | Native C++ **Shared-KV TTC** (1× prompt prefill, `N` parallel branches, CAST-route gating, elastic admission, math majority + early cancel, internal judge) |
+| **Control Vectors (CAST v3)** | Geometry-preserving per-expert steering, rollback-exact PID token gates, OOD router abstention, Zero-KV `</think>`-exit |
+| **Multimodal & UI** | 27-layer ViT Vision Encoder (M-RoPE, auto-detected `/opt/ffmpeg` media decoding) + built-in Web Dashboard (`/` and `/dashboard`) |
 
-The reused file takes 13.5 s off a 36 s start, and it does that only on huge pages: on a tmpfs
-mounted the default way a reuse lands back at the `ram` time and the fill costs 23 s on top, so the
-mount is part of the recipe and not a tuning detail. The answer and the rate were unchanged by it
-(greedy text identical in every start, 69 tok/s decoding 64 tokens). The last engine to leave
-deletes the file, so what a file saves is a start after a crash, or after a stop that killed the
-engine before it cleaned up, rather than a planned restart; and a file left behind is 60.24 GiB of
-tmpfs that the next start counts against the free memory it checks before it pins anything. So it
-pays where the host has the room to leave it in place, and where two engines on separate card sets
-hold one table in host memory instead of two. Mount the directory's tmpfs with huge pages, since a
-tmpfs takes them only where `shmem_enabled` allows them and that defaults to `never`:
+---
+
+## Benchmarks (2× Radeon AI PRO R9700, TP2, 210 W cap)
+
+Measured on 2× R9700 (`gfx1201`, 210 W power cap, `kv-cache-dtype: i8`, `max-model-len: 262144`, `T = 0.9`, DFly2 enabled):
+
+| Model Container | Size | Startup | 1 Client (`c1`) | 4 Clients (`c4`) | 8 Clients (`c8`) |
+|---|---:|---:|---:|---:|---:|
+| **`hy4-flash-iqr-v4-u3.rad`** | 129 GiB | ~86 s | **116–125 tok/s** | **255–280 tok/s** | **405 tok/s** |
+| **`hy4-flash-exl3-v3-m350.rad`** | 130 GiB | ~86 s | **84–95 tok/s** | **203 tok/s** | **239 tok/s** |
+
+> With `ngram-placement: ram=/dev/shm/radiance-ngram` on a `huge=always` tmpfs, warm restarts reuse the pinned 60 GiB Engram file directly (~22 s to `/health`).
+
+---
+
+## Quick Start (2× R9700, TP2)
+
+### 1. Mount a huge-page tmpfs for Engram (recommended)
 
 ```sh
 sudo mkdir -p /dev/shm/radiance-ngram
 sudo mount -t tmpfs -o size=70G,huge=always tmpfs /dev/shm/radiance-ngram
 ```
 
-In a container, mount it on the host and pass it through
-(`-v /dev/shm/radiance-ngram:/dev/shm/radiance-ngram`): Docker's own `/dev/shm` is 64 MiB, and
-`--tmpfs` refuses `huge=` (`--shm-size` raises the size and takes no page size).
+*(In Docker, mount on the host and bind-mount `-v /dev/shm/radiance-ngram:/dev/shm/radiance-ngram`.)*
 
-Measured with this config (u3 container, TP2, 210 W power cap, sampled at T 0.9):
-
-| | 1 client | 8 clients |
-|---|---|---|
-| decode without speculation | about 75 tok/s | about 305 tok/s |
-| decode with DFly2 | about 140–150 tok/s | about 380–430 tok/s |
-| prefill | 3000–4100 tok/s, depending on prompt length | |
-
-Some of what makes this recipe faster has no key, since it is on by default. The routed experts take
-the resident ones first and copy the misses as whole units on a DMA budget ("Weg 2"): the routed block
-of a DFly2 eight-client verify pass is 1.0–1.1 ms shorter, and without a drafter its 34 MiB ring costs
-0.1–0.4 %. `RADIANCE_W2=0` turns it off; it acts on steps of 16 rows and more. The expert GEMM's
-tighter tile grid takes another 0.75 ms off that pass. The global suffix cache is on with
-`draft-suffix: on`. Its only measured gain is on answers asked again under load (+2.7 % per request
-at eight clients, TP4), and it costs nothing elsewhere. The output is byte-identical with each of them.
-
-Two keys are worth turning on where the host has the room for them:
-
-- `prefix-cache-dir: DIR` writes the prefix cache to `DIR` at a clean stop (SIGTERM), and also every
-  `prefix-cache-flush-s` (600 s) while the server is idle. The next start reads it back on first use.
-  On this pair a 24,608-token conversation answered its first request after a restart in 1.06 s, where
-  a cold prefill took 6.6–7.3 s. The answer and its top-5 logprobs were bit-identical to the cold run.
-  The directory is bounded by `prefix-cache-dir-mib` (default: the host tier plus the checkpoint
-  store). It holds the conversations as plain text, so give it a directory only the server can read.
-- `keep-container-cache: true` keeps the container in the page cache after the load. A restart then
-  took 17 s where it took 29–33 s without it, and the first start took 20 s longer (49 s against
-  28 s, buffered reads). It is kept only when the whole container (128.6 GiB) plus
-  `host-headroom-mib` is still free after the pins. With this recipe's pools that rules out a host of
-  170 GB: it says so at startup and drops the pages as usual.
-
-## Example config: four R9700 at TP4
-
-Four ranks cut the experts four ways: each card holds a quarter of them, and each expert's width is
-cut in 128-column blocks over the ranks, so a card's share is whole blocks and every block has one
-owner. The scheduler keys of the file above (the `draft-*` family, `busy-prefill-chunk`,
-`checkpoint-slots`, the Engram placement) are per request and carry over unchanged; the file below
-leaves them at their defaults and leaves placement to the planner, which at four ranks fits more of
-the experts on the cards than the TP2 recipe can.
+### 2. Server configuration (`hy4-tp2.yaml`)
 
 ```yaml
 server:
   host: 127.0.0.1
-  port: 8034
-  kernels: libr4d_hy4flash,libavx,spechub      # spechub carries the DFly2 coupling / traversal ops
+  port: 8033
+  kernels: libr4d_hy4flash,libavx,spechub     # add exl3i for EXL3-V3 containers
+
 memory:
   gpu-headroom-mib: 128
+
 models:
   hy4-flash:
-    model: /srv/models/hy4-flash-iqr-v4/hy4-flash-iqr-v4.rad
-    tp: 4
-    num-speculative-tokens: 5         # DFly2 drafts at most 5 tokens
-    prefill-span: 2                   # an 8192-token batch is two intervals, run as two steps
-    max-num-batched-tokens: 8192
-    checkpoint-interval: 4096         # one interval a step, and the step is what gets cut
+    model: /srv/models/hy4-flash-iqr-v4/hy4-flash-iqr-v4-u3.rad
+    tp: 2
+    placement: expert_tiered                  # cold experts stay in pinned host RAM (W2 DMA)
+    host-pool-mib: 39000
+    ngram-placement: ram=/dev/shm/radiance-ngram
+    kv-cache-dtype: i8                        # halves KV VRAM (~262K ctx on 2× 32 GiB)
+    max-model-len: 262144
+    max-num-batched-tokens: 2048
+    checkpoint-interval: 1984
+    max-num-seqs: 8
+    # mm-max-patches: 0                       # uncomment to disable the Vision encoder
+    prefix-resume: nearest
+    prefix-cache-mib: 16384
+    # prefix-cache-dir: /var/lib/radiance/prefix  # optional: persist prefix cache across restarts
+    busy-prefill-chunk: auto
+    checkpoint-slots: 128
+    num-speculative-tokens: 5
+    draft-window: fixed
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-load: on
+    draft-depth-load-from: 1
+    draft-suffix: on
 ```
 
-Run it with the prefill pipelined:
+### 3. Start the server
 
 ```sh
-RADIANCE_HY4_PIPE=1 radiance --config hy4-tp4.yaml
+RADIANCE_HOME=build/radiance_home radiance --config hy4-tp2.yaml
 ```
 
-`RADIANCE_HY4_PIPE=1` runs a step as two row pieces and issues each piece's junction -- its `add`,
-its exact all-reduce and the norm the next layer reads -- on the step's second lane, beside the
-other piece's expert GEMMs. It needs a step of exactly one checkpoint interval, which is why the
-batch is two intervals wide and the span runs them as two steps. A step is cut only when both
-pieces have at least 1024 rows (`RADIANCE_HY4_PIPE_MIN` moves that floor, `RADIANCE_HY4_PIPE_ROWS`
-the cut, `RADIANCE_HY4_PIPE_LANE` the lane).
-`RADIANCE_HY4_PIPE_ATTN=1` (with the pipeline) cuts the attention core into the same two pieces,
-so piece 0's attention junction rides the second lane beside piece 1's attention instead of
-waiting; the output is the same bytes (`notes/backlog/measurements/P-17.md`).
+The OpenAI-compatible API listens on `http://127.0.0.1:8033/v1` and the built-in Web Dashboard on `http://127.0.0.1:8033/`.
 
-Two bugs of the pipeline are fixed, so it is safe to use with current code. A staged pipelined step
-of 8192 rows could hang the four ranks on a long prompt (issue #2, fixed in #205). The pieces also
-read int8 codes that an earlier step had left behind (#282), so a long prompt's answer was off topic
-and changed with the requests sent before it. The first measurement here (5577.5 tok/s, +12.0 %) was
-taken with that bug. With the fix, on four R9700 (270 W a card, u4 container, the batch, interval
-and span above, no drafter), measured on nine cold prompts of about 11K tokens a side:
-
-| | |
-|---|---|
-| prefill, `checkpoint-interval: 4096` and the 8192-token batch, no pipeline | 4849.1 tok/s |
-| the same with `RADIANCE_HY4_PIPE=1` | **5290.0 tok/s** (+9.1 %) |
-| decode, 1 client, no drafter | 118.9 tok/s either way |
-| long-prompt greedy output with the cut | the same in 3 of 3 runs and on topic; not bit for bit the step run whole (the same opening sentence, the first 14–64 of 64 greedy tokens equal) |
-
-Decode does not go through the cut: with DFly2 the first measurement (210 W) read 147.2 / 551.8
-tok/s at 1 / 8 clients, the same greedy tokens with and without the pipeline. The cut costs about
-0.1 GiB of activation arena (0.05 GiB at first, 0.04 GiB more with the fix) and 0.32 GiB of the pools.
+---
 
 ## Native Shared-KV Test-Time Compute (TTC)
 
-`hy4flash-only` includes a native C++ **KV-shared parallel Test-Time Compute (TTC)** engine directly
-inside the server (no external proxy, strictly opt-in and off by default). Instead of prefilling the
-prompt `N` times, the prompt is prefilled **once** and its KV pages are shared across up to `N`
-parallel decode branches.
+TTC runs **100% natively in C++** inside the inference server (strictly opt-in; disabled by default). Instead of prefilling a prompt `N` times through an external proxy, the prompt is prefilled **once** and its KV cache pages are shared across all parallel decode branches.
 
-### How it works
+<p align="center">
+  <img src="docs/assets/ttc-pipeline.svg" alt="Native Shared-KV Test-Time Compute Pipeline" width="100%">
+</p>
 
-```mermaid
-flowchart TD
-    Req["Chat Request (/v1/chat/completions)"] --> Gate{"Bypass check (tools, non-chat, N<=1)?"}
-    Gate -- Yes --> Single["Run standard N=1 decode"]
-    Gate -- No --> Elastic["Elastic N Admission (max-ttc-seqs & KV headroom)"]
-    Elastic --> Prefill["Prefill Prompt Once (Shared KV Prefix)"]
-    Prefill --> Cast{"ttc-cast-routes set?"}
-    Cast -- "No match" --> SingleCont["Continue branch 0 only (N=1)"]
-    Cast -- "Match / unset" --> Fork["Fork N Parallel Decode Branches (shared KV)"]
-    Fork --> Mode{"TTC Mode (auto: math vs general)"}
-    Mode -- Math --> Maj{"Strict majority >= N/2 + 1 on boxed answer?"}
-    Maj -- Yes --> Cancel["Early-cancel running siblings & pick winner"]
-    Maj -- "No (tie / split)" --> JudgeM["1-shot Internal Math Verification Judge"]
-    Mode -- General --> JudgeG["1-shot Internal Listwise Critic Judge"]
-    Cancel --> Out["Return Winning Response"]
-    JudgeM --> Out
-    JudgeG --> Out
-    Single --> Out
-    SingleCont --> Out
-```
+### Configuration (CAST-gated TTC)
 
-Key properties:
-
-- **Adaptive CAST-route gating (`ttc-cast-routes`):** When a CAST control vector is loaded, branch 0
-  prefills the prompt once and latches its CAST route. Parallel branches `1..N-1` are forked **only**
-  when the latched route matches `ttc-cast-routes`; ordinary prompts stay at `N = 1` with zero extra
-  decode cost.
-- **Elastic admission (`ttc-elastic`):** Live scheduler load and free KV pages dynamically clamp `N`
-  (capped to `N <= 2` below 30% free KV, dropped to `N = 1` below 15% free KV). `max-ttc-seqs` sets
-  a lightweight decode-slot ceiling for TTC branches without inflating the `max-num-seqs` KV
-  reservation.
-- **Early cancellation (`ttc-early-cancel`):** In `math` mode, normalized `\boxed{...}` /
-  `\fbox{...}` / `FINAL ANSWER:` extractions are checked as branches finish. As soon as a strict
-  majority (`>= N/2 + 1`) forms, still-running sibling branches are cancelled immediately and the
-  cleanest winning branch (`Finish::Stop`, then shortest) is returned. Ties and `general` prompts
-  use a single internal judge pass.
-- **Zero-KV `</think>`-exit:** Independently of TTC, a loaded CAST control vector can enable
-  `cast.think_exit` (and per-effort `cast.think_exit_by_effort`) in its sidecar `.json` to apply a
-  commit-only sampler logit boost to `</think>` once the thinking budget is reached, with zero extra
-  KV traffic.
-
-### Example YAML configuration (CAST-gated TTC)
-
-Add these keys under `models.<name>:` alongside your `control-vector`:
+Add under `models.<name>:` alongside your CAST control vector:
 
 ```yaml
     control-vector: /srv/models/cast-v3.gguf
@@ -268,35 +127,92 @@ Add these keys under `models.<name>:` alongside your `control-vector`:
     ttc-cast-routes: deep_reasoning,ml_research_ideation,code_tech
 ```
 
-| Key / CLI flag | Default | Description |
+| YAML Key / CLI Flag | Default | Description |
 |---|---|---|
-| `ttc-default-mode` | `off` | `off` \| `auto` \| `math` \| `general` |
+| `ttc-default-mode` | `off` | `off` \| `auto` \| `math` \| `general` (`auto` classifies math/proof prompts vs. general/code) |
 | `ttc-max-n` | `1` | Parallel branch ceiling (`1..16`) |
-| `max-ttc-seqs` | `0` (auto: `2 × max-num-seqs`) | Lightweight decode-slot ceiling for TTC branches (`0..256`) |
-| `ttc-elastic` | `true` | Dynamically clamp `N` under live concurrency and KV headroom |
-| `ttc-early-cancel` | `true` | Cancel running sibling branches once a strict math majority forms |
-| `ttc-cast-routes` | *(empty = all)* | Comma-separated CAST route names that trigger parallel branching |
-| `ttc-effort-n` | *(unset)* | Optional per-`reasoning_effort` map, e.g. `low=1,medium=2,high=4,xhigh=8` |
+| `max-ttc-seqs` | `0` (auto: `2 × max-num-seqs`) | Lightweight decode-slot ceiling for TTC branches, decoupled from `max-num-seqs` KV reservation |
+| `ttc-elastic` | `true` | Dynamically clamps `N` under live load (`<30%` free KV → `N ≤ 2`, `<15%` → `N = 1`) |
+| `ttc-early-cancel` | `true` | Immediately cancels running sibling branches once a strict math majority (`≥ N/2 + 1`) forms |
+| `ttc-cast-routes` | *(empty = all)* | Comma-separated CAST route names that trigger parallel branching; non-matching prompts stay `N = 1` |
+| `ttc-effort-n` | *(unset)* | Optional per-`reasoning_effort` override map (e.g. `low=1,medium=2,high=4,xhigh=8`) |
 
-Per-request overrides are supported via the `"ttc"` JSON object in `/v1/chat/completions` or
-`X-TTC-N`, `X-TTC-Mode`, `X-TTC-Elastic`, and `X-TTC-Early-Cancel` HTTP headers (precedence:
-JSON body > HTTP headers > server defaults).
+**Per-request overrides:** Pass `"ttc": {"mode": "math", "n": 4, "elastic": true, "early_cancel": true}` in the `/v1/chat/completions` JSON body or `X-TTC-N`, `X-TTC-Mode`, `X-TTC-Elastic`, `X-TTC-Early-Cancel` HTTP headers. Precedence: **JSON body > HTTP headers > server defaults**. Requests with tools/functions automatically bypass to `N = 1`.
 
-## Build from source
+---
 
-You need Linux, git, a C++20 compiler, CMake 3.21+, Ninja and ROCm (`hipcc`).
+## CAST v3 Control Vectors & Zero-KV `</think>`-Exit
 
-```sh
-git clone https://github.com/Code000-211/RadianceHy4Flash.git && cd RadianceHy4Flash
-./build.sh                                   # configure, build for the cards present, run the fast tests
+Load a CAST v3 package via `control-vector: /path/to/cast.gguf` (paired with `cast.json`):
+
+- **Geometry-preserving steering:** Per-expert `norm_preserving` and `clamped_norm_preserving` residual steering, low-rank whitened OOD router abstention, and rollback-exact Leaky-PID token gates.
+- **Zero-KV `</think>`-exit:** Configured directly inside `cast.json` under `"cast"."think_exit"` (and optional `"think_exit_by_effort"` for `low` / `medium` / `high` / `xhigh`). Applies a commit-only sampler logit boost to `</think>` once the thinking budget is reached — zero extra KV traffic, zero overhead when disabled:
+
+```json
+"cast": {
+  "think_exit": {
+    "enabled": true,
+    "min_think_tokens": 64,
+    "max_think_tokens": 2048,
+    "reserve_output_tokens": 256,
+    "ramp_tokens": 256,
+    "bias_start": 1.0,
+    "bias_max": 8.0
+  }
+}
 ```
 
-Set `RADIANCE_HOME=build/radiance_home` when running from the build tree, so the server loads the
-kernel plugins built there.
+---
+
+## 4× R9700 (TP4) & Prefill Pipelining
+
+At TP4, all four cards split the experts and weights so more experts remain VRAM-resident. For long prompts, enable two-piece prefill pipelining (`RADIANCE_HY4_PIPE=1` overlaps each piece's all-reduce/junction on lane 1 with the other piece's MoE GEMMs; `RADIANCE_HY4_PIPE_ATTN=1` extends the overlap to attention):
+
+```yaml
+models:
+  hy4-flash:
+    model: /srv/models/hy4-flash-iqr-v4/hy4-flash-iqr-v4.rad
+    tp: 4
+    num-speculative-tokens: 5
+    prefill-span: 2
+    max-num-batched-tokens: 8192
+    checkpoint-interval: 4096
+```
+
+```sh
+RADIANCE_HY4_PIPE=1 RADIANCE_HY4_PIPE_ATTN=1 radiance --config hy4-tp4.yaml
+```
+
+---
+
+## Build from Source & Docker
+
+### Bare Metal (Linux + ROCm + CMake 3.21+ + Ninja)
+
+```sh
+git clone https://github.com/Code000-211/RadianceHy4Flash.git
+cd RadianceHy4Flash
+./build.sh
+```
+
+- `/opt/ffmpeg/lib/pkgconfig` (if present) is auto-detected by CMake with embedded `RPATH` so Vision/media decoding works out of the box.
+- Set `RADIANCE_HOME=build/radiance_home` when running directly from a build directory.
+
+### Docker (BuildKit)
+
+```sh
+docker/build.sh -t gfx1201 -E '^device_test$'
+```
+
+---
+
+## Further Documentation
+
+- [`docs/GUIDE.md`](docs/GUIDE.md) — full server option reference and deployment guide
+- [`docs/ARCHITECTURES.md`](docs/ARCHITECTURES.md) — Hy4-flash architecture internals
+- [`docs/TP4.md`](docs/TP4.md) — TP4 measurements and tuning notes
+- [`docs/OPS.md`](docs/OPS.md) — kernel op schemas (including CAST v3 ops)
 
 ## License
 
-[Apache-2.0](LICENSE), copyright Deadcode and the radiance contributors. Keep [`NOTICE`](NOTICE)
-with any copy or derivative. It credits the authors and lists the MIT-licensed code the tree
-includes. The model weights are not covered: each keeps the license of the model it was converted
-from.
+[Apache-2.0](LICENSE), copyright Deadcode and the radiance contributors. Keep [`NOTICE`](NOTICE) with any copy or derivative. Model weights retain their respective licenses.

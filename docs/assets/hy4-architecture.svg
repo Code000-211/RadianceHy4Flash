@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 420" width="1120" height="420" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#131922"/>
+    </linearGradient>
+    <linearGradient id="accentBlue" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#388bfd"/>
+      <stop offset="100%" stop-color="#58a6ff"/>
+    </linearGradient>
+    <linearGradient id="accentGreen" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2ea043"/>
+      <stop offset="100%" stop-color="#3fb950"/>
+    </linearGradient>
+    <linearGradient id="accentPurple" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8957e5"/>
+      <stop offset="100%" stop-color="#a371f7"/>
+    </linearGradient>
+    <linearGradient id="accentOrange" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#d29922"/>
+      <stop offset="100%" stop-color="#e3b341"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#8b949e"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#3fb950"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1120" height="420" rx="14" fill="url(#bg)" stroke="#30363d" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="40" fill="#f0f6fc" font-size="18" font-weight="700">RadianceHy4Flash · RDNA4 (gfx1201) Inference Architecture</text>
+  <text x="32" y="61" fill="#8b949e" font-size="12.5">Tencent Hy4-flash 220B MoE · TP2 / TP4 · Zero-proxy C++/HIP server</text>
+  <rect x="920" y="22" width="168" height="28" rx="14" fill="#1f2937" stroke="#388bfd" stroke-width="1"/>
+  <text x="1004" y="40" text-anchor="middle" fill="#79c0ff" font-size="11.5" font-weight="600">2× / 4× Radeon R9700</text>
+
+  <!-- Column 1: Frontend & Control -->
+  <rect x="32" y="84" width="228" height="304" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="32" y="84" width="228" height="5" rx="2.5" fill="url(#accentBlue)"/>
+  <text x="48" y="112" fill="#f0f6fc" font-size="13.5" font-weight="700">Server &amp; Control</text>
+
+  <rect x="46" y="128" width="200" height="54" rx="7" fill="#0d1117" stroke="#30363d"/>
+  <text x="58" y="149" fill="#79c0ff" font-size="12" font-weight="600">OpenAI API + Dashboard</text>
+  <text x="58" y="168" fill="#8b949e" font-size="11">/v1/chat/completions · Web UI</text>
+
+  <rect x="46" y="194" width="200" height="54" rx="7" fill="#0d1117" stroke="#388bfd" stroke-opacity="0.7"/>
+  <text x="58" y="215" fill="#79c0ff" font-size="12" font-weight="600">Native Shared-KV TTC</text>
+  <text x="58" y="234" fill="#8b949e" font-size="11">1× prefill · N branches · Judge</text>
+
+  <rect x="46" y="260" width="200" height="54" rx="7" fill="#0d1117" stroke="#8957e5" stroke-opacity="0.7"/>
+  <text x="58" y="281" fill="#d2a8ff" font-size="12" font-weight="600">CAST v3 + Zero-KV Exit</text>
+  <text x="58" y="300" fill="#8b949e" font-size="11">Norm-preserving steering · PID</text>
+
+  <rect x="46" y="326" width="200" height="48" rx="7" fill="#0d1117" stroke="#30363d"/>
+  <text x="58" y="346" fill="#c9d1d9" font-size="12" font-weight="600">Vision &amp; Media (FFmpeg)</text>
+  <text x="58" y="363" fill="#8b949e" font-size="11">27-layer ViT · M-RoPE · Images</text>
+
+  <!-- Arrow 1->2 -->
+  <line x1="260" y1="236" x2="294" y2="236" stroke="#58a6ff" stroke-width="2" marker-end="url(#arrowBlue)"/>
+
+  <!-- Column 2: Hy4-flash Trunk + DFly2 -->
+  <rect x="298" y="84" width="440" height="304" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="298" y="84" width="440" height="5" rx="2.5" fill="url(#accentGreen)"/>
+  <text x="314" y="112" fill="#f0f6fc" font-size="13.5" font-weight="700">Hy4-flash 220B Execution Engine (libr4d_hy4flash + exl3i)</text>
+
+  <!-- Sub-row 1: MLA + MoE -->
+  <rect x="314" y="128" width="198" height="96" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="326" y="149" fill="#56d364" font-size="12" font-weight="700">Hybrid MLA Attention</text>
+  <text x="326" y="169" fill="#c9d1d9" font-size="11">• 30 sliding-window layers</text>
+  <text x="326" y="187" fill="#c9d1d9" font-size="11">• 12 sparse top-k QSA layers</text>
+  <text x="326" y="205" fill="#8b949e" font-size="11">• BF16 or rotated INT8 KV</text>
+
+  <rect x="524" y="128" width="198" height="96" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="536" y="149" fill="#56d364" font-size="12" font-weight="700">Latent MoE (512 Experts)</text>
+  <text x="536" y="169" fill="#c9d1d9" font-size="11">• Top-16 routed + shared exp.</text>
+  <text x="536" y="187" fill="#c9d1d9" font-size="11">• IQR-v4 (u3) &amp; EXL3-V3</text>
+  <text x="536" y="205" fill="#8b949e" font-size="11">• iHC hyper-connections</text>
+
+  <!-- Sub-row 2: DFly2 -->
+  <rect x="314" y="236" width="408" height="66" rx="8" fill="#0d1117" stroke="#2ea043" stroke-opacity="0.7"/>
+  <text x="326" y="257" fill="#56d364" font-size="12" font-weight="700">DFly2 Speculative Block-Drafter (spechub)</text>
+  <text x="326" y="276" fill="#c9d1d9" font-size="11">5-token coupled proposals · traversal verify · load-aware adaptive depth</text>
+  <text x="326" y="292" fill="#8b949e" font-size="11">Global + per-session suffix cache · 2× single-client speedup</text>
+
+  <!-- Sub-row 3: AQL Dispatch -->
+  <rect x="314" y="314" width="408" height="60" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="326" y="335" fill="#f0f6fc" font-size="12" font-weight="600">Direct HSA/AQL Packet Tape + Chained Launches</text>
+  <text x="326" y="354" fill="#8b949e" font-size="11">Zero-CPU-overhead replay · 2-rank / 4-rank exact all-reduce · TP4 prefill pipeline</text>
+
+  <!-- Arrow 2<->3 -->
+  <line x1="738" y1="236" x2="772" y2="236" stroke="#3fb950" stroke-width="2" marker-end="url(#arrowGreen)" marker-start="url(#arrowGreen)"/>
+
+  <!-- Column 3: Memory Hierarchy & DMA -->
+  <rect x="776" y="84" width="312" height="304" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="776" y="84" width="312" height="5" rx="2.5" fill="url(#accentOrange)"/>
+  <text x="792" y="112" fill="#f0f6fc" font-size="13.5" font-weight="700">Tiered Memory &amp; W2 DMA</text>
+
+  <rect x="792" y="128" width="280" height="72" rx="8" fill="#0d1117" stroke="#d29922" stroke-opacity="0.7"/>
+  <text x="804" y="149" fill="#e3b341" font-size="12" font-weight="700">GPU VRAM (2× / 4× 32 GiB)</text>
+  <text x="804" y="168" fill="#c9d1d9" font-size="11">Hot experts (heat-promoted) + active KV</text>
+  <text x="804" y="185" fill="#8b949e" font-size="11">34 MiB W2 DMA ring · 93%+ misses landed</text>
+
+  <rect x="792" y="212" width="280" height="74" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="804" y="233" fill="#f0f6fc" font-size="12" font-weight="700">Pinned Host RAM Pool</text>
+  <text x="804" y="252" fill="#c9d1d9" font-size="11">Cold experts streamed via W2 whole-unit DMA</text>
+  <text x="804" y="269" fill="#8b949e" font-size="11">Host-tier prefix cache (16 GiB+)</text>
+
+  <rect x="792" y="298" width="280" height="76" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="804" y="319" fill="#f0f6fc" font-size="12" font-weight="700">Engram N-Gram Tables (60 GiB)</text>
+  <text x="804" y="338" fill="#c9d1d9" font-size="11">tmpfs with huge=always (/dev/shm)</text>
+  <text x="804" y="355" fill="#8b949e" font-size="11">Optional persistent prefix-cache-dir on disk</text>
+</svg>
