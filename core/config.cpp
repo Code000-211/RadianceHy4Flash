@@ -105,8 +105,9 @@ static const Flag g_flags[] = {
     { "--max-ttc-seqs",       "N",      "lightweight decode slot ceiling for parallel KV-shared TTC\n"
                                         "branches (decoupled from --max-num-seqs KV reservation;\n"
                                         "0 = auto: 2 x --max-num-seqs when TTC is enabled)" },
-    { "--ttc-default-mode",   "MODE",   "off (default) | auto | math | general -- native C++\n"
-                                        "KV-shared parallel Test-Time Compute mode" },
+    { "--ttc-default-mode",   "MODE",   "off (default) | auto | math | general | refine -- native C++\n"
+                                        "KV-shared parallel Test-Time Compute mode (refine synthesizes\n"
+                                        "a single corrected answer from the parallel branches)" },
     { "--ttc-max-n",          "N",      "default/ceiling branch count for native TTC (1..16; default 1)" },
     { "--ttc-elastic",        "BOOL",   "true (default) | false -- dynamically clamp TTC N under live\n"
                                         "scheduler concurrency and KV headroom" },
@@ -934,7 +935,8 @@ int config_parse(int argc, char** argv, Config* c) {
             else if (lo == "auto")    c->ttc.mode = TtcMode::Auto;
             else if (lo == "math")    c->ttc.mode = TtcMode::Math;
             else if (lo == "general") c->ttc.mode = TtcMode::General;
-            else { RAD_ERR("--ttc-default-mode takes off, auto, math or general -- got '%s'", v); return RAD_E_INVAL; }
+            else if (lo == "refine" || lo == "synthesize" || lo == "synth") c->ttc.mode = TtcMode::Refine;
+            else { RAD_ERR("--ttc-default-mode takes off, auto, math, general or refine -- got '%s'", v); return RAD_E_INVAL; }
         }
         else if (S("--ttc-max-n"))             {
             int64_t n = 1;
@@ -2047,6 +2049,7 @@ const ShowRow kShow[] = {
               case TtcMode::Auto:    return std::string("auto");
               case TtcMode::Math:    return std::string("math");
               case TtcMode::General: return std::string("general");
+              case TtcMode::Refine:  return std::string("refine");
               default:               return std::string("off");
           } } },
     { "--ttc-max-n",          [](const Config& c) { return num(c.ttc.max_n); } },

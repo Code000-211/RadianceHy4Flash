@@ -72,6 +72,7 @@ const char* ttc_mode_name(TtcMode m) {
         case TtcMode::Auto:    return "auto";
         case TtcMode::Math:    return "math";
         case TtcMode::General: return "general";
+        case TtcMode::Refine:  return "refine";
         default:               return "off";
     }
 }
@@ -82,6 +83,7 @@ bool ttc_parse_mode(std::string_view s, TtcMode* out) {
     if (lo == "auto")                                              { *out = TtcMode::Auto;    return true; }
     if (lo == "math")                                              { *out = TtcMode::Math;    return true; }
     if (lo == "general" || lo == "code")                           { *out = TtcMode::General; return true; }
+    if (lo == "refine" || lo == "synthesize" || lo == "synth")     { *out = TtcMode::Refine;  return true; }
     return false;
 }
 
@@ -580,6 +582,20 @@ std::string ttc_build_judge_prompt(TtcMode mode, std::string_view user_prompt,
         }
         os << "Respond concisely and end your response with a single line strictly in the format:\n"
               "WINNER: <number from 1 to " << candidates.size() << ">\n";
+    } else if (mode == TtcMode::Refine) {
+        os << "You are an expert solution synthesizer. Multiple independent candidate answers were "
+              "generated for the user request below. Cross-check them carefully for reasoning "
+              "errors, arithmetic mistakes, missing edge cases, or formatting issues, then write "
+              "a single, complete, refined final answer directly to the user.\n"
+              "Do not mention the candidates, voting, or your review process — output only the "
+              "final improved response in the same language as the user request.\n\n"
+              "### User Request\n" << clip(user_prompt, 3200) << "\n\n"
+              "### Candidate Drafts\n";
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            os << "#### Draft " << (i + 1) << "\n"
+               << clip(ttc_strip_think(candidates[i].text), 3200) << "\n\n";
+        }
+        os << "### Final Refined Answer\n";
     } else {
         os << "You are a rigorous solution critic. Compare the candidate responses to the user "
               "request below for correctness, completeness, code/format quality, and adherence to "

@@ -129,7 +129,7 @@ Add under `models.<name>:` alongside your CAST control vector:
 
 | YAML Key / CLI Flag | Default | Description |
 |---|---|---|
-| `ttc-default-mode` | `off` | `off` \| `auto` \| `math` \| `general` (`auto` classifies math/proof prompts vs. general/code) |
+| `ttc-default-mode` | `off` | `off` \| `auto` \| `math` \| `general` \| `refine` (`refine` synthesizes one corrected answer from all `N` drafts instead of picking one) |
 | `ttc-max-n` | `1` | Parallel branch ceiling (`1..16`) |
 | `max-ttc-seqs` | `0` (auto: `2 × max-num-seqs`) | Lightweight decode-slot ceiling for TTC branches, decoupled from `max-num-seqs` KV reservation |
 | `ttc-elastic` | `true` | Dynamically clamps `N` under live load (`<30%` free KV → `N ≤ 2`, `<15%` → `N = 1`) |

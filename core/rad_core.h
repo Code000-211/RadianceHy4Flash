@@ -832,7 +832,7 @@ struct Request {
 enum { RAD_P2P_AUTO = 0, RAD_P2P_ON = 1, RAD_P2P_OFF = 2 };
 
 /* Native C++ KV-shared parallel Test-Time Compute (TTC) mode (100% opt-in; Off by default). */
-enum class TtcMode : uint8_t { Off = 0, Auto = 1, Math = 2, General = 3 };
+enum class TtcMode : uint8_t { Off = 0, Auto = 1, Math = 2, General = 3, Refine = 4 };
 
 struct TtcConfig {
     TtcMode mode          = TtcMode::Off;

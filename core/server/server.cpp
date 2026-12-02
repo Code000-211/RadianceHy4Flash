@@ -1437,6 +1437,7 @@ struct Server::TtcRunState {
     std::vector<TtcJudgeCandidate>   candidates;
 
     bool                             early_stopped = false;
+    bool                             use_judge_output = false;
     TtcConsensusResult               early_cons;
     int                              cancelled_branches = 0;
     int                              winner_idx = 0;
@@ -1567,14 +1568,25 @@ int Server::ttc_start_judge(const OaiRequest& r, TtcMode mode,
     judge_req->control_vector = is_variant ? -1 : 0;
 
     judge_req->sp = r.sp;
-    judge_req->sp.temp = 0.0f;
-    judge_req->sp.top_k = 1;
-    judge_req->sp.top_p = 1.0f;
-    judge_req->sp.min_p = 0.0f;
-    judge_req->sp.grammar.clear();
-    judge_req->sp.grammar_lazy = false;
-    judge_req->sp.grammar_triggers.clear();
-    judge_req->sp.grammar_prefix.clear();
+    if (mode == TtcMode::Refine) {
+        /* Synthesizer produces the actual user-facing answer: use focused low-temperature
+         * sampling and preserve any structured-output grammar the user asked for. */
+        judge_req->sp.temp = r.sp.temp > 0.0f ? std::min(r.sp.temp, 0.3f) : 0.0f;
+        if (judge_req->sp.temp == 0.0f) {
+            judge_req->sp.top_k = 1;
+            judge_req->sp.top_p = 1.0f;
+            judge_req->sp.min_p = 0.0f;
+        }
+    } else {
+        judge_req->sp.temp = 0.0f;
+        judge_req->sp.top_k = 1;
+        judge_req->sp.top_p = 1.0f;
+        judge_req->sp.min_p = 0.0f;
+        judge_req->sp.grammar.clear();
+        judge_req->sp.grammar_lazy = false;
+        judge_req->sp.grammar_triggers.clear();
+        judge_req->sp.grammar_prefix.clear();
+    }
 
     std::string rendered;
     if (deps_.chat) {
@@ -1611,8 +1623,9 @@ int Server::ttc_start_judge(const OaiRequest& r, TtcMode mode,
         return RAD_E_INVAL;
     }
 
-    int64_t budget = 1024;
-    if (r.max_tokens > 0) budget = std::min<int64_t>(budget, std::max<int64_t>(64, r.max_tokens));
+    int64_t budget = mode == TtcMode::Refine ? (r.max_tokens > 0 ? r.max_tokens : 4096) : 1024;
+    if (mode != TtcMode::Refine && r.max_tokens > 0)
+        budget = std::min<int64_t>(budget, std::max<int64_t>(64, r.max_tokens));
     if (opt_.max_ctx > 0) {
         const int64_t room = opt_.max_ctx - (int64_t) pi.tokens.size();
         if (room <= 0) {
@@ -1803,13 +1816,18 @@ HttpResponse Server::ttc_blocking_completion(const HttpRequest& req, OaiRequest&
         }
     }
 
+    bool use_refined = false;
+    ChoiceOut refined_choice;
+
     if (strategy.empty()) {
         const std::vector<TtcJudgeCandidate> candidates =
             ttc_collect_candidates(tr.mode, snaps, gens);
         if (candidates.size() <= 1) {
             winner_idx = candidates.empty() ? ttc_pick_fallback_branch(snaps, gens)
                                             : candidates[0].branch_index;
-            strategy = tr.mode == TtcMode::Math ? "math_single" : "general_single";
+            strategy = tr.mode == TtcMode::Math   ? "math_single"
+                     : tr.mode == TtcMode::Refine ? "refine_single"
+                                                  : "general_single";
         } else {
             OaiRequest jr;
             std::vector<Generation> jgens;
@@ -1837,32 +1855,49 @@ HttpResponse Server::ttc_blocking_completion(const HttpRequest& req, OaiRequest&
                 usage.cached += ju.cached;
                 if (usage.reasoning >= 0 && ju.reasoning >= 0) usage.reasoning += ju.reasoning;
 
-                int picked = -1;
-                if (!jgens.empty() && jgens[0].finish != Finish::Error &&
-                    jgens[0].finish != Finish::Cancelled) {
-                    const std::string jcontent = ttc_extract_branch_content(jr, jgens[0].text);
-                    picked = ttc_parse_judge_winner(jcontent, (int) candidates.size());
-                }
-                retire(jgens);
-
-                if (picked >= 0 && picked < (int) candidates.size()) {
-                    winner_idx = candidates[(size_t) picked].branch_index;
-                    strategy = tr.mode == TtcMode::Math ? "math_judge" : "general_judge";
+                if (tr.mode == TtcMode::Refine) {
+                    if (!jgens.empty() && jgens[0].finish != Finish::Error &&
+                        jgens[0].finish != Finish::Cancelled && !jgens[0].text.empty()) {
+                        refined_choice = ttc_build_choice(r, jgens[0]);
+                        use_refined = true;
+                        winner_idx = -1;
+                        strategy = "refine_synth";
+                    } else {
+                        winner_idx = candidates[0].branch_index;
+                        strategy = "refine_fallback";
+                    }
+                    retire(jgens);
                 } else {
-                    winner_idx = candidates[0].branch_index;
-                    strategy = tr.mode == TtcMode::Math ? "math_judge_fallback"
-                                                        : "general_judge_fallback";
+                    int picked = -1;
+                    if (!jgens.empty() && jgens[0].finish != Finish::Error &&
+                        jgens[0].finish != Finish::Cancelled) {
+                        const std::string jcontent = ttc_extract_branch_content(jr, jgens[0].text);
+                        picked = ttc_parse_judge_winner(jcontent, (int) candidates.size());
+                    }
+                    retire(jgens);
+
+                    if (picked >= 0 && picked < (int) candidates.size()) {
+                        winner_idx = candidates[(size_t) picked].branch_index;
+                        strategy = tr.mode == TtcMode::Math ? "math_judge" : "general_judge";
+                    } else {
+                        winner_idx = candidates[0].branch_index;
+                        strategy = tr.mode == TtcMode::Math ? "math_judge_fallback"
+                                                            : "general_judge_fallback";
+                    }
                 }
             } else {
                 retire(jgens);
                 winner_idx = candidates[0].branch_index;
-                strategy = tr.mode == TtcMode::Math ? "math_fallback" : "general_fallback";
+                strategy = tr.mode == TtcMode::Math   ? "math_fallback"
+                         : tr.mode == TtcMode::Refine ? "refine_fallback"
+                                                      : "general_fallback";
             }
         }
     }
 
-    if (winner_idx < 0 || winner_idx >= (int) gens.size()) winner_idx = 0;
-    ChoiceOut winner = ttc_build_choice(r, gens[(size_t) winner_idx]);
+    if (!use_refined && (winner_idx < 0 || winner_idx >= (int) gens.size())) winner_idx = 0;
+    ChoiceOut winner = use_refined ? std::move(refined_choice)
+                                   : ttc_build_choice(r, gens[(size_t) winner_idx]);
     const TimingsOut timings = timings_of(gens, r.t_received_ns);
     record(br, gens, winner.finish);
     retire(gens);
@@ -1964,14 +1999,20 @@ HttpResponse Server::ttc_streaming_completion(const HttpRequest& req, OaiRequest
     res.set_header("X-TTC-Strategy",
                    !st->strategy.empty()
                        ? st->strategy
-                       : (tr.mode == TtcMode::Math ? "math_streaming" : "general_streaming"));
+                       : (tr.mode == TtcMode::Math   ? "math_streaming"
+                        : tr.mode == TtcMode::Refine ? "refine_streaming"
+                                                     : "general_streaming"));
     if (!latched_route.empty()) res.set_header("X-TTC-Cast-Route", latched_route);
 
     Server* self = this;
 
     auto emit_winner_stream = [self, st](std::string& out) {
-        if (st->winner_idx < 0 || st->winner_idx >= (int) st->gens.size()) st->winner_idx = 0;
-        const Generation& wg = st->gens[(size_t) st->winner_idx];
+        if (!st->use_judge_output &&
+            (st->winner_idx < 0 || st->winner_idx >= (int) st->gens.size()))
+            st->winner_idx = 0;
+        const Generation& wg = (st->use_judge_output && !st->jgens.empty())
+                                   ? st->jgens[0]
+                                   : st->gens[(size_t) st->winner_idx];
         const Sink* one = wg.sink.get();
         const TimingsOut gt = timings_of(&one, 1, st->r.t_received_ns);
         const TimingsOut all_t = timings_of(st->gens, st->r.t_received_ns);
@@ -2114,7 +2155,9 @@ HttpResponse Server::ttc_streaming_completion(const HttpRequest& req, OaiRequest
                 st->winner_idx = st->candidates.empty()
                                      ? ttc_pick_fallback_branch(st->snaps, st->gens)
                                      : st->candidates[0].branch_index;
-                st->strategy = st->tr.mode == TtcMode::Math ? "math_single" : "general_single";
+                st->strategy = st->tr.mode == TtcMode::Math   ? "math_single"
+                             : st->tr.mode == TtcMode::Refine ? "refine_single"
+                                                              : "general_single";
                 emit_winner_stream(out);
                 return false;
             }
@@ -2129,7 +2172,9 @@ HttpResponse Server::ttc_streaming_completion(const HttpRequest& req, OaiRequest
             }
             self->retire(st->jgens);
             st->winner_idx = st->candidates[0].branch_index;
-            st->strategy = st->tr.mode == TtcMode::Math ? "math_fallback" : "general_fallback";
+            st->strategy = st->tr.mode == TtcMode::Math   ? "math_fallback"
+                         : st->tr.mode == TtcMode::Refine ? "refine_fallback"
+                                                          : "general_fallback";
             emit_winner_stream(out);
             return false;
         }
@@ -2149,19 +2194,31 @@ HttpResponse Server::ttc_streaming_completion(const HttpRequest& req, OaiRequest
             st->usage.cached += ju.cached;
             if (st->usage.reasoning >= 0 && ju.reasoning >= 0) st->usage.reasoning += ju.reasoning;
 
-            int picked = -1;
-            if (!st->jgens.empty() && st->jgens[0].finish != Finish::Error &&
-                st->jgens[0].finish != Finish::Cancelled) {
-                const std::string jcontent = ttc_extract_branch_content(st->jr, st->jgens[0].text);
-                picked = ttc_parse_judge_winner(jcontent, (int) st->candidates.size());
-            }
-            if (picked >= 0 && picked < (int) st->candidates.size()) {
-                st->winner_idx = st->candidates[(size_t) picked].branch_index;
-                st->strategy = st->tr.mode == TtcMode::Math ? "math_judge" : "general_judge";
+            if (st->tr.mode == TtcMode::Refine) {
+                if (!st->jgens.empty() && st->jgens[0].finish != Finish::Error &&
+                    st->jgens[0].finish != Finish::Cancelled && !st->jgens[0].text.empty()) {
+                    st->use_judge_output = true;
+                    st->winner_idx = -1;
+                    st->strategy = "refine_synth";
+                } else {
+                    st->winner_idx = st->candidates[0].branch_index;
+                    st->strategy = "refine_fallback";
+                }
             } else {
-                st->winner_idx = st->candidates[0].branch_index;
-                st->strategy = st->tr.mode == TtcMode::Math ? "math_judge_fallback"
-                                                            : "general_judge_fallback";
+                int picked = -1;
+                if (!st->jgens.empty() && st->jgens[0].finish != Finish::Error &&
+                    st->jgens[0].finish != Finish::Cancelled) {
+                    const std::string jcontent = ttc_extract_branch_content(st->jr, st->jgens[0].text);
+                    picked = ttc_parse_judge_winner(jcontent, (int) st->candidates.size());
+                }
+                if (picked >= 0 && picked < (int) st->candidates.size()) {
+                    st->winner_idx = st->candidates[(size_t) picked].branch_index;
+                    st->strategy = st->tr.mode == TtcMode::Math ? "math_judge" : "general_judge";
+                } else {
+                    st->winner_idx = st->candidates[0].branch_index;
+                    st->strategy = st->tr.mode == TtcMode::Math ? "math_judge_fallback"
+                                                                : "general_judge_fallback";
+                }
             }
             emit_winner_stream(out);
             return false;

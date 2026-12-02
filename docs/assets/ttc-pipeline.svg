@@ -106,10 +106,11 @@
   <text x="508" y="355" fill="#56d364" font-size="10.5">• Early-cancel immediately aborts running siblings</text>
   <text x="508" y="370" fill="#8b949e" font-size="10.5">• Tie / split → 1-shot Internal Math Verification Judge</text>
 
-  <!-- General box -->
-  <rect x="496" y="388" width="324" height="54" rx="7" fill="#0d1117" stroke="#388bfd" stroke-opacity="0.6"/>
-  <text x="508" y="407" fill="#79c0ff" font-size="11.5" font-weight="700">General / Code Mode</text>
-  <text x="508" y="425" fill="#c9d1d9" font-size="10.5">• 1-shot Internal Listwise Critic Judge picks best branch</text>
+  <!-- General + Refine box -->
+  <rect x="496" y="388" width="324" height="58" rx="7" fill="#0d1117" stroke="#388bfd" stroke-opacity="0.6"/>
+  <text x="508" y="406" fill="#79c0ff" font-size="11.5" font-weight="700">General / Refine Mode</text>
+  <text x="508" y="422" fill="#c9d1d9" font-size="10.5">• general: 1-shot Listwise Critic picks best branch</text>
+  <text x="508" y="438" fill="#56d364" font-size="10.5">• refine: 1-shot Synthesizer merges &amp; fixes all drafts</text>
 
   <!-- Arrow 5 -> Output -->
   <line x1="836" y1="360" x2="872" y2="360" stroke="#3fb950" stroke-width="2" marker-end="url(#arrGreen)"/>
