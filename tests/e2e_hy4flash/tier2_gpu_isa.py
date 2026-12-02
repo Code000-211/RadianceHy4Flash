@@ -364,7 +364,7 @@ def t2_f14_hwprobe_non_matching_case(ctx: E2EContext) -> str:
 def t2_f14_check_timeout_incomplete(ctx: E2EContext) -> str:
     suite = ctx.require_isa_suite()
     cc = ctx.require_file(ctx.build_dir / "compile_commands.json", "compile_commands.json")
-    tu = ctx.require_file(ctx.repo_root / "libr4d_hy4flash" / "r4d_moe_iqr.hip", "r4d_moe_iqr.hip")
+    tu = ctx.require_file(ctx.repo_root / "libr4d_hy4flash" / "r4d_moe.hip", "r4d_moe.hip")
     res = ctx.run(
         [
             sys.executable,
@@ -383,7 +383,7 @@ def t2_f14_check_timeout_incomplete(ctx: E2EContext) -> str:
         timeout=120,
     )
     assert_rc(res, 3, "radisa check --timeout 1 INCOMPLETE")
-    return "radisa check --timeout 1 on r4d_moe_iqr.hip returned INCOMPLETE (3) cleanly"
+    return "radisa check --timeout 1 on r4d_moe.hip returned INCOMPLETE (3) cleanly"
 
 
 def get_cases() -> List[TestCase]:
@@ -417,5 +417,5 @@ def get_cases() -> List[TestCase]:
         TestCase("T2-F14-02", 2, "F14", "radisa check detects MISSING_ALU_WAIT on alu_wait_carry.hip", t2_f14_check_detects_known_alu_wait_hazard),
         TestCase("T2-F14-03", 2, "F14", "radisa check on NO_KERNELS TU r4d_keyed.hip exits 0", t2_f14_check_no_kernels_tu),
         TestCase("T2-F14-04", 2, "F14", "hwprobe with non-matching HWPROBE_CASE exits 2 cleanly", t2_f14_hwprobe_non_matching_case),
-        TestCase("T2-F14-05", 2, "F14", "radisa check --timeout 1 on r4d_moe_iqr.hip returns INCOMPLETE (3)", t2_f14_check_timeout_incomplete),
+        TestCase("T2-F14-05", 2, "F14", "radisa check --timeout 1 on r4d_moe.hip returns INCOMPLETE (3)", t2_f14_check_timeout_incomplete),
     ]

@@ -262,27 +262,11 @@ int r4d_rad_rope_table            (const RadArgs*, RadStream);
 int r4d_rad_gemm_i8a8_m16  (const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_i8a8_m16_scratch(const RadArgs*);
 int r4d_rad_logits_gemm_i8(const RadArgs*, RadStream);
-int r4d_rad_logits_gemm_iqr(const RadArgs*, RadStream);
-int r4d_rad_logit_rerank_iqr(const RadArgs*, RadStream);
 int r4d_rad_gemm_i8a8_tiled(const RadArgs*, RadStream);
 /* Container-form int8 GEMM (row-major codes and per-row scales), selected by w_rb 1. */
 int r4d_rad_gemm_i8a8_row(const RadArgs*, RadStream);
 int r4d_rad_gemm_i8a8_rb8_tiled(const RadArgs*, RadStream);
 int r4d_rad_gemm_i8a8_rb32_tiled(const RadArgs*, RadStream);
-/* The IQR weights, decoded from their codes where they are read (r4d_gemm_iqr.hip). */
-int r4d_rad_gemm_iqr_m64(const RadArgs*, RadStream);
-int64_t r4d_rad_gemm_iqr_m64_scratch(const RadArgs*);
-int r4d_rad_gemm_iqr_gated(const RadArgs*, RadStream);
-int64_t r4d_rad_gemm_iqr_gated_scratch(const RadArgs*);
-int r4d_rad_gemm_iqr_tiled(const RadArgs*, RadStream);
-int64_t r4d_rad_gemm_iqr_tiled_scratch(const RadArgs*);
-/* `gemm_nt_q_dual`: two IQR weights of one activation in one launch -- the two launches' blocks in
- * one grid, each part's the blocks of its own launch (K-02: q_nope and q_rope at a decode step). */
-int r4d_rad_gemm_iqr_dual(const RadArgs*, RadStream);
-/* The routed experts as IQR weights, a run's rows against each decoded tile (r4d_moe_iqr.hip). */
-int r4d_rad_moe_gemm_iqr(const RadArgs*, RadStream);
-int r4d_rad_moe_gemm_iqr_mod4(const RadArgs*, RadStream);
-int64_t r4d_rad_moe_gemm_iqr_scratch(const RadArgs*);
 int r4d_rad_quant_act_i8g(const RadArgs*, RadStream);
 int r4d_rad_had_quant_act_i8g(const RadArgs*, RadStream);
 int r4d_rad_had_quant_act_fp8(const RadArgs*, RadStream);
@@ -334,12 +318,6 @@ int r4d_rad_sample_chain    (const RadArgs*, RadStream);
                                   const void*, int64_t, const RadTensor*, int);
 R4D_HOOKS(fp8_block)
 R4D_HOOKS(i8_block)
-R4D_HOOKS(iqr)
-R4D_HOOKS(iqr_dual)
-R4D_HOOKS(iqr_logits)
-R4D_HOOKS(iqr_vocab)
-R4D_HOOKS(moe_iqr)
-R4D_HOOKS(moe_iqr_mod4)
 R4D_HOOKS(fp8_logits)
 R4D_HOOKS(i8_logits)
 R4D_HOOKS(hc_e4m3)
@@ -349,14 +327,9 @@ R4D_HOOKS(w2a8)
 R4D_HOOKS(moe_w4)
 R4D_HOOKS(moe_w4_mod4)
 #undef R4D_HOOKS
-/* embed_lookup_bf16's check that its table is plain bf16 (r4d_fp8_layout.cpp), and the IQR
- * table's hooks and gather (r4d_iqr_layout.cpp, r4d_iqr_embed.hip). */
+/* embed_lookup_bf16's check that its table is plain bf16 (r4d_fp8_layout.cpp). */
 int r4d_rad_layout_embed_bf16(const RadParam*, int, int, const RadEncoding*, const int*,
                               const RadTensor*, int, RadLayout*);
-int r4d_rad_layout_iqr_embed(const RadParam*, int, int, const RadEncoding*, const int*,
-                             const RadTensor*, int, RadLayout*);
-int r4d_rad_relayout_iqr_embed(const RadParam*, int, int, const RadEncoding*, const int*,
-                               const RadTensor*, int, void*, int64_t);
 int r4d_rad_layout_embed_q(const RadParam*, int, int, const RadEncoding*, const int*,
                            const RadTensor*, int, RadLayout*);
 /* The grouped GEMM's int8 experts: codes and the bf16 scale per (row, 128 of K) row-major as
@@ -673,8 +646,6 @@ int r4d_fuse_gated_quant_fp8     (const RadParam*, int, uint64_t, int, RadFuseSt
 int r4d_fuse_swiglu_clamped_had_quant_i8g(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_router_sigmoid_topk_scatter(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_gate_quant_fp8      (const RadParam*, int, uint64_t, int, RadFuseStep*);
-int r4d_fuse_gemm_nt_q_gated_iqr (const RadParam*, int, uint64_t, int, RadFuseStep*);
-int r4d_fuse_gemm_nt_q_dual_iqr (const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_add_rmsnorm(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_mla_expand_gate(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_mla_expand_gate_had_quant_i8g(const RadParam*, int, uint64_t, int, RadFuseStep*);

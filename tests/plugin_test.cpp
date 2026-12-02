@@ -1455,132 +1455,14 @@ TEST(a_library_that_declines_the_machine_registers_nothing_and_takes_no_place) {
     CHECK(r2.load_errors().empty());
 }
 
-/* Regression test for G7-1: libr4d_hy4flash.so must register both `moe_gemm_iqr` and
- * `moe_gemm_iqr_mod4`, resolve `moe_gemm_q` and `moe_gemm_q_mod4` on `enc_trellis(RAD_U4, true)`
- * (`i8a8h`, `fwht128`, `group=128`) via layout() with RAD_OK, and export zero `r4d_rad_*`
+/* Regression test for G7-1: libr4d_hy4flash.so must export zero `r4d_rad_*`
  * launch/scratch/init symbols orphaned outside kKernels[]. */
-TEST(libr4d_registers_moe_gemm_iqr_and_has_no_orphaned_launch_exports) {
+TEST(libr4d_has_no_orphaned_launch_exports) {
     const std::string so = libr4d();
     if (so.empty()) return;
 
     Registry r;
     REQUIRE(r.load_plugin(so, 0) >= 0);
-
-    auto make_trellis_u4 = []() {
-        RadEncoding enc;
-        rad_enc_clear(&enc);
-        rad_enc_copy_str(enc.scheme, "trellis");
-        rad_enc_copy_str(enc.transform, "fwht128");
-        rad_enc_add_plane(&enc, "codes", RAD_U4, 1, 1);
-        rad_enc_add_plane(&enc, "scale", RAD_F32, 1, 0);
-        const int t = rad_enc_add_table(&enc, "trellis", RAD_I8, (int64_t)1 << 16, 1);
-        enc.plane[t].block[0] = 128;
-        enc.plane[t].block[1] = 0;
-        rad_enc_add_table(&enc, "trellis.mad", RAD_U32, 2, 1);
-        rad_enc_add_plane(&enc, "scale.col", RAD_F32, 0, 128);
-        return enc;
-    };
-
-    const RadEncoding enc = make_trellis_u4();
-    auto check_iqr_layout = [&](const RadKernelInfo* k, int wop, int sop, int64_t n, int64_t kdim,
-                                bool mod4) {
-        REQUIRE(k != nullptr);
-        REQUIRE(k->layout != nullptr);
-        std::vector<RadParam> lp = {
-            pint("M", 4), pint("N", n), pint("K", kdim),
-            pint("n_expert", 16), pint("top_k", 4), pint("group", 128),
-            pint("a_group", 128), pstr("dtype", "i8a8h"), pint("parts", 1),
-        };
-        if (mod4) {
-            lp.push_back(pint("N_1", n)); lp.push_back(pint("K_1", kdim));
-            lp.push_back(pint("N_2", n)); lp.push_back(pint("K_2", kdim));
-            lp.push_back(pint("N_3", n)); lp.push_back(pint("K_3", kdim));
-        } else {
-            lp.push_back(pint("N_odd", n)); lp.push_back(pint("K_odd", kdim));
-        }
-        auto plane_t = [&](int idx) {
-            RadTensor t;
-            std::memset(&t, 0, sizeof t);
-            t.dtype = enc.plane[idx].dtype;
-            t.rank = 2;
-            rad_enc_plane_dims(&enc.plane[idx], n, kdim, &t.shape[0], &t.shape[1]);
-            rad_tensor_pack(&t);
-            return t;
-        };
-        const int ic = rad_enc_find(&enc, "codes");
-        const int it = rad_enc_find(&enc, "trellis");
-        const int im = rad_enc_find(&enc, "trellis.mad");
-        const int is = rad_enc_find(&enc, "scale");
-        const int isc = rad_enc_find(&enc, "scale.col");
-        const int wsel[3] = { ic, it, im };
-        const RadTensor wt[3] = { plane_t(ic), plane_t(it), plane_t(im) };
-        const int ssel[2] = { is, isc };
-        const RadTensor st[2] = { plane_t(is), plane_t(isc) };
-        RadLayout lw{}, ls{};
-        CHECK_EQ(k->layout(lp.data(), (int)lp.size(), wop, &enc, wsel, wt, 3, &lw), RAD_OK);
-        CHECK_EQ(std::string(lw.tag ? lw.tag : ""), std::string("r4d.iqr.w"));
-        CHECK(lw.bytes > 0);
-        CHECK_EQ(k->layout(lp.data(), (int)lp.size(), sop, &enc, ssel, st, 2, &ls), RAD_OK);
-        CHECK_EQ(std::string(ls.tag ? ls.tag : ""), std::string("r4d.iqr.s"));
-        CHECK(ls.bytes > 0);
-    };
-
-    /* Verify Registry selection resolves moe_gemm_q / moe_gemm_q_mod4 to IQR candidates
-     * whose layout() returns RAD_OK on enc_trellis(RAD_U4, true). */
-    auto select_accepting_iqr = [&](const char* op, bool mod4) {
-        Geometry g;
-        g.set_i("M", 4);
-        g.set_i("N", 512);
-        g.set_i("K", 1280);
-        g.set_i("n_expert", 16);
-        g.set_i("top_k", 4);
-        g.set_i("group", 128);
-        g.set_i("a_group", 128);
-        g.set_s("dtype", "i8a8h");
-        if (mod4) {
-            g.set_i("N_1", 512); g.set_i("K_1", 1280);
-            g.set_i("N_2", 512); g.set_i("K_2", 1280);
-            g.set_i("N_3", 512); g.set_i("K_3", 1280);
-        } else {
-            g.set_i("N_odd", 512); g.set_i("K_odd", 1280);
-        }
-        SelectionTrace tr;
-        (void)r.select(op, g, RAD_DOMAIN_DEVICE, &tr);
-        int accepting = 0;
-        for (const auto& c : tr.candidates) {
-            if (!c.ok) continue;
-            const KernelRow* match = nullptr;
-            for (const KernelRow& row : r.rows()) {
-                if (row.info && row.info->name && c.kernel == row.info->name) {
-                    match = &row;
-                    break;
-                }
-            }
-            if (!match || !match->info->layout) continue;
-            std::vector<RadParam> lp = {
-                pint("M", 4), pint("N", 512), pint("K", 1280),
-                pint("n_expert", 16), pint("top_k", 4), pint("group", 128),
-                pint("a_group", 128), pstr("dtype", "i8a8h"), pint("parts", 1),
-            };
-            const int ic = rad_enc_find(&enc, "codes");
-            const int it = rad_enc_find(&enc, "trellis");
-            const int im = rad_enc_find(&enc, "trellis.mad");
-            const int wsel[3] = { ic, it, im };
-            RadTensor wt[3]{};
-            for (int j = 0; j < 3; ++j) {
-                wt[j].dtype = enc.plane[wsel[j]].dtype;
-                wt[j].rank = 2;
-                rad_enc_plane_dims(&enc.plane[wsel[j]], 512, 1280, &wt[j].shape[0], &wt[j].shape[1]);
-                rad_tensor_pack(&wt[j]);
-            }
-            RadLayout lw{};
-            if (match->info->layout(lp.data(), (int)lp.size(), 2, &enc, wsel, wt, 3, &lw) == RAD_OK)
-                ++accepting;
-        }
-        return accepting;
-    };
-    CHECK_EQ(select_accepting_iqr("moe_gemm_q", false), 1);
-    CHECK_EQ(select_accepting_iqr("moe_gemm_q_mod4", true), 1);
 
     /* Direct dlopen symbol & catalogue inspection: rad_kernel_count() / rad_kernel_at() and
      * zero orphaned r4d_rad_* launch/scratch/init symbols in ELF .dynsym. */
@@ -1593,29 +1475,14 @@ TEST(libr4d_registers_moe_gemm_iqr_and_has_no_orphaned_launch_exports) {
 
     const int n_kernels = kcount();
     CHECK(n_kernels > 0);
-    const RadKernelInfo* row_iqr = nullptr;
-    const RadKernelInfo* row_iqr_mod4 = nullptr;
     std::vector<const void*> registered_ptrs;
     for (int i = 0; i < n_kernels; ++i) {
         const RadKernelInfo* k = kat(i);
         REQUIRE(k != nullptr);
-        if (k->name && std::strcmp(k->name, "moe_gemm_iqr") == 0) row_iqr = k;
-        if (k->name && std::strcmp(k->name, "moe_gemm_iqr_mod4") == 0) row_iqr_mod4 = k;
         if (k->launch) registered_ptrs.push_back(reinterpret_cast<const void*>(k->launch));
         if (k->scratch) registered_ptrs.push_back(reinterpret_cast<const void*>(k->scratch));
         if (k->init) registered_ptrs.push_back(reinterpret_cast<const void*>(k->init));
         if (k->fini) registered_ptrs.push_back(reinterpret_cast<const void*>(k->fini));
-    }
-    REQUIRE(row_iqr != nullptr);
-    REQUIRE(row_iqr_mod4 != nullptr);
-    CHECK_EQ(std::string(row_iqr->op), std::string("moe_gemm_q"));
-    CHECK_EQ(std::string(row_iqr_mod4->op), std::string("moe_gemm_q_mod4"));
-
-    check_iqr_layout(row_iqr, 2, 3, 512, 1280, false);
-    check_iqr_layout(row_iqr, 6, 7, 256, 1280, false);
-    for (int q = 0; q < 4; ++q) {
-        const int wop = q == 0 ? 2 : 4 + 2 * q;
-        check_iqr_layout(row_iqr_mod4, wop, wop + 1, 512, 1280, true);
     }
 
     std::ifstream ifs(so, std::ios::binary | std::ios::ate);

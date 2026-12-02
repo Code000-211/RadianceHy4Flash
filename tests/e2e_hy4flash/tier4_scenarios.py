@@ -389,7 +389,7 @@ def s5_full_rdna4_isa_and_schema_diagnosis(ctx: E2EContext) -> str:
             "S5 radisa check-all",
         )
     else:
-        for rel in ("libr4d_hy4flash/r4d_dfly.hip", "libr4d_hy4flash/r4d_moe_iqr.hip", "plugin/spechub/spechub.hip"):
+        for rel in ("libr4d_hy4flash/r4d_dfly.hip", "libr4d_hy4flash/r4d_moe.hip", "plugin/spechub/spechub.hip"):
             tu = ctx.require_file(ctx.repo_root / rel, rel)
             assert_rc(
                 ctx.run(

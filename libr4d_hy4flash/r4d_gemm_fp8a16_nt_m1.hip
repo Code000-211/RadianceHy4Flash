@@ -31,7 +31,6 @@
 #include "r4d_fp8_lm.h"
 #include "r4d_fp8_wmma.h"
 #include "r4d_chain.h"
-#include "r4d_iqr.h"
 
 #include <algorithm>
 
@@ -1030,46 +1029,6 @@ static int rad_logits_gemm_8(const RadArgs* a, RadStream s, bool i8) {
 /* The int8 head: the same operands and stored row, i8 codes (r4d_rad_layout_i8_logits). */
 extern "C" int r4d_rad_logits_gemm_i8(const RadArgs* a, RadStream s) {
     return rad_logits_gemm_8(a, s, true);
-}
-
-/* An IQR head (r4d_iqr.h's lm form): the int8 head's kernels with each sixteen codes read at their
- * width and looked up in the row form's table (lm_codes16), so the arithmetic is the int8 head's
- * over the same values. */
-extern "C" int r4d_rad_logits_gemm_iqr(const RadArgs* a, RadStream s) {
-    const RadTensor* x = r4d_opt(a, LG_X);
-    const RadTensor* w = r4d_opt(a, LG_W);
-    const RadTensor* y = r4d_opt(a, LG_Y);
-    if (!x || !w || !y) return R4D_NO(RAD_E_INVAL);
-    if (x->dtype != RAD_BF16 || y->dtype != RAD_F32 || !r4d_iqr::is_weight_dtype(w->dtype))
-        return R4D_NO(RAD_E_DTYPE);
-    const uint32_t word = w->dtype & r4d_iqr::kWordMask;
-    if (!r4d_iqr::lm_built(word)) return R4D_NO(RAD_E_DTYPE);
-    const r4d_iqr::Form f = r4d_iqr::form(word);
-    const long long n_vocab = r4d_geti_or(a, "n_vocab", r4d_dim(w, 0));
-    const long long n_embd  = r4d_geti_or(a, "n_embd", 0);
-    if (n_vocab <= 0 || n_embd <= 0 || n_embd % 128) return R4D_NO(RAD_E_SHAPE);
-    if (w->rank != 2 || w->shape[0] != n_vocab || w->shape[1] != n_embd) return R4D_NO(RAD_E_SHAPE);
-    long long cb = 0, sb = 0, u = 0, u15 = 0;
-    if (!r4d_mul_ok(n_embd / 8, (long long)f.bits, &cb) ||
-        !r4d_mul_ok(2LL, n_embd / 128, &sb) || !r4d_add_ok(cb, sb, &u) ||
-        !r4d_add_ok(u, 15LL, &u15))
-        return R4D_NO(RAD_E_SHAPE);
-    const long long stride = (u15 / 16) * 16;
-    long long M = 0, My = 0;
-    const long long x_ld = r4d_rows_pitch(x, n_embd, &M);
-    const long long y_ld = r4d_rows_pitch(y, n_vocab, &My);
-    if (x_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
-    if (M <= 0 || My < M || !r4d_i32_ok(M) || !r4d_i32_ok(n_embd) || !r4d_i32_ok(n_vocab) ||
-        !r4d_i32_ok(x_ld) || !r4d_i32_ok(y_ld) || !r4d_i32_ok(stride))
-        return R4D_NO(RAD_E_SHAPE);
-    if (!r4d_aligned(x->data, 16) || !r4d_aligned(w->data, 256)) return R4D_NO(RAD_E_ALIGN);
-    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
-    int (*go)(long, long, long, int, int, int, int, int, int, long, bool) =
-        f.bits == 2u ? logits_gemm_8<true, 2> : f.bits == 3u ? logits_gemm_8<true, 3>
-      : f.bits == 4u ? logits_gemm_8<true, 4> : f.bits == 5u ? logits_gemm_8<true, 5>
-                     : logits_gemm_8<true, 6>;
-    return go(r4d_addr(x), r4d_addr(w), r4d_addr(y), (int)M, (int)n_embd, (int)n_vocab, (int)x_ld,
-              (int)y_ld, (int)stride, (long)(uintptr_t)s, ch) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 
 // ============================================================== the plugin ABI entry points

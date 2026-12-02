@@ -664,45 +664,6 @@ extern "C" void R4D_HSIMD_FN(moew4_permute)(const uint8_t* s, uint8_t* d, int64_
 #endif
 }
 
-extern "C" void R4D_HSIMD_FN(iqr_trellis_tile)(const uint8_t* rows, int64_t rb, int B, int64_t nkb,
-                                               uint8_t* out) {
-    alignas(64) uint8_t U[16][kCodes];
-    alignas(64) uint8_t T[kCodes * 16];
-    const int64_t per = 16 * B, ub = 256 * B;
-#if R4D_HSIMD_LEVEL >= 1
-    alignas(64) uint8_t pad[16 * 8 + 64];   /* a row's 16 B bytes with room to read past */
-    alignas(64) uint8_t pk[256 * 8 + 64];   /* a unit with room to write past */
-    const Lanes L(B);
-    bool streamed = false;
-#endif
-    for (int64_t kb = 0; kb < nkb; ++kb) {
-        for (int r = 0; r < 16; ++r) {
-            const uint8_t* s = rows + r * rb + kb * per;
-#if R4D_HSIMD_LEVEL == 0
-            unpack_row(s, B, U[r]);
-#else
-            /* The vector unpack reads up to 16 bytes past a group; only the tile's last row of
-             * its last unit may end where the plane does. */
-            if (r == 15 && kb == nkb - 1) {
-                std::memcpy(pad, s, (size_t)per);
-                s = pad;
-            }
-            unpack_row(L, s, B, U[r]);
-#endif
-        }
-        transpose_rev(U, T);
-#if R4D_HSIMD_LEVEL == 0
-        pack(T, kCodes * 16, B, out + kb * ub);
-#else
-        pack(L, T, kCodes * 16, B, pk);
-        streamed |= stream_copy(out + kb * ub, pk, ub);
-#endif
-    }
-#if R4D_HSIMD_LEVEL >= 1
-    stream_fence(streamed);
-#endif
-}
-
 /* A row's eight qwords of one 64-byte K step: the even ones to lane r, the odd ones to lane
  * 16 + r, 32 bytes each (r4d_fp8_frag.h, frag_src). */
 /* With `out` aligned the 32-byte pieces go out as streaming stores (stream_copy says why); the two

@@ -15,7 +15,6 @@
 extern "C" {
 #define R4D_HSIMD_DECLS(sfx)                                                                   \
     void r4d_hsimd_moew4_permute##sfx(const uint8_t*, uint8_t*, int64_t, bool);               \
-    void r4d_hsimd_iqr_trellis_tile##sfx(const uint8_t*, int64_t, int, int64_t, uint8_t*);          \
     void r4d_hsimd_w2a8_tile##sfx(const uint8_t*, int64_t, int64_t, uint8_t*);                    \
     void r4d_hsimd_dword_transpose16##sfx(const uint32_t*, int64_t, int64_t, uint32_t*);          \
     void r4d_hsimd_byte_transpose##sfx(const uint8_t*, int64_t, int64_t, uint8_t*);               \
@@ -35,7 +34,6 @@ namespace {
 
 struct Table {
     void (*moew4_permute)(const uint8_t*, uint8_t*, int64_t, bool);
-    void (*iqr_trellis_tile)(const uint8_t*, int64_t, int, int64_t, uint8_t*);
     void (*w2a8_tile)(const uint8_t*, int64_t, int64_t, uint8_t*);
     void (*dword_transpose16)(const uint32_t*, int64_t, int64_t, uint32_t*);
     void (*byte_transpose)(const uint8_t*, int64_t, int64_t, uint8_t*);
@@ -43,7 +41,7 @@ struct Table {
 };
 
 #define R4D_HSIMD_TABLE(sfx) \
-    { r4d_hsimd_moew4_permute##sfx, r4d_hsimd_iqr_trellis_tile##sfx, r4d_hsimd_w2a8_tile##sfx, \
+    { r4d_hsimd_moew4_permute##sfx, r4d_hsimd_w2a8_tile##sfx, \
       r4d_hsimd_dword_transpose16##sfx, r4d_hsimd_byte_transpose##sfx, r4d_hsimd_fp8_frag_tile##sfx }
 const Table kTables[kLevels] = {
     R4D_HSIMD_TABLE(_sc),
@@ -118,10 +116,6 @@ int force_level(int lvl) {
 
 void moew4_permute(const uint8_t* s, uint8_t* d, int64_t bytes, bool forward) {
     live().moew4_permute(s, d, bytes, forward);
-}
-
-void iqr_trellis_tile(const uint8_t* rows, int64_t rb, int B, int64_t nkb, uint8_t* out) {
-    live().iqr_trellis_tile(rows, rb, B, nkb, out);
 }
 
 void w2a8_tile(const uint8_t* rows, int64_t rb, int64_t kpb, uint8_t* out) {

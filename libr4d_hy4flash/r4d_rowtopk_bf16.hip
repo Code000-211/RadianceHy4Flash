@@ -50,7 +50,6 @@
 #include "r4d_fp8_lm.h"
 #include "r4d_chain.h"
 #include "r4d_keyed.h"
-#include "r4d_iqr.h"
 #include <hip/hip_bf16.h>
 #include <cstdint>
 
@@ -685,10 +684,8 @@ void r4d_logit_rerank_kernel(R4D_LOGIT_RERANK_PARAMS) {
 
 static int logit_rerank_emit(long x, long idx_in, long head, long outi, long outv, long outp,
                              int M, int R, long K, long voff, long nv, RadStream stream,
-                             bool i8, uint32_t tb = 0, bool chain = false) {
-  r4d_iqr::Form tf;
-  tf.bits = tb;
-  const long w_ld = tb ? (long)r4d_iqr::lm_row(tf, K) : r4d_fp8::lm_row_bytes(K);
+                             bool i8, bool chain = false) {
+  const long w_ld = r4d_fp8::lm_row_bytes(K);
   // R <= PT2 makes the re-sort exact for any scores (one lane holds the whole answer), so it is
   // checked, not clamped.
   if (M < 1 || R < 1 || K < 1 || nv < 1 || R > R4D_TOPK_PT2) return R4D_NO(RAD_E_SHAPE);
@@ -699,10 +696,7 @@ static int logit_rerank_emit(long x, long idx_in, long head, long outi, long out
            (float*)outp, R, K, voff, nv, w_ld)
 #define R4D_RERANK_EMIT(I8, TB)                                                                 \
   (chain ? R4D_RERANK_CH(I8, TB, r4dchain) : R4D_RERANK_CH(I8, TB, R4dUnchained))
-  const int rc = tb == 2u ? R4D_RERANK_EMIT(true, 2) : tb == 3u ? R4D_RERANK_EMIT(true, 3)
-               : tb == 4u ? R4D_RERANK_EMIT(true, 4) : tb == 5u ? R4D_RERANK_EMIT(true, 5)
-               : tb == 6u ? R4D_RERANK_EMIT(true, 6)
-               : i8 ? R4D_RERANK_EMIT(true, 0) : R4D_RERANK_EMIT(false, 0);
+  const int rc = i8 ? R4D_RERANK_EMIT(true, 0) : R4D_RERANK_EMIT(false, 0);
 #undef R4D_RERANK_EMIT
 #undef R4D_RERANK_CH
   return rc;
@@ -883,7 +877,7 @@ extern "C" int r4d_rad_rowtopk_merge(const RadArgs* a, RadStream s) {
 
 /* `M` and the candidate count come from the operands, as in rowtopk_merge: `M` is a band ceiling.
  * `n_vocab` is this rank's rows of the head, so the ownership guard is a shard test. */
-static int rad_logit_rerank(const RadArgs* a, RadStream stream, bool i8, bool iqr = false) {
+static int rad_logit_rerank(const RadArgs* a, RadStream stream, bool i8) {
     const RadTensor* x   = r4d_opt(a, 0);
     const RadTensor* w   = r4d_opt(a, 1);
     const RadTensor* in  = r4d_opt(a, 2);
@@ -897,12 +891,7 @@ static int rad_logit_rerank(const RadArgs* a, RadStream stream, bool i8, bool iq
      * hook's rule; the engine's layout-tag check guarantees agreement by refusing a container laid
      * out for another row. So the head is accepted at either spelling and read as r4d.fp8lm.b128,
      * or r4d.i8lm.r128 for the int8 form. */
-    uint32_t tb = 0;
-    if (iqr) {
-        if (!r4d_iqr::is_weight_dtype(w->dtype) || !r4d_iqr::lm_built(w->dtype & r4d_iqr::kWordMask))
-            return R4D_NO(RAD_E_DTYPE);
-        tb = r4d_iqr::form(w->dtype & r4d_iqr::kWordMask).bits;
-    } else if (w->dtype != (i8 ? RAD_I8 : RAD_F8E4M3) && w->dtype != RAD_BF16) {
+    if (w->dtype != (i8 ? RAD_I8 : RAD_F8E4M3) && w->dtype != RAD_BF16) {
         return R4D_NO(RAD_E_DTYPE);
     }
     if (in->dtype != RAD_I32 || idx->dtype != RAD_I32 || val->dtype != RAD_F32)
@@ -934,13 +923,9 @@ static int rad_logit_rerank(const RadArgs* a, RadStream stream, bool i8, bool iq
 
     return logit_rerank_emit(r4d_addr(x), r4d_addr(in), r4d_addr(w), r4d_addr(idx), r4d_addr(val),
                              pr ? r4d_addr(pr) : 0, (int)M, (int)R, (long)K, (long)voff, (long)NV,
-                             stream, i8, tb, r4d_geti_or(a, "chain", 0) != 0 && M <= 64);
+                             stream, i8, r4d_geti_or(a, "chain", 0) != 0 && M <= 64);
 }
 extern "C" int r4d_rad_logit_rerank_i8(const RadArgs* a, RadStream stream) {
     return rad_logit_rerank(a, stream, true);
-}
-/* An IQR head's rows (r4d_iqr.h's lm form), as logits_gemm_iqr reads them. */
-extern "C" int r4d_rad_logit_rerank_iqr(const RadArgs* a, RadStream stream) {
-    return rad_logit_rerank(a, stream, true, true);
 }
 
