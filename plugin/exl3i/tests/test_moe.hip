@@ -104,7 +104,7 @@ static int build_dev(const Case& c, int op, bool stacked, bool one_class, const 
             const int64_t ent = exl3i_moe_class_entries(ne, n_class, cl);
             const bool rec = p == EXL3I_MP_RECORD || p == EXL3I_MP_DN_RECORD;
             const bool is_dn_plane = p == EXL3I_MP_DN_RECORD || p == EXL3I_MP_DN_SUH || p == EXL3I_MP_DN_SVH;
-            const bool use_dn = !first_proj || (is_gud && is_dn_plane);
+            const bool use_dn = !first_proj || is_dn_plane;
             const int64_t tN = is_gud && is_dn_plane ? c.D : N;
             const int64_t tK = is_gud && is_dn_plane ? c.W : K;
             const int tm = use_dn ? m_dn : c.m;
