@@ -576,6 +576,7 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.stream = r.stream;
             rq.media = r.prompts[p].media;
             rq.session_label = r.session_label;
+            rq.reasoning_effort = r.reasoning_effort;
             rq.lora_slot = lora_slot;
             rq.lora_uid = lora_uid;
             g.lora_hold = lora_hold;
@@ -1473,6 +1474,777 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
     return res;
 }
 
+/* ------------------------------------------------------------------ native C++ TTC */
+
+struct Server::TtcRunState {
+    enum class Phase { Branches, Judge, Done };
+
+    OaiRequest                       r;
+    OaiRequest                       br;
+    OaiRequest                       jr;
+    TtcResolved                      tr;
+    std::function<bool()>            peer_closed;
+    Phase                            phase = Phase::Branches;
+    bool                             opened = false;
+    bool                             done_sent = false;
+    bool                             released = false;
+
+    std::vector<Generation>          gens;
+    std::vector<Generation>          jgens;
+    std::vector<TtcBranchSnapshot>   snaps;
+    std::vector<bool>                snap_built;
+    std::vector<TtcJudgeCandidate>   candidates;
+
+    bool                             early_stopped = false;
+    TtcConsensusResult               early_cons;
+    int                              cancelled_branches = 0;
+    int                              winner_idx = 0;
+    int                              judge_calls = 0;
+    std::string                      strategy;
+    UsageOut                         usage;
+};
+
+static std::string ttc_extract_branch_content(const OaiRequest& r, const std::string& raw_text) {
+    if (!r.reply_parser) return raw_text;
+    std::unique_ptr<IReplyReader> rd = r.reply_parser->open();
+    rd->feed(raw_text, nullptr);
+    rd->finish(nullptr);
+    ParsedMessage pm = rd->message();
+    return !pm.content.empty() ? std::move(pm.content) : raw_text;
+}
+
+ChoiceOut Server::ttc_build_choice(const OaiRequest& r, const Generation& g) {
+    ChoiceOut c;
+    c.index = 0;
+    c.finish = g.finish;
+    c.stop_word = g.stop_word;
+    if (r.want_logprobs) c.logprobs = kept_logprobs(g.logprobs, g.stop_cut);
+
+    if (r.reply_parser) {
+        std::unique_ptr<IReplyReader> rd = r.reply_parser->open();
+        rd->feed(g.text, nullptr);
+        rd->finish(nullptr);
+        c.msg = rd->message();
+        const bool complete = r.parse_tools && calls_complete(c.msg);
+        if (complete && (c.finish == Finish::Stop || c.finish == Finish::StopString))
+            c.finish = Finish::ToolCalls;
+        if (c.msg.open_call) {
+            c.msg.content = rd->content_with_open_call(g.text);
+            c.msg.tool_calls.pop_back();
+            c.msg.open_call = false;
+        }
+    } else {
+        c.msg.content = g.text;
+    }
+    for (auto& tc : c.msg.tool_calls) if (tc.id.empty()) tc.id = random_id("call_");
+    return c;
+}
+
+int Server::ttc_pick_fallback_branch(const std::vector<TtcBranchSnapshot>& snaps,
+                                     const std::vector<Generation>& gens) {
+    for (size_t i = 0; i < gens.size(); ++i) {
+        if (gens[i].finish != Finish::Error && gens[i].finish != Finish::Cancelled &&
+            snaps[i].finished_stop && !snaps[i].content.empty())
+            return (int) i;
+    }
+    for (size_t i = 0; i < gens.size(); ++i) {
+        if (gens[i].finish != Finish::Error && gens[i].finish != Finish::Cancelled &&
+            !snaps[i].content.empty())
+            return (int) i;
+    }
+    for (size_t i = 0; i < gens.size(); ++i) {
+        if (gens[i].finish != Finish::Error && gens[i].finish != Finish::Cancelled)
+            return (int) i;
+    }
+    for (size_t i = 0; i < gens.size(); ++i) {
+        if (gens[i].finish != Finish::Error) return (int) i;
+    }
+    return 0;
+}
+
+std::vector<TtcJudgeCandidate> Server::ttc_collect_candidates(
+    TtcMode mode, const std::vector<TtcBranchSnapshot>& snaps,
+    const std::vector<Generation>& gens) {
+    std::vector<TtcJudgeCandidate> out;
+    if (mode == TtcMode::Math) {
+        /* Deduplicate by normalized extracted answer, preferring finished_stop representatives. */
+        std::map<std::string, size_t> seen;
+        for (size_t i = 0; i < gens.size(); ++i) {
+            if (gens[i].finish == Finish::Error || gens[i].finish == Finish::Cancelled) continue;
+            if (snaps[i].extracted.empty()) continue;
+            auto it = seen.find(snaps[i].extracted);
+            if (it == seen.end()) {
+                seen[snaps[i].extracted] = out.size();
+                TtcJudgeCandidate c;
+                c.branch_index = (int) i;
+                c.answer_label = snaps[i].extracted;
+                c.text = snaps[i].content;
+                out.push_back(std::move(c));
+            } else {
+                const int prev = out[it->second].branch_index;
+                if (!snaps[(size_t) prev].finished_stop && snaps[i].finished_stop) {
+                    out[it->second].branch_index = (int) i;
+                    out[it->second].text = snaps[i].content;
+                }
+            }
+        }
+        if (out.size() >= 2) return out;
+        out.clear();
+    }
+    for (size_t i = 0; i < gens.size(); ++i) {
+        if (gens[i].finish == Finish::Error || gens[i].finish == Finish::Cancelled) continue;
+        if (snaps[i].content.empty()) continue;
+        TtcJudgeCandidate c;
+        c.branch_index = (int) i;
+        c.answer_label = snaps[i].extracted;
+        c.text = snaps[i].content;
+        out.push_back(std::move(c));
+    }
+    return out;
+}
+
+int Server::ttc_start_judge(const OaiRequest& r, TtcMode mode,
+                            const std::vector<TtcJudgeCandidate>& candidates,
+                            OaiRequest* judge_req, std::vector<Generation>* judge_gens,
+                            ApiError* err) {
+    const std::string prompt_text = ttc_build_judge_prompt(mode, r.ttc_user_prompt, candidates);
+
+    *judge_req = OaiRequest{};
+    judge_req->endpoint = Endpoint::Chat;
+    judge_req->model = opt_.model_id;
+    judge_req->id = r.id + "-judge";
+    judge_req->created = r.created;
+    judge_req->shape = ApiShape::OpenAI;
+    judge_req->n = 1;
+    judge_req->stream = false;
+    judge_req->ttc.internal = true;
+    judge_req->peer = r.peer;
+    judge_req->t_received_ns = r.t_received_ns;
+    /* Stock base model for neutral judging (never collide with control_vector_variant). */
+    const bool is_variant =
+        !opt_.control_vector_variant.empty() && judge_req->model == opt_.control_vector_variant;
+    judge_req->control_vector = is_variant ? -1 : 0;
+
+    judge_req->sp = r.sp;
+    judge_req->sp.temp = 0.0f;
+    judge_req->sp.top_k = 1;
+    judge_req->sp.top_p = 1.0f;
+    judge_req->sp.min_p = 0.0f;
+    judge_req->sp.grammar.clear();
+    judge_req->sp.grammar_lazy = false;
+    judge_req->sp.grammar_triggers.clear();
+    judge_req->sp.grammar_prefix.clear();
+
+    std::string rendered;
+    if (deps_.chat) {
+        json msgs = json::array({ json{ { "role", "user" }, { "content", prompt_text } } });
+        ChatRenderOptions opt;
+        opt.add_generation_prompt = true;
+        opt.quiet = true;
+        ChatRender render;
+        std::string why;
+        if (deps_.chat->apply(msgs, json::array(), opt, &render, &why) == RAD_OK &&
+            !render.prompt.empty()) {
+            rendered = render.prompt;
+            judge_req->reply_parser = render.parser;
+            judge_req->preserved_tokens = render.preserved_tokens;
+            for (const auto& s : render.additional_stops) {
+                if (std::find(judge_req->stop.begin(), judge_req->stop.end(), s) ==
+                    judge_req->stop.end())
+                    judge_req->stop.push_back(s);
+            }
+            if (render.think_starts_open && !render.think_close.empty())
+                judge_req->stops_after = render.think_close;
+        }
+    }
+    if (rendered.empty()) rendered = prompt_text;
+
+    PromptInput pi;
+    pi.text = rendered;
+    pi.tokens = deps_.tok->encode(rendered, false, /*parse_special=*/true);
+    const ITokenizer::VocabInfo vi = deps_.tok->vocab_info();
+    if (vi.add_bos && vi.bos >= 0 && (pi.tokens.empty() || pi.tokens.front() != vi.bos))
+        pi.tokens.insert(pi.tokens.begin(), vi.bos);
+    if (pi.tokens.empty()) {
+        *err = err_internal("TTC judge prompt tokenised to nothing");
+        return RAD_E_INVAL;
+    }
+
+    int64_t budget = 1024;
+    if (r.max_tokens > 0) budget = std::min<int64_t>(budget, std::max<int64_t>(64, r.max_tokens));
+    if (opt_.max_ctx > 0) {
+        const int64_t room = opt_.max_ctx - (int64_t) pi.tokens.size();
+        if (room <= 0) {
+            *err = err_bad("prompt", "TTC judge prompt exceeded context window");
+            return RAD_E_FULL;
+        }
+        budget = std::min<int64_t>(budget, room);
+    }
+    judge_req->max_tokens = (int32_t) budget;
+    judge_req->prompts.push_back(std::move(pi));
+
+    return submit_all(*judge_req, judge_gens, err);
+}
+
+static bool ttc_cast_route_matches(const std::vector<std::string>& allow, const char* route_name) {
+    if (!route_name || !*route_name) return false;
+    const std::string_view rn(route_name);
+    for (const std::string& a : allow) {
+        if (a.size() != rn.size()) continue;
+        bool eq = true;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (std::tolower((unsigned char)a[i]) != std::tolower((unsigned char)rn[i])) {
+                eq = false;
+                break;
+            }
+        }
+        if (eq) return true;
+    }
+    return false;
+}
+
+HttpResponse Server::ttc_blocking_completion(const HttpRequest& req, OaiRequest& r,
+                                             const TtcResolved& tr) {
+    r.t_received_ns = req.t_received_ns;
+
+    OaiRequest br = r;
+    br.n = tr.effective_n;
+    br.stream = false;
+    br.ttc.internal = true;
+
+    int effective_n = tr.effective_n;
+    int admitted_slots = tr.effective_n;
+    bool bypassed_by_cast = false;
+    std::string latched_route;
+
+    std::vector<Generation> gens;
+    ApiError err;
+    const bool gate_by_cast = !opt_.ttc.cast_routes.empty() && !r.ttc.n.has_value();
+    if (gate_by_cast) {
+        OaiRequest br0 = br;
+        br0.n = 1;
+        if (submit_all(br0, &gens, &err) < 0) {
+            retire(gens);
+            release(admitted_slots);
+            return error_response(err, req.peer, r.shape);
+        }
+        while (gens[0].sink->cast_route() == -2 &&
+               gens[0].sink->n_produced() == 0 &&
+               !gens[0].sink->done()) {
+            pump(gens, br0);
+            if (auto no = abandoned(req, gens, admitted_slots, r.shape, &br0)) return *no;
+            if (gens[0].sink->cast_route() == -2 &&
+                gens[0].sink->n_produced() == 0 &&
+                !gens[0].sink->done()) {
+                gens[0].sink->wait();
+            }
+        }
+        const char* rname = gens[0].sink->cast_route_name();
+        if (rname && *rname) latched_route = rname;
+        if (ttc_cast_route_matches(opt_.ttc.cast_routes, rname)) {
+            if (effective_n > 1) {
+                OaiRequest br_sib = br;
+                br_sib.n = effective_n - 1;
+                br_sib.sp.seed = br.sp.seed + 1;
+                if (submit_all(br_sib, &gens, &err) < 0) {
+                    cancel_all(gens, false);
+                    retire(gens);
+                    release(admitted_slots);
+                    return error_response(err, req.peer, r.shape);
+                }
+            }
+        } else {
+            bypassed_by_cast = true;
+            effective_n = 1;
+            br.n = 1;
+            if (admitted_slots > 1) {
+                release(admitted_slots - 1);
+                admitted_slots = 1;
+            }
+        }
+    } else {
+        if (submit_all(br, &gens, &err) < 0) {
+            retire(gens);
+            release(admitted_slots);
+            return error_response(err, req.peer, r.shape);
+        }
+    }
+
+    std::vector<TtcBranchSnapshot> snaps((size_t) effective_n);
+    for (int i = 0; i < effective_n; ++i) snaps[(size_t) i].index = i;
+    std::vector<bool> snap_built((size_t) effective_n, false);
+    bool early_stopped = false;
+    TtcConsensusResult early_cons;
+    int cancelled_branches = 0;
+
+    for (;;) {
+        pump(gens, br);
+
+        bool newly_closed = false;
+        for (int i = 0; i < (int) gens.size(); ++i) {
+            if (!gens[(size_t) i].closed || snap_built[(size_t) i]) continue;
+            snap_built[(size_t) i] = true;
+            newly_closed = true;
+            auto& s = snaps[(size_t) i];
+            s.closed = true;
+            s.finished_stop = (gens[(size_t) i].finish == Finish::Stop ||
+                               gens[(size_t) i].finish == Finish::StopString);
+            if (gens[(size_t) i].finish != Finish::Error &&
+                gens[(size_t) i].finish != Finish::Cancelled) {
+                s.content = ttc_extract_branch_content(r, gens[(size_t) i].text);
+                if (tr.mode == TtcMode::Math)
+                    s.extracted = ttc_normalize_math_answer(ttc_extract_math_answer(s.content));
+            }
+        }
+
+        if (!bypassed_by_cast && newly_closed && tr.mode == TtcMode::Math && tr.early_cancel && !early_stopped) {
+            const TtcConsensusResult cons = ttc_check_math_majority(snaps, effective_n);
+            if (cons.has_majority) {
+                early_stopped = true;
+                early_cons = cons;
+                for (auto& g : gens) {
+                    if (g.closed) continue;
+                    g.sink->request_cancel();
+                    deps_.sched->cancel(g.id);
+                    g.closed = true;
+                    g.finish = Finish::Cancelled;
+                    ++cancelled_branches;
+                }
+                break;
+            }
+        }
+
+        if (all_done(gens)) break;
+        if (auto no = abandoned(req, gens, admitted_slots, r.shape, &br)) return *no;
+        for (auto& g : gens) if (!g.closed) { g.sink->wait(); break; }
+    }
+
+    if (latched_route.empty() && !gens.empty() && gens[0].sink) {
+        const char* rname = gens[0].sink->cast_route_name();
+        if (rname && *rname) latched_route = rname;
+    }
+
+    /* Fail cleanly only if every branch suffered an engine error. */
+    bool any_ok = false;
+    std::string first_err;
+    for (const auto& g : gens) {
+        if (g.finish == Finish::Error) {
+            if (first_err.empty()) first_err = engine_failure(*g.sink);
+        } else if (g.finish != Finish::Cancelled) {
+            any_ok = true;
+        }
+    }
+    if (!any_ok) {
+        retire(gens);
+        release(admitted_slots);
+        record(br, gens, Finish::Error);
+        return error_response(
+            err_internal(first_err.empty() ? "all TTC branches failed" : first_err),
+            req.peer, r.shape);
+    }
+
+    UsageOut usage = usage_of(br, gens);
+    int winner_idx = 0;
+    int judge_calls = 0;
+    std::string strategy;
+
+    if (bypassed_by_cast) {
+        winner_idx = 0;
+        strategy = "bypass:cast_route";
+    } else if (early_stopped) {
+        winner_idx = early_cons.winner_index;
+        strategy = "math_majority";
+    } else if (tr.mode == TtcMode::Math) {
+        const TtcConsensusResult cons = ttc_check_math_majority(snaps, effective_n);
+        if (cons.has_majority) {
+            winner_idx = cons.winner_index;
+            strategy = "math_majority";
+        }
+    }
+
+    if (strategy.empty()) {
+        const std::vector<TtcJudgeCandidate> candidates =
+            ttc_collect_candidates(tr.mode, snaps, gens);
+        if (candidates.size() <= 1) {
+            winner_idx = candidates.empty() ? ttc_pick_fallback_branch(snaps, gens)
+                                            : candidates[0].branch_index;
+            strategy = tr.mode == TtcMode::Math ? "math_single" : "general_single";
+        } else {
+            OaiRequest jr;
+            std::vector<Generation> jgens;
+            ApiError jerr;
+            if (ttc_start_judge(r, tr.mode, candidates, &jr, &jgens, &jerr) == RAD_OK) {
+                ++judge_calls;
+                for (;;) {
+                    pump(jgens, jr);
+                    if (all_done(jgens)) break;
+                    if (req.peer_gone() || stopping_.load()) {
+                        const bool gone = req.peer_gone();
+                        cancel_all(jgens, gone);
+                        retire(jgens);
+                        retire(gens);
+                        release(admitted_slots);
+                        record(br, gens, Finish::Cancelled);
+                        if (!gone) return error_response(err_overloaded(kLeaving), req.peer, r.shape);
+                        return HttpResponse::text(499, "client closed request\n");
+                    }
+                    for (auto& g : jgens) if (!g.closed) { g.sink->wait(); break; }
+                }
+                const UsageOut ju = usage_of(jr, jgens);
+                usage.prompt += ju.prompt;
+                usage.completion += ju.completion;
+                usage.cached += ju.cached;
+                if (usage.reasoning >= 0 && ju.reasoning >= 0) usage.reasoning += ju.reasoning;
+
+                int picked = -1;
+                if (!jgens.empty() && jgens[0].finish != Finish::Error &&
+                    jgens[0].finish != Finish::Cancelled) {
+                    const std::string jcontent = ttc_extract_branch_content(jr, jgens[0].text);
+                    picked = ttc_parse_judge_winner(jcontent, (int) candidates.size());
+                }
+                retire(jgens);
+
+                if (picked >= 0 && picked < (int) candidates.size()) {
+                    winner_idx = candidates[(size_t) picked].branch_index;
+                    strategy = tr.mode == TtcMode::Math ? "math_judge" : "general_judge";
+                } else {
+                    winner_idx = candidates[0].branch_index;
+                    strategy = tr.mode == TtcMode::Math ? "math_judge_fallback"
+                                                        : "general_judge_fallback";
+                }
+            } else {
+                retire(jgens);
+                winner_idx = candidates[0].branch_index;
+                strategy = tr.mode == TtcMode::Math ? "math_fallback" : "general_fallback";
+            }
+        }
+    }
+
+    if (winner_idx < 0 || winner_idx >= (int) gens.size()) winner_idx = 0;
+    ChoiceOut winner = ttc_build_choice(r, gens[(size_t) winner_idx]);
+    const TimingsOut timings = timings_of(gens, r.t_received_ns);
+    record(br, gens, winner.finish);
+    retire(gens);
+    release(admitted_slots);
+
+    std::vector<ChoiceOut> choices;
+    choices.push_back(std::move(winner));
+    std::string body = r.shape == ApiShape::Anthropic
+                           ? anthropic_message_body(r, choices.front(), usage)
+                       : r.shape == ApiShape::Responses
+                           ? responses_body(r, choices.front(), usage)
+                           : chat_completion_body(r, choices, usage, timings);
+    metrics_.observe_http(200);
+    HttpResponse res = HttpResponse::json_body(200, std::move(body));
+    res.set_header("X-TTC-Effective-N", std::to_string(effective_n));
+    res.set_header("X-TTC-Strategy", strategy);
+    if (!latched_route.empty()) res.set_header("X-TTC-Cast-Route", latched_route);
+    res.set_header("X-TTC-Cancelled", std::to_string(cancelled_branches));
+    res.set_header("X-TTC-Winner", std::to_string(winner_idx));
+    res.set_header("X-TTC-Judge-Calls", std::to_string(judge_calls));
+    return res;
+}
+
+HttpResponse Server::ttc_streaming_completion(const HttpRequest& req, OaiRequest& r,
+                                              const TtcResolved& tr) {
+    r.t_received_ns = req.t_received_ns;
+
+    auto st = std::make_shared<TtcRunState>();
+    st->r = r;
+    st->br = r;
+    st->br.n = tr.effective_n;
+    st->br.stream = false;
+    st->br.ttc.internal = true;
+    st->tr = tr;
+    st->peer_closed = req.closed;
+    st->snaps.resize((size_t) tr.effective_n);
+    for (int i = 0; i < tr.effective_n; ++i) st->snaps[(size_t) i].index = i;
+    st->snap_built.assign((size_t) tr.effective_n, false);
+
+    ApiError err;
+    std::string latched_route;
+    const bool gate_by_cast = !opt_.ttc.cast_routes.empty() && !r.ttc.n.has_value();
+    if (gate_by_cast) {
+        OaiRequest br0 = st->br;
+        br0.n = 1;
+        if (submit_all(br0, &st->gens, &err) < 0) {
+            retire(st->gens);
+            release(st->tr.effective_n);
+            return error_response(err, req.peer, r.shape);
+        }
+        while (st->gens[0].sink->cast_route() == -2 &&
+               st->gens[0].sink->n_produced() == 0 &&
+               !st->gens[0].sink->done()) {
+            pump(st->gens, br0);
+            if (auto no = abandoned(req, st->gens, st->tr.effective_n, r.shape, &br0)) return *no;
+            if (st->gens[0].sink->cast_route() == -2 &&
+                st->gens[0].sink->n_produced() == 0 &&
+                !st->gens[0].sink->done()) {
+                st->gens[0].sink->wait();
+            }
+        }
+        const char* rname = st->gens[0].sink->cast_route_name();
+        if (rname && *rname) latched_route = rname;
+        if (ttc_cast_route_matches(opt_.ttc.cast_routes, rname)) {
+            if (st->tr.effective_n > 1) {
+                OaiRequest br_sib = st->br;
+                br_sib.n = st->tr.effective_n - 1;
+                br_sib.sp.seed = st->br.sp.seed + 1;
+                if (submit_all(br_sib, &st->gens, &err) < 0) {
+                    cancel_all(st->gens, false);
+                    retire(st->gens);
+                    release(st->tr.effective_n);
+                    return error_response(err, req.peer, r.shape);
+                }
+            }
+        } else {
+            if (st->tr.effective_n > 1) release(st->tr.effective_n - 1);
+            st->tr.effective_n = 1;
+            st->br.n = 1;
+            st->snaps.resize(1);
+            st->snap_built.assign(1, false);
+            st->strategy = "bypass:cast_route";
+        }
+    } else {
+        if (submit_all(st->br, &st->gens, &err) < 0) {
+            retire(st->gens);
+            release(st->tr.effective_n);
+            return error_response(err, req.peer, r.shape);
+        }
+    }
+
+    HttpResponse res;
+    res.status = 200;
+    res.content_type = "text/event-stream; charset=utf-8";
+    res.set_header("Cache-Control", "no-cache");
+    res.set_header("Connection", "keep-alive");
+    res.set_header("X-Accel-Buffering", "no");
+    res.set_header("X-TTC-Effective-N", std::to_string(st->tr.effective_n));
+    res.set_header("X-TTC-Strategy",
+                   !st->strategy.empty()
+                       ? st->strategy
+                       : (tr.mode == TtcMode::Math ? "math_streaming" : "general_streaming"));
+    if (!latched_route.empty()) res.set_header("X-TTC-Cast-Route", latched_route);
+
+    Server* self = this;
+
+    auto emit_winner_stream = [self, st](std::string& out) {
+        if (st->winner_idx < 0 || st->winner_idx >= (int) st->gens.size()) st->winner_idx = 0;
+        const Generation& wg = st->gens[(size_t) st->winner_idx];
+        const Sink* one = wg.sink.get();
+        const TimingsOut gt = timings_of(&one, 1, st->r.t_received_ns);
+        const TimingsOut all_t = timings_of(st->gens, st->r.t_received_ns);
+
+        out += ": ttc-meta effective_n=" + std::to_string(st->tr.effective_n) +
+               " strategy=" + st->strategy +
+               " winner=" + std::to_string(st->winner_idx) +
+               " cancelled=" + std::to_string(st->cancelled_branches) +
+               " judge_calls=" + std::to_string(st->judge_calls) + "\n\n";
+
+        std::unique_ptr<ReplyStream> rs(
+            st->r.shape == ApiShape::Anthropic
+                ? (ReplyStream*) new AnthropicStream(st->r, 0, st->r.reply_parser.get())
+            : st->r.shape == ApiShape::Responses
+                ? (ReplyStream*) new ResponsesStream(st->r, 0, st->r.reply_parser.get())
+                : (ReplyStream*) new ChatDeltaStream(st->r, 0, st->r.reply_parser.get()));
+
+        out += rs->first_chunk();
+        out += rs->started();
+        if (st->r.want_logprobs && !wg.logprobs.empty()) {
+            const std::vector<LogprobEntry> kept = kept_logprobs(wg.logprobs, wg.stop_cut);
+            if (!kept.empty()) rs->add_logprobs(logprobs_content(kept.data(), kept.size()));
+        }
+        out += rs->push(wg.text, /*is_final=*/true);
+
+        Finish overall = wg.finish;
+        if (auto* a = dynamic_cast<AnthropicStream*>(rs.get())) a->set_stop_word(wg.stop_word);
+        if (wg.finish == Finish::Error) {
+            const ApiError e = err_internal(engine_failure(*wg.sink));
+            out += rs->error_chunk(e, gt, st->usage);
+            overall = Finish::Error;
+        } else {
+            out += rs->final_chunk(wg.finish, gt, st->usage);
+            overall = rs->adjusted_finish(wg.finish);
+        }
+        if (st->r.include_usage) out += chat_usage_chunk(st->r, st->usage, all_t);
+        if (st->r.shape == ApiShape::OpenAI) out += SSE_DONE;
+
+        st->done_sent = true;
+        st->phase = TtcRunState::Phase::Done;
+        self->record(st->br, st->gens, overall);
+        self->retire(st->jgens);
+        self->retire(st->gens);
+        self->metrics_.observe_http(200);
+        if (!st->released) { st->released = true; self->release(st->tr.effective_n); }
+    };
+
+    res.next = [self, st, emit_winner_stream](std::string& out) -> bool {
+        out.clear();
+        if (st->done_sent) return false;
+        if (st->peer_closed && st->peer_closed()) return false;
+
+        if (self->stopping_.load()) {
+            self->cancel_all(st->jgens, false);
+            self->cancel_all(st->gens, false);
+            const ApiError e = err_overloaded(kLeaving);
+            out += sse_error(e);
+            if (st->r.shape == ApiShape::OpenAI) out += SSE_DONE;
+            st->done_sent = true;
+            self->record(st->br, st->gens, Finish::Cancelled);
+            self->retire(st->jgens);
+            self->retire(st->gens);
+            if (!st->released) { st->released = true; self->release(st->tr.effective_n); }
+            return false;
+        }
+
+        if (st->phase == TtcRunState::Phase::Branches) {
+            const bool progress = self->pump(st->gens, st->br);
+            bool newly_closed = false;
+            for (int i = 0; i < (int) st->gens.size(); ++i) {
+                if (!st->gens[(size_t) i].closed || st->snap_built[(size_t) i]) continue;
+                st->snap_built[(size_t) i] = true;
+                newly_closed = true;
+                auto& s = st->snaps[(size_t) i];
+                s.closed = true;
+                s.finished_stop = (st->gens[(size_t) i].finish == Finish::Stop ||
+                                   st->gens[(size_t) i].finish == Finish::StopString);
+                if (st->gens[(size_t) i].finish != Finish::Error &&
+                    st->gens[(size_t) i].finish != Finish::Cancelled) {
+                    s.content = ttc_extract_branch_content(st->r, st->gens[(size_t) i].text);
+                    if (st->tr.mode == TtcMode::Math)
+                        s.extracted =
+                            ttc_normalize_math_answer(ttc_extract_math_answer(s.content));
+                }
+            }
+
+            if (st->strategy != "bypass:cast_route" && newly_closed &&
+                st->tr.mode == TtcMode::Math && st->tr.early_cancel &&
+                !st->early_stopped) {
+                const TtcConsensusResult cons =
+                    ttc_check_math_majority(st->snaps, st->tr.effective_n);
+                if (cons.has_majority) {
+                    st->early_stopped = true;
+                    st->early_cons = cons;
+                    for (auto& g : st->gens) {
+                        if (g.closed) continue;
+                        g.sink->request_cancel();
+                        self->deps_.sched->cancel(g.id);
+                        g.closed = true;
+                        g.finish = Finish::Cancelled;
+                        ++st->cancelled_branches;
+                    }
+                }
+            }
+
+            if (!self->all_done(st->gens)) {
+                if (!progress) {
+                    for (auto& g : st->gens) if (!g.closed) { g.sink->wait(); break; }
+                }
+                /* Emit SSE keepalive comment while branches are computing. */
+                out = ": ttc\n\n";
+                return true;
+            }
+
+            /* All branches are finished or cancelled; compute summed usage & choose winner/judge. */
+            st->usage = usage_of(st->br, st->gens);
+            if (st->strategy == "bypass:cast_route") {
+                st->winner_idx = 0;
+                emit_winner_stream(out);
+                return false;
+            }
+            if (st->early_stopped) {
+                st->winner_idx = st->early_cons.winner_index;
+                st->strategy = "math_majority";
+                emit_winner_stream(out);
+                return false;
+            }
+            if (st->tr.mode == TtcMode::Math) {
+                const TtcConsensusResult cons =
+                    ttc_check_math_majority(st->snaps, st->tr.effective_n);
+                if (cons.has_majority) {
+                    st->winner_idx = cons.winner_index;
+                    st->strategy = "math_majority";
+                    emit_winner_stream(out);
+                    return false;
+                }
+            }
+            st->candidates = ttc_collect_candidates(st->tr.mode, st->snaps, st->gens);
+            if (st->candidates.size() <= 1) {
+                st->winner_idx = st->candidates.empty()
+                                     ? ttc_pick_fallback_branch(st->snaps, st->gens)
+                                     : st->candidates[0].branch_index;
+                st->strategy = st->tr.mode == TtcMode::Math ? "math_single" : "general_single";
+                emit_winner_stream(out);
+                return false;
+            }
+
+            ApiError jerr;
+            if (self->ttc_start_judge(st->r, st->tr.mode, st->candidates, &st->jr, &st->jgens,
+                                      &jerr) == RAD_OK) {
+                ++st->judge_calls;
+                st->phase = TtcRunState::Phase::Judge;
+                out = ": ttc-judge\n\n";
+                return true;
+            }
+            self->retire(st->jgens);
+            st->winner_idx = st->candidates[0].branch_index;
+            st->strategy = st->tr.mode == TtcMode::Math ? "math_fallback" : "general_fallback";
+            emit_winner_stream(out);
+            return false;
+        }
+
+        if (st->phase == TtcRunState::Phase::Judge) {
+            const bool progress = self->pump(st->jgens, st->jr);
+            if (!self->all_done(st->jgens)) {
+                if (!progress) {
+                    for (auto& g : st->jgens) if (!g.closed) { g.sink->wait(); break; }
+                }
+                out = ": ttc-judge\n\n";
+                return true;
+            }
+            const UsageOut ju = usage_of(st->jr, st->jgens);
+            st->usage.prompt += ju.prompt;
+            st->usage.completion += ju.completion;
+            st->usage.cached += ju.cached;
+            if (st->usage.reasoning >= 0 && ju.reasoning >= 0) st->usage.reasoning += ju.reasoning;
+
+            int picked = -1;
+            if (!st->jgens.empty() && st->jgens[0].finish != Finish::Error &&
+                st->jgens[0].finish != Finish::Cancelled) {
+                const std::string jcontent = ttc_extract_branch_content(st->jr, st->jgens[0].text);
+                picked = ttc_parse_judge_winner(jcontent, (int) st->candidates.size());
+            }
+            if (picked >= 0 && picked < (int) st->candidates.size()) {
+                st->winner_idx = st->candidates[(size_t) picked].branch_index;
+                st->strategy = st->tr.mode == TtcMode::Math ? "math_judge" : "general_judge";
+            } else {
+                st->winner_idx = st->candidates[0].branch_index;
+                st->strategy = st->tr.mode == TtcMode::Math ? "math_judge_fallback"
+                                                            : "general_judge_fallback";
+            }
+            emit_winner_stream(out);
+            return false;
+        }
+
+        return false;
+    };
+
+    res.on_close = [self, st](bool ok) {
+        if (!st->done_sent) {
+            self->cancel_all(st->jgens, false);
+            self->cancel_all(st->gens, true);
+            self->record(st->br, st->gens, Finish::Cancelled);
+            self->retire(st->jgens);
+            self->retire(st->gens);
+            RAD_DEBUG("server: ttc stream %s abandoned by the client (write %s)",
+                      st->r.id.c_str(), ok ? "ok" : "failed");
+        }
+        if (!st->released) { st->released = true; self->release(st->tr.effective_n); }
+    };
+
+    return res;
+}
+
 /* ------------------------------------------------------------------ endpoints */
 
 /* The 501 for a text-generation endpoint this deployment cannot serve, or nothing. */
@@ -1562,12 +2334,70 @@ HttpResponse Server::handle_messages(const HttpRequest& req) {
     return serve(req, r);
 }
 
+static int apply_control_vector_header(const HttpRequest& req, OaiRequest* r, ApiError* err) {
+    if (r->control_vector >= 0) return RAD_OK;
+    const auto it = req.headers.find("X-Control-Vector");
+    if (it == req.headers.end()) return RAD_OK;
+    std::string lo = it->second;
+    while (!lo.empty() && std::isspace((unsigned char)lo.front())) lo.erase(lo.begin());
+    while (!lo.empty() && std::isspace((unsigned char)lo.back())) lo.pop_back();
+    for (char& c : lo) c = (char)std::tolower((unsigned char)c);
+    if (lo == "true" || lo == "1" || lo == "on" || lo == "auto") { r->control_vector = 1; return RAD_OK; }
+    if (lo == "false" || lo == "0" || lo == "off") { r->control_vector = 0; return RAD_OK; }
+    *err = err_bad("control_vector", "X-Control-Vector expected true, false, or auto");
+    return RAD_E_INVAL;
+}
+
 HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
+    if (r.control_vector < 0) {
+        ApiError err;
+        if (apply_control_vector_header(req, &r, &err) < 0)
+            return error_response(err, req.peer, r.shape);
+    }
+    if (!r.ttc.internal && r.endpoint == Endpoint::Chat) {
+        ApiError err;
+        if (ttc_apply_headers(req, &r.ttc, &err) < 0)
+            return error_response(err, req.peer, r.shape);
+    }
     r.peer = req.peer;
+
+    const bool ttc_mentioned =
+        r.ttc.n.has_value() || r.ttc.mode.has_value() ||
+        r.ttc.elastic.has_value() || r.ttc.early_cancel.has_value() ||
+        opt_.ttc.mode != TtcMode::Off || opt_.ttc.max_n > 1 ||
+        !opt_.ttc.effort_n.empty();
+
+    TtcResolved tr;
+    if (!r.ttc.internal && ttc_mentioned) {
+        const int64_t eff_max_ttc_seqs =
+            opt_.max_ttc_seqs > 0 ? opt_.max_ttc_seqs : opt_.max_seqs;
+        const SchedMetrics sm = deps_.sched ? deps_.sched->metrics() : SchedMetrics{};
+        tr = ttc_resolve(opt_.ttc, eff_max_ttc_seqs, r.ttc, r.reasoning_effort,
+                         r.tools_present, r.prompts.size() > 1 || r.n > 1,
+                         r.endpoint == Endpoint::Chat && r.shape != ApiShape::LlamaNative,
+                         r.ttc_user_prompt, sm, in_flight_.load(std::memory_order_relaxed));
+    }
+
+    if (tr.active()) {
+        if (auto no = admit(tr.effective_n, req.peer, r.shape, "ttc.n")) return *no;
+        log_admitted(r);
+        return r.stream ? ttc_streaming_completion(req, r, tr)
+                        : ttc_blocking_completion(req, r, tr);
+    }
+
     if (auto no = admit(r.n_choices(), req.peer, r.shape, r.prompts.size() > 1 ? "prompt" : "n"))
         return *no;
     log_admitted(r);
-    return r.stream ? streaming_completion(req, r) : blocking_completion(req, r);
+    HttpResponse res = r.stream ? streaming_completion(req, r) : blocking_completion(req, r);
+    if (ttc_mentioned && !r.ttc.internal && res.status == 200) {
+        res.set_header("X-TTC-Effective-N", "1");
+        res.set_header("X-TTC-Strategy",
+                       tr.bypass_reason.empty() ? "bypass" : ("bypass:" + tr.bypass_reason));
+        res.set_header("X-TTC-Cancelled", "0");
+        res.set_header("X-TTC-Winner", "0");
+        res.set_header("X-TTC-Judge-Calls", "0");
+    }
+    return res;
 }
 
 /* llama-server's native /completion: the completions parser with llama-server's prompt forms,

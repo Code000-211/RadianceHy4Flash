@@ -1244,6 +1244,8 @@ void Engine::rank_loop(int index) {
                 if (bst >= 0) {
                     /* The scored rows first: the sampler may rewrite a row in place. */
                     if (b->draft_pass == 0 && !score_rows_.empty()) s = issue_scored_rows(r);
+                    if (s >= 0 && b->draft_pass == 0 && !think_exit_rows_.empty())
+                        s = issue_think_exit_rows(r);
                     if (s >= 0) s = r.sampler.run(&r.ctx, r.program.logits_buf, r.tok_buf);
                     if (s < 0) {
                         RAD_ERR("rank %d step %d: sampler: %s", index, b->step, rad_strerror(s));
@@ -1477,6 +1479,7 @@ int Engine::step_loop() {
         }
         so.n_rows = logit_row;
         if (const int ss = stage_scored_rows(plan, so, cancel); ss < 0) return fail_loop(ss);
+        stage_think_exit_rows(plan, so);
 
         /* The sampler's host work, run while the ranks enqueue (see build_mu_ in engine.h). It
          * touches only request state and host grammar automata; Sampler::run issues the uploads
@@ -1663,11 +1666,15 @@ int Engine::step_loop() {
         if (cvec_.is_cast() && !cvec_views_.empty() && cvec_views_[0].cast_seq_route) {
             auto routed = cvec_take_cast_route_slots(b->step);
             if (!routed.empty()) {
+                static const bool cast_trace = [] {
+                    const char* e = std::getenv("RADIANCE_CAST_TRACE");
+                    return e && *e && e[0] != '0';
+                }();
                 const int64_t ms = cvec_views_[0].cast_max_slots;
                 std::vector<int32_t> h_routes((size_t)ms, -99);
                 std::vector<float> h_trace;
                 bool has_trace = false;
-                if (cvec_views_[0].cast_route_trace) {
+                if (cast_trace && cvec_views_[0].cast_route_trace) {
                     h_trace.assign((size_t)(ms * 6), 0.0f);
                     has_trace = rad_memcpy_async(h_trace.data(), cvec_views_[0].cast_route_trace,
                                                  ms * 6 * 4, ranks_[0]->ctx.stream()) >= 0;
@@ -1680,18 +1687,27 @@ int Engine::step_loop() {
                         const char* rname = (rt >= 0 && (size_t)rt < cvec_.cast_route_names.size())
                                                 ? cvec_.cast_route_names[(size_t)rt].c_str()
                                                 : (rt == -1 ? "abstained" : "?");
-                        if (has_trace && sl >= 0 && sl < ms) {
-                            const float* tr = &h_trace[(size_t)sl * 6];
-                            fprintf(stderr,
-                                    "[CAST] latched slot=%d -> route=%d (%s) step=%d "
-                                    "top1=%.4f top2=%.4f margin=%.4f ood_dist=%.4f abstained=%d\n",
-                                    (int)sl, (int)rt, rname, b->step, tr[1], tr[2], tr[3], tr[4],
-                                    (int)tr[5]);
-                        } else {
-                            fprintf(stderr, "[CAST] latched slot=%d -> route=%d (%s) step=%d\n",
-                                    (int)sl, (int)rt, rname, b->step);
+                        for (const auto& pe : plan.e) {
+                            const int32_t pslot = pe.card >= 0 ? pe.card : (pe.slot >= 0 ? pe.slot : 0);
+                            if (pslot == sl && pe.req && pe.req->sink) {
+                                server::sink_cast_route(pe.req->sink, rt, rname);
+                                break;
+                            }
                         }
-                        fflush(stderr);
+                        if (cast_trace) {
+                            if (has_trace && sl >= 0 && sl < ms) {
+                                const float* tr = &h_trace[(size_t)sl * 6];
+                                fprintf(stderr,
+                                        "[CAST] latched slot=%d -> route=%d (%s) step=%d "
+                                        "top1=%.4f top2=%.4f margin=%.4f ood_dist=%.4f abstained=%d\n",
+                                        (int)sl, (int)rt, rname, b->step, tr[1], tr[2], tr[3], tr[4],
+                                        (int)tr[5]);
+                            } else {
+                                fprintf(stderr, "[CAST] latched slot=%d -> route=%d (%s) step=%d\n",
+                                        (int)sl, (int)rt, rname, b->step);
+                            }
+                            fflush(stderr);
+                        }
                     }
                 }
             }
@@ -2305,6 +2321,129 @@ int Engine::collect_scored_rows() {
         }
     }
     score_rows_.clear();
+    return RAD_OK;
+}
+
+/* Stage-2 Zero-KV `</think>` sampler logit-bias exit (ported from PR #762/#772):
+ * computes per-row boosts from strictly committed tokens while ranks are parked.
+ * Disabled by default -> immediate return with zero overhead. */
+void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
+    think_exit_rows_.clear();
+    if (!cvec_.has_think_exit() || so.n_rows <= 0) return;
+
+    auto prompt_closed = [](const Request* r) -> bool {
+        if (!r || !r->sp.reasoning.known() || r->sp.reasoning.starts_open) return false;
+        const int32_t close_tok = r->sp.reasoning.close;
+        const size_t n = r->prompt.size();
+        const size_t start = n > 6 ? n - 6 : 0;
+        for (size_t pi = start; pi < n; ++pi)
+            if (r->prompt[pi] == close_tok) return true;
+        return false;
+    };
+
+    for (size_t i = 0; i < plan.e.size(); ++i) {
+        const StepEntry& e = plan.e[i];
+        if (!e.produces_token || i >= so.first_row.size() || so.first_row[i] < 0) continue;
+        const Request* r = e.req;
+        if (!r || !r->sp.use_control_vector || !r->sp.reasoning.known() || prompt_closed(r)) continue;
+
+        const CastThinkExitConfig& cfg = cvec_.think_exit_for_effort(r->reasoning_effort);
+        if (!cfg.enabled) continue;
+
+        const int32_t close_tok = (cfg.think_close_token >= 0)
+                                      ? cfg.think_close_token
+                                      : (r->sp.reasoning.close >= 0 ? r->sp.reasoning.close
+                                                                    : think_exit_default_tok_);
+        if (close_tok < 0 || close_tok >= meta_.n_vocab) continue;
+
+        ReasoningCount base_rc;
+        base_rc.start(r->sp.reasoning);
+        for (size_t oi = 0; oi < r->output.size(); ++oi) {
+            base_rc.push(r->sp.reasoning, r->output[oi]);
+            if (base_rc.st == ReasoningCount::Done) break;
+        }
+        if (base_rc.st == ReasoningCount::Done) continue;
+
+        const int n_pos = 1 + std::max<int>(0, e.n_spec);
+        for (int k = 0; k < n_pos; ++k) {
+            ReasoningCount cur = base_rc;
+            int64_t draft_depth = 0;
+            if (k > 0 && e.draft && e.n_draft > 0) {
+                if (plan.spec_is_tree && e.draft_parent) {
+                    int32_t chain[64];
+                    int clen = 0;
+                    int node = k;
+                    while (node > 0 && node <= e.n_draft && clen < 64) {
+                        chain[clen++] = e.draft[node - 1];
+                        node = e.draft_parent[node - 1];
+                    }
+                    draft_depth = clen;
+                    for (int ci = clen - 1; ci >= 0 && cur.st != ReasoningCount::Done; --ci)
+                        cur.push(r->sp.reasoning, chain[ci]);
+                } else {
+                    const int lim = std::min(k, (int) e.n_draft);
+                    draft_depth = lim;
+                    for (int di = 0; di < lim && cur.st != ReasoningCount::Done; ++di)
+                        cur.push(r->sp.reasoning, e.draft[di]);
+                }
+            }
+            const bool in_think = (cur.st == ReasoningCount::Think) ||
+                                  (cur.st == ReasoningCount::Lead && r->output.empty() && k == 0 &&
+                                   r->sp.reasoning.starts_open);
+            if (!in_think) continue;
+            const int64_t t_think = (cur.st == ReasoningCount::Think) ? cur.body : 0;
+            const int64_t t_gen   = (int64_t) r->output.size() + draft_depth;
+            const float boost = cast_think_exit_boost(cfg, true, t_think, 0.0f, 1.0f,
+                                                      t_gen, (int64_t) r->max_tokens);
+            if (boost > 0.0f)
+                think_exit_rows_.push_back(ThinkExitRow{ so.first_row[i] + k, close_tok, boost });
+        }
+    }
+}
+
+int Engine::issue_think_exit_rows(Rank& r) {
+    if (think_exit_rows_.empty()) return RAD_OK;
+    const SamplerConfig& scfg = r.sampler.config();
+    const int64_t width = scfg.n_vocab_local;
+    const int64_t voff  = scfg.vocab_off;
+    char* const logits  = static_cast<char*>(r.ctx.buf_ptr(r.program.logits_buf));
+    if (!logits || width <= 0) return RAD_E_STATE;
+
+    std::vector<size_t> active;
+    active.reserve(think_exit_rows_.size());
+    for (size_t i = 0; i < think_exit_rows_.size(); ++i) {
+        const int64_t tok = think_exit_rows_[i].tok;
+        if (tok >= voff && tok < voff + width && think_exit_rows_[i].boost > 0.0f)
+            active.push_back(i);
+    }
+    if (active.empty()) return RAD_OK;
+
+    const RadStream st = r.ctx.stream();
+    std::vector<float> vals(active.size(), 0.0f);
+    for (size_t j = 0; j < active.size(); ++j) {
+        const ThinkExitRow& tr = think_exit_rows_[active[j]];
+        const int64_t elem = (int64_t) tr.row * width + ((int64_t) tr.tok - voff);
+        RAD_TRY(rad_memcpy_async(&vals[j], logits + elem * (int64_t) sizeof(float),
+                                 sizeof(float), st));
+    }
+    RAD_TRY(rad_stream_sync(st));
+
+    static const bool trace = []() {
+        const char* e = std::getenv("RADIANCE_CAST_TRACE");
+        return e && *e && std::strcmp(e, "0") != 0;
+    }();
+    for (size_t j = 0; j < active.size(); ++j) {
+        const ThinkExitRow& tr = think_exit_rows_[active[j]];
+        float v = vals[j];
+        if (!cast_think_exit_apply_logit(&v, 1, 0, 0, tr.boost)) continue;
+        vals[j] = v;
+        const int64_t elem = (int64_t) tr.row * width + ((int64_t) tr.tok - voff);
+        RAD_TRY(rad_memcpy_async(logits + elem * (int64_t) sizeof(float), &vals[j],
+                                 sizeof(float), st));
+        if (trace)
+            RAD_INFO("cast trace: think_exit row=%d tok=%d boost=%.3f logit=%.3f",
+                     tr.row, tr.tok, (double) tr.boost, (double) v);
+    }
     return RAD_OK;
 }
 
@@ -3242,8 +3381,11 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         img_gen_ = d.get();
         gen_ = std::move(d);
         RAD_TRY(rad_dev_set(ranks_[0]->device));
-    } else
-    RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
+    } else {
+        Config sched_cfg = cfg_;
+        sched_cfg.max_seqs = cfg_.effective_slot_seqs();
+        RAD_TRY(sched_.init(ranks_[0]->program, sched_cfg, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
+    }
     /* The smallest step the prefill stager overlaps. A chunk held back for other work
      * (--busy-prefill-chunk) stays at or above it; below it every routed layer reads its pooled
      * experts synchronously, which costs far more than sharing the step saves. The maximum over
@@ -3286,7 +3428,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     stopping_.store(false, std::memory_order_release);
     step_status_.store(RAD_OK, std::memory_order_release);
     loop_status_.store(RAD_OK, std::memory_order_release);
-    done_.reserve((size_t)cfg_.max_seqs);
+    done_.reserve((size_t)cfg_.effective_slot_seqs());
 
     ranks_[0]->prefix.set_lrfu_half_life((double)cfg_.prefix_cache_lrfu_half_life_s);
     RAD_TRY(pcache_open());
@@ -4002,7 +4144,9 @@ int Engine::run_server() {
     o.api_key  = cfg_.api_key;
     o.local_hosts = cfg_.allow_hosts;
     o.trusted_proxies = cfg_.trusted_proxies;
-    o.max_seqs = cfg_.max_seqs;
+    o.max_seqs = cfg_.effective_slot_seqs();
+    o.max_ttc_seqs = cfg_.effective_max_ttc_seqs();
+    o.ttc = cfg_.ttc;
     /* `n` fans one request out over the batch, so the default scales with --max-num-seqs; the
      * floor of 8 keeps a small batch from refusing what it would queue. */
     o.max_n    = cfg_.max_n > 0 ? (int)cfg_.max_n : (int)std::max<int64_t>(o.max_n, cfg_.max_seqs);

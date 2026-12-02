@@ -5584,6 +5584,7 @@ TEST(every_request_key_is_served_refused_or_ignored_as_its_list_says) {
         /* Accepted by every text endpoint; the refusal on a deployment with no vector happens at
          * submission, not parsing, so a parse test sees 200 here. */
         { "control_vector", { true, none } },
+        { "ttc", { json::parse(R"({"n": 1})"), none } },
     };
     /* logprobs is spelled per endpoint: true on chat, a count on completions. */
     auto value_for = [&](const std::string& key, const std::string& ep) -> Valid {

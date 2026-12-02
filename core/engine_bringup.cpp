@@ -1165,7 +1165,7 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.slot_base  = slot_base_;
     bc.world_size = cfg_.tp;
     bc.max_tok    = max_tok;
-    bc.max_seqs   = cfg_.max_seqs;
+    bc.max_seqs   = cfg_.effective_slot_seqs();
     bc.max_ctx    = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
     bc.max_spec   = cfg_.n_spec;
     bc.draft_tree = draft_tree_ ? 1 : 0;
@@ -1688,6 +1688,16 @@ int Engine::declare() {
                                                                  : "project";
         cvec_set_cast_mode(cvec_.is_cast() || cvec_.has_token_gates(),
                            cvec_.cast_think_after, cvec_.is_cast());
+        if (cvec_.has_think_exit()) {
+            think_exit_default_tok_ = cvec_.cast_think_exit.think_close_token;
+            if (think_exit_default_tok_ < 0 && vocab_)
+                think_exit_default_tok_ = vocab_->find("</think>");
+            RAD_INFO("control vectors: think_exit enabled (close_tok=%d, min_think=%d, max_think=%d, reserve_out=%d, effort_overrides=%zu)",
+                     think_exit_default_tok_, cvec_.cast_think_exit.min_think_tokens,
+                     cvec_.cast_think_exit.max_think_tokens,
+                     cvec_.cast_think_exit.reserve_output_tokens,
+                     cvec_.cast_think_exit_by_effort.size());
+        }
         const std::string tgate_note =
             cvec_.has_token_gates()
                 ? (", token_gates=" + std::to_string(cvec_.tgate_n_gates) +
@@ -1959,7 +1969,7 @@ void Engine::probe_arena_levels() {
         return;
     }
     int64_t lo = 1;
-    const int64_t rows_min = cfg_.max_seqs * (1 + std::max(cfg_.n_spec, 0));
+    const int64_t rows_min = cfg_.effective_slot_seqs() * (1 + std::max(cfg_.n_spec, 0));
     while (lo < rows_min) lo <<= 1;
     lo = std::max<int64_t>(lo, 256);
     std::vector<int64_t> want;

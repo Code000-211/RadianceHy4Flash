@@ -202,6 +202,9 @@ struct PackageJson {
     int64_t                         cast_ood_whiten_mode = 0;
     bool                            has_ood_whiten_mode  = false;
     float                           cast_ood_max_dist    = 0.0f;
+    /* Stage-2 Zero-KV </think> sampler logit-bias exit (optional). */
+    CastThinkExitConfig                        cast_think_exit;
+    std::map<std::string, CastThinkExitConfig> cast_think_exit_by_effort;
     /* CAST v2 Variant A per-token soft-ramp gate metadata (optional). */
     bool                       has_token_gates   = false;
     bool                       has_tgate_gate_layer = false;
@@ -540,6 +543,48 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
                 if (const auto rn = cj->find("route_names"); rn != cj->end() && rn->is_array()) {
                     for (const auto& nm : *rn)
                         if (nm.is_string()) out->cast_route_names.push_back(nm.get<std::string>());
+                }
+                auto parse_think_exit_obj = [&](const Json& te, const std::string& pfx,
+                                                CastThinkExitConfig* cfg) -> int {
+                    if (!te.is_object()) {
+                        *why = "control vector " + path + ": " + pfx + " must be a JSON object";
+                        return RAD_E_INVAL;
+                    }
+                    if (const auto f = te.find("enabled"); f != te.end() && f->is_boolean())
+                        cfg->enabled = f->get<bool>();
+                    auto read_i = [&](const char* k1, const char* k2, int32_t* dst) {
+                        auto f = te.find(k1);
+                        if (f == te.end() && k2) f = te.find(k2);
+                        if (f != te.end() && f->is_number_integer()) *dst = (int32_t) f->get<int64_t>();
+                    };
+                    auto read_f = [&](const char* k1, const char* k2, float* dst) {
+                        auto f = te.find(k1);
+                        if (f == te.end() && k2) f = te.find(k2);
+                        if (f != te.end() && f->is_number()) *dst = (float) f->get<double>();
+                    };
+                    read_i("think_close_token", "think_close_token_id", &cfg->think_close_token);
+                    read_i("min_think_tokens", nullptr, &cfg->min_think_tokens);
+                    read_i("pid_gate_index", nullptr, &cfg->pid_gate_index);
+                    read_f("pid_threshold", "pid_u_threshold", &cfg->pid_threshold);
+                    read_f("pid_full", nullptr, &cfg->pid_full);
+                    read_i("max_think_tokens", "soft_think_budget", &cfg->max_think_tokens);
+                    read_i("reserve_output_tokens", nullptr, &cfg->reserve_output_tokens);
+                    read_i("ramp_tokens", nullptr, &cfg->ramp_tokens);
+                    read_f("bias_start", "base_boost", &cfg->bias_start);
+                    read_f("bias_max", "max_boost", &cfg->bias_max);
+                    cfg->sanitize();
+                    return RAD_OK;
+                };
+                if (const auto te = cj->find("think_exit"); te != cj->end())
+                    RAD_TRY(parse_think_exit_obj(*te, "cast.think_exit", &out->cast_think_exit));
+                if (const auto tebe = cj->find("think_exit_by_effort"); tebe != cj->end() && tebe->is_object()) {
+                    for (auto it = tebe->begin(); it != tebe->end(); ++it) {
+                        std::string ek = it.key();
+                        for (char& c : ek) c = (char) std::tolower((unsigned char) c);
+                        CastThinkExitConfig ec = out->cast_think_exit;
+                        RAD_TRY(parse_think_exit_obj(it.value(), "cast.think_exit_by_effort." + ek, &ec));
+                        out->cast_think_exit_by_effort[ek] = ec;
+                    }
                 }
                 if (const auto orank = cj->find("ood_rank"); orank != cj->end()) {
                     if (!orank->is_number_integer() || orank->get<int64_t>() < 0) {
@@ -921,6 +966,8 @@ int control_vector_load(const std::string& path, const std::string& arch, int64_
             out->cast_think_after  = pj.cast_think_after;
             out->cast_min_margin   = pj.cast_min_margin;
             out->cast_route_names  = pj.cast_route_names;
+            out->cast_think_exit           = pj.cast_think_exit;
+            out->cast_think_exit_by_effort = pj.cast_think_exit_by_effort;
 
             /* CAST v3 expert injection geometry (optional; empty = all additive v1/v2). */
             if (!pj.cast_expert_mode.empty()) {

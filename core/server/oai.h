@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -71,6 +72,15 @@ struct PromptInput {
     std::string          text;    /* the rendered prompt; needed for `echo` and for the logs */
     /* The media parts, processed and placed; null for a text prompt (Request::media). */
     std::shared_ptr<mm::PromptMedia> media;
+};
+
+/* Per-request native C++ TTC overrides (JSON `"ttc"` and/or `X-TTC-*` HTTP headers). */
+struct TtcRequestOptions {
+    std::optional<int>     n;
+    std::optional<TtcMode> mode;
+    std::optional<bool>    elastic;
+    std::optional<bool>    early_cancel;
+    bool                   internal = false; /* recursion guard for internal judge completions */
 };
 
 struct OaiRequest {
@@ -175,6 +185,13 @@ struct OaiRequest {
      * sizes it states (Unlimited-OCR's gundam and base modes). 0 keeps the processor's choice
      * (mm::ImageMode::Default). */
     int32_t image_mode = 0, image_base_size = 0, image_size = 0;
+
+    /* Effective reasoning effort (e.g. "low", "medium", "high", "xhigh") after mapping/defaults,
+     * used for per-effort Stage-2 Zero-KV `think_exit_by_effort` and `ttc-effort-n`. */
+    std::string       reasoning_effort;
+    /* Bounded verbatim text of the last user message, for native TTC classification & judging. */
+    std::string       ttc_user_prompt;
+    TtcRequestOptions ttc;
 
     int  n_choices() const { return (int)prompts.size() * n; }
 };
