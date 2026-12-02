@@ -43,6 +43,9 @@ typedef struct Exl3iMoe {
     int32_t   max_units; /* grid.y */
     int32_t   rot;       /* the op rotates its input (0: down with h_rot = 1, xr is h itself) */
     int32_t   chain;     /* 1: emit r4dchain* kernels (rows.c rad_kernel_chain) */
+    const void* w2;      /* optional W2 control block (const RadW2Layer*), null when W2 off */
+    int32_t   w2_tail;   /* 1: tail pass (misses only + ring relocation), 0: resident first pass */
+    int32_t   w2_pad;
 } Exl3iMoe;
 
 /* The launch (mad, the one codebook; exl3i_moe_mad.hip): the units kernel, the prep kernel (prefill form), the GEMM.

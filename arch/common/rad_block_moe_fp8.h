@@ -553,9 +553,11 @@ struct MoeFP8 {
     char        xi_rate[2][16] = { "", "" };
     const char* xi_cb[2] = { nullptr, nullptr };
     std::vector<rad_weight> xi_gu[4], xi_dn[3];
+    std::vector<rad_weight> xi_gu_by_e;   /* natural expert-order view of xi_gu[0] for rad_expert_w2 */
     rad_buf     b_xih = 0;      /* gate_up's f16 h (rotated for down, h_rot 1), [rows * top_k, n_ff_exp] */
     int declare_exl3i(RadBuilder* b, Names& nm, int l);
-    void issue_exl3i(RadCtx* c_, rad_op op_h, int op, int64_t rows, RadOperand in, RadOperand out) const;
+    void issue_exl3i(RadCtx* c_, rad_op op_h, int op, int64_t rows, RadOperand in, RadOperand out,
+                     int tail = 0, RadOperand w2o = RAD_NONE) const;
     /* bf16 and EXL3-V3 experts both read the bf16 activation, whole on their rank. */
     bool act_bf16() const { return c.expert_bf16 || c.expert_exl3i; }
 
@@ -1961,6 +1963,7 @@ inline int MoeFP8::declare_exl3i(RadBuilder* b, Names& nm, int l) {
             std::vector<rad_weight>& run = proj == 0 ? xi_gu[p] : xi_dn[p];
             run.clear();
             run.reserve((size_t)ne);
+            if (proj == 0 && p == 0) xi_gu_by_e.assign((size_t)ne, 0);
             for (int q = 0; q < 2; ++q)
                 for (int64_t e = q; e < ne; e += 2) {
                     const long long ge = (long long)(c.expert_base + e);
@@ -1971,6 +1974,7 @@ inline int MoeFP8::declare_exl3i(RadBuilder* b, Names& nm, int l) {
                                   RAD_ACCESS_CONDITIONAL, RAD_SHARD_NONE, grp_expert_slot(l, (int)e, proj));
                     if (!h) return RAD_E_INVAL;
                     run.push_back(h);
+                    if (proj == 0 && p == 0) xi_gu_by_e[(size_t)e] = h;
                 }
         }
     }
@@ -2054,7 +2058,7 @@ inline int MoeFP8::declare_exl3i(RadBuilder* b, Names& nm, int l) {
 
 /* One EXL3-V3 op over this rank's tables, each operand where exl3i_moe_positions() puts it. */
 inline void MoeFP8::issue_exl3i(RadCtx* c_, rad_op op_h, int op, int64_t rows, RadOperand in,
-                                RadOperand out) const {
+                                RadOperand out, int tail, RadOperand w2o) const {
     const Exl3iMoePos& at = *exl3i_moe_positions(op);
     static const int slot_gu[5]  = { EXL3I_MP_RECORD, EXL3I_MP_SUH, EXL3I_MP_SUH1, EXL3I_MP_SVH, EXL3I_MP_DN_SUH };
     static const int slot_up[4]  = { EXL3I_MP_RECORD, EXL3I_MP_SUH, EXL3I_MP_SVH, EXL3I_MP_DN_SUH };
@@ -2084,7 +2088,15 @@ inline void MoeFP8::issue_exl3i(RadCtx* c_, rad_op op_h, int op, int64_t rows, R
                        : (gate_up || is_up) ? (t < n_tabs - 1 ? xi_gu[t] : xi_dn[1]) : xi_dn[t];
             opd[at.plane[q][slots[t]]] = RAD_WTAB(run[(size_t)(q * half)], half);
         }
-    rad_issue(c_, op_h, opd, at.n_opd, rows);
+    int n_opd = at.y + 1;
+    if (tail == 1 && at.w2 >= 0) {
+        opd[at.w2] = w2o;
+        n_opd = at.w2 + 1;
+    } else if (tail == 2 && at.w2_tail >= 0) {
+        opd[at.w2_tail] = w2o;
+        n_opd = at.w2_tail + 1;
+    }
+    rad_issue(c_, op_h, opd, n_opd, rows);
 }
 
 /* The shared arm's first stage: its one-column gate and its gate_up over the normed input. Its
@@ -2157,9 +2169,11 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
     /* W2: the layer's control block where this pass takes the form (the router's fused launch
      * plans in it, the quantised GEMMs read it), else null. Only inside the routed GEMMs' decode
      * band (rad_w2_in_band): above it they run every expert on both launches (issue #324). */
-    void* const w2p = w2_pass && sfused && r0 == 0 && rows == T && !act_bf16() && !w_gu.empty() &&
+    const rad_weight* const w2_first = c.expert_exl3i ? xi_gu_by_e.data() : w_gu.data();
+    const bool w2_ok = c.expert_exl3i ? !xi_gu_by_e.empty() : (!act_bf16() && !w_gu.empty());
+    void* const w2p = w2_pass && sfused && r0 == 0 && rows == T && w2_ok &&
                               rad_w2_in_band(rows * k, n_reg)
-                          ? rad_expert_w2(c_, layer, w_gu.data(), n_reg, rows) : nullptr;
+                          ? rad_expert_w2(c_, layer, w2_first, n_reg, rows) : nullptr;
     const RadOperand w2o = w2p ? praw(w2p, RAD_U8, (int64_t)sizeof(RadW2Layer)) : RAD_NONE;
     if (sfused && w2p) {
         glm_router.project(c_, r0, rows, r0);
@@ -2296,7 +2310,7 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
     const auto issue_gu = [&](int tail) {
         if (c.expert_exl3i)
             issue_exl3i(c_, op_gu, c.ungated ? EXL3I_MOE_UP : EXL3I_MOE_GATE_UP, rows,
-                        brow_slice(w.h.x, r0, rows, g.n_embd), brows(b_xih, rows * k));
+                        brow_slice(w.h.x, r0, rows, g.n_embd), brows(b_xih, rows * k), tail, w2o);
         else if (c.expert_bf16)
             RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                         RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
@@ -2351,7 +2365,8 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
     /* The routed down GEMM, as issue_gu. */
     const auto issue_dn = [&](int tail) {
         if (c.expert_exl3i)
-            issue_exl3i(c_, op_dn, EXL3I_MOE_DOWN, rows, brows(b_xih, rows * k), brows(w.edn, rows * k));
+            issue_exl3i(c_, op_dn, EXL3I_MOE_DOWN, rows, brows(b_xih, rows * k), brows(w.edn, rows * k),
+                        tail, w2o);
         else if (c.expert_bf16)
             RAD_ISSUE_N(c_, op_dn, rows, brows(w.eff.x, rows * k), RAD_WTAB(w_dn[0], ne),
                         brows(w.sorted, rows * k), brows(w.eoff, ne + 1), brows(w.edn, rows * k));
@@ -2382,12 +2397,12 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
     issue_dn(w2p ? 1 : 0);
     if (w2p) {
         /* W2's tail: the misses' gate_up, the quantiser over the pass again (it rewrites the
-         * resident rows' codes with the same bytes) and the misses' down, behind the resident
-         * experts' down (the `w2` operand orders them) so the copies had the link and the window
-         * to themselves. */
+         * resident rows' codes with the same bytes; EXL3-V3 fuses activation inside gate_up) and
+         * the misses' down, behind the resident experts' down (the `w2` operand orders them) so
+         * the copies had the link and the window to themselves. */
         rad_expert_w2_tail(c_);
         issue_gu(2);
-        gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
+        if (!c.expert_exl3i) gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
         issue_dn(2);
     }
     /* This layer's streamed experts are consumed; the next layer's copies may start. */

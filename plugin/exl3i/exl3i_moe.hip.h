@@ -37,6 +37,56 @@
 #include "exl3i_rate.hip.h"
 #include "exl3i_moe_dev.h"
 #include "exl3i_chain.hip.h"
+#include "rad_w2.h"
+
+static __device__ __forceinline__ uint32_t exl3i_w2_sys_load(const uint32_t* p) {
+  return __hip_atomic_load(const_cast<uint32_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+static __device__ __forceinline__ void exl3i_w2_reloc(const RadW2Layer* L, int e, Planes& w, float* lds,
+                                                      bool count_stats, bool first_cb) {
+  if (!L || e < 0 || e >= RAD_W2_MAX_EXPERT) return;
+  const uint32_t m = (uint32_t)L->mask[e];
+  if (m < RAD_W2_COPY0) return;
+  const uint32_t j = m - RAD_W2_COPY0;
+  if (j >= RAD_W2_MAX_COPY) return;
+  const uint64_t base = L->copy[j].base, dst = L->copy[j].dst, bytes = L->copy[j].bytes;
+  const uint32_t seq = L->seq;
+  if (!bytes || !seq) return;
+  const auto in_slot = [&](const void* ptr) -> bool {
+    const uint64_t u = (uint64_t)ptr;
+    return ptr != nullptr && u >= base && (u - base) < bytes;
+  };
+  if (!in_slot(w.codes) && !in_slot(w.suh) && !in_slot(w.suh1) && !in_slot(w.svh) && !in_slot(w.dn_suh)) {
+    if (count_stats && first_cb && threadIdx.x == 0 && L->stats) atomicAdd(&L->stats->late, 1u);
+    return;
+  }
+  uint32_t* s_done = (uint32_t*)lds;
+  if (threadIdx.x == 0) s_done[0] = exl3i_w2_sys_load(L->done);
+  lds_barrier();
+  const uint32_t d = __builtin_amdgcn_readfirstlane(s_done[0]);
+  lds_barrier();
+  const bool landed = ((d >> RAD_W2_DONE_BITS) == (seq & (0xffffffffu >> RAD_W2_DONE_BITS))) &&
+                      ((d & ((1u << RAD_W2_DONE_BITS) - 1u)) > j);
+  if (!landed) {
+    if (count_stats && first_cb && threadIdx.x == 0 && L->stats) atomicAdd(&L->stats->late, 1u);
+    return;
+  }
+  const auto reloc = [&](const void* ptr) -> const void* {
+    const uint64_t u = (uint64_t)ptr;
+    return (ptr != nullptr && u >= base && (u - base) < bytes) ? (const void*)(dst + (u - base)) : ptr;
+  };
+  w.codes  = (const unsigned*)reloc(w.codes);
+  w.suh    = (const _Float16*)reloc(w.suh);
+  w.suh1   = (const _Float16*)reloc(w.suh1);
+  w.svh    = (const _Float16*)reloc(w.svh);
+  w.dn_suh = (const _Float16*)reloc(w.dn_suh);
+  if (count_stats && first_cb && threadIdx.x == 0 && L->stats) {
+    atomicAdd(&L->stats->landed, 1u);
+    const uint32_t nc = L->n_copy;
+    if (nc <= RAD_W2_MAX_COPY) atomicAdd(&L->stats->landed_n[nc], 1u);
+  }
+}
 
 #ifndef EXL3I_MOE_NPW     // column tiles a wave: gate_up 16 waves a workgroup (two matrices), down 4
 #define EXL3I_MOE_NPW 2
@@ -56,13 +106,17 @@ __global__ void __launch_bounds__(256) exl3i_moe_units_kernel(Exl3iMoe q) {
   const Exl3r4dGemm& p = q.q.g;
   const int tid = (int)threadIdx.x;
   const int ne = p.n_expert, rw = q.rw;
+  const RadW2Layer* w2L = (const RadW2Layer*)q.w2;
+  const bool w2_tail = w2L != nullptr && q.w2_tail != 0;
   if (blockIdx.x > 0) {
-    const int row = ((int)blockIdx.x - 1) * 8 + tid / WAVE32, l = tid % WAVE32;
-    if (row < p.T) {
-      const int o0 = p.off[0], o1 = p.off[ne];
-      if (row < o0 || row >= o1) {
-        unsigned short* yr = (unsigned short*)p.y + (size_t)row * p.y_pitch;
-        for (int c = 0; c < p.y_cols; c += 128) *(v2u*)(yr + c + 4 * l) = (v2u)(0u);
+    if (!w2_tail) {
+      const int row = ((int)blockIdx.x - 1) * 8 + tid / WAVE32, l = tid % WAVE32;
+      if (row < p.T) {
+        const int o0 = p.off[0], o1 = p.off[ne];
+        if (row < o0 || row >= o1) {
+          unsigned short* yr = (unsigned short*)p.y + (size_t)row * p.y_pitch;
+          for (int c = 0; c < p.y_cols; c += 128) *(v2u*)(yr + c + 4 * l) = (v2u)(0u);
+        }
       }
     }
   } else {
@@ -72,7 +126,8 @@ __global__ void __launch_bounds__(256) exl3i_moe_units_kernel(Exl3iMoe q) {
       const int e = tid * C + i;
       if (e < ne) {
         const int len = p.off[e + 1] - p.off[e];
-        if (len > 0) sum += (len + rw - 1) / rw;
+        if (len > 0 && (!w2_tail || (e < RAD_W2_MAX_EXPERT && w2L->mask[e] != RAD_W2_RESIDENT)))
+          sum += (len + rw - 1) / rw;
       }
     }
     const int lane = tid % WAVE32;
@@ -94,6 +149,7 @@ __global__ void __launch_bounds__(256) exl3i_moe_units_kernel(Exl3iMoe q) {
     for (int i = 0; i < C; i++) {
       const int e = tid * C + i;
       if (e >= ne) break;
+      if (w2_tail && !(e < RAD_W2_MAX_EXPERT && w2L->mask[e] != RAD_W2_RESIDENT)) continue;
       const int o = p.off[e], o1 = p.off[e + 1];
       for (int r = o; r < o1; r += rw) {
         if (base >= q.max_units) break;   // a malformed offset table: never past the scratch
@@ -157,10 +213,17 @@ __global__ void __launch_bounds__(256) exl3i_moe_prep_kernel(Exl3iMoe q) {
     const int* un = q.units + EXL3I_MOE_UNIT_HEAD + 4 * u;
     const int e = __builtin_amdgcn_readfirstlane(un[0]), rc = __builtin_amdgcn_readfirstlane(un[1]);
     const int r1 = __builtin_amdgcn_readfirstlane(un[2]);
-    const Planes w = planes_of(p, e);
-    const int lane = (int)threadIdx.x % WAVE32;
-    const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
-    moe_rotate<MATS, TOK_X>(p, w, rc, r1 - rc, wave, 256 / WAVE32, lane);
+    const RadW2Layer* w2L = (const RadW2Layer*)q.w2;
+    const bool skip = w2L != nullptr && q.w2_tail == 0 && e >= 0 && e < RAD_W2_MAX_EXPERT &&
+                      w2L->mask[e] != RAD_W2_RESIDENT;
+    if (!skip) {
+      Planes w = planes_of(p, e);
+      __shared__ float s_w2[4];
+      if (w2L != nullptr && q.w2_tail != 0) exl3i_w2_reloc(w2L, e, w, s_w2, false, false);
+      const int lane = (int)threadIdx.x % WAVE32;
+      const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
+      moe_rotate<MATS, TOK_X>(p, w, rc, r1 - rc, wave, 256 / WAVE32, lane);
+    }
   }
   if constexpr (CH::on) r4d_chain_done();
 }
@@ -318,6 +381,8 @@ static __device__ __forceinline__ bool moe_find_unit(const Exl3iMoe& q, int u, f
   if (tid == 0) s_found[0] = 0;
 
   int base = 0;
+  const RadW2Layer* w2L = (const RadW2Layer*)q.w2;
+  const bool w2_tail = w2L != nullptr && q.w2_tail != 0;
   for (int b = 0; b < ne; b += BDIM) {
     const int e = b + tid;
     int o0 = 0, o1 = 0, sum = 0;
@@ -325,7 +390,8 @@ static __device__ __forceinline__ bool moe_find_unit(const Exl3iMoe& q, int u, f
       o0 = p.off[e];
       o1 = p.off[e + 1];
       const int len = o1 - o0;
-      if (len > 0) sum = (len + RW - 1) / RW;
+      if (len > 0 && (!w2_tail || (e < RAD_W2_MAX_EXPERT && w2L->mask[e] != RAD_W2_RESIDENT)))
+        sum = (len + RW - 1) / RW;
     }
     int inc = sum;
 #pragma unroll
@@ -414,12 +480,20 @@ exl3i_moe_gemm_kernel(Exl3iMoe q) {
       r1 = __builtin_amdgcn_readfirstlane(un[2]);
     }
   }
+  const RadW2Layer* w2L = (const RadW2Layer*)q.w2;
   if (active) {
-    const Planes w = planes_of(p, e);
-    moe_pass<R, NPW, MATS, MT, ROT, TOK_X, RELU2>(p, w, (int)blockIdx.x, rc, r1, lds, q.q.m);
+    const bool skip = w2L != nullptr && q.w2_tail == 0 && e >= 0 && e < RAD_W2_MAX_EXPERT &&
+                      w2L->mask[e] != RAD_W2_RESIDENT;
+    if (!skip) {
+      Planes w = planes_of(p, e);
+      if (w2L != nullptr && q.w2_tail != 0)
+        exl3i_w2_reloc(w2L, e, w, lds, (MATS == 2 || RELU2), (int)blockIdx.x == 0);
+      moe_pass<R, NPW, MATS, MT, ROT, TOK_X, RELU2>(p, w, (int)blockIdx.x, rc, r1, lds, q.q.m);
+    }
   } else if constexpr (MT == 1) {
-    moe_zero_unowned<WV, (MATS == 2 || RELU2) ? kStH : kStY>(
-        p, u, nu, (int)gridDim.y - nu, (int)blockIdx.x, (int)threadIdx.x);
+    if (q.w2_tail == 0)
+      moe_zero_unowned<WV, (MATS == 2 || RELU2) ? kStH : kStY>(
+          p, u, nu, (int)gridDim.y - nu, (int)blockIdx.x, (int)threadIdx.x);
   }
   if constexpr (CH::on) r4d_chain_done();
 }

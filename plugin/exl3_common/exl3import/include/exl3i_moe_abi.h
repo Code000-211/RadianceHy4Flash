@@ -103,12 +103,15 @@ enum {
 /* operand positions */
 enum { EXL3I_GU_A = 0, EXL3I_GU_RECORD = 1, EXL3I_GU_SUH = 2, EXL3I_GU_SUH1 = 3, EXL3I_GU_SVH = 4, EXL3I_GU_DN_SUH = 5,
        EXL3I_GU_SORTED = 6, EXL3I_GU_OFFSET = 7, EXL3I_GU_RECORD_ODD = 8, EXL3I_GU_SUH_ODD = 9, EXL3I_GU_SUH1_ODD = 10,
-       EXL3I_GU_SVH_ODD = 11, EXL3I_GU_DN_SUH_ODD = 12, EXL3I_GU_H = 13, EXL3I_GU_N_OPD = 14 };
+       EXL3I_GU_SVH_ODD = 11, EXL3I_GU_DN_SUH_ODD = 12, EXL3I_GU_H = 13, EXL3I_GU_W2 = 14, EXL3I_GU_W2_TAIL = 15,
+       EXL3I_GU_N_OPD = 16 };
 enum { EXL3I_DN_H = 0, EXL3I_DN_RECORD = 1, EXL3I_DN_SUH = 2, EXL3I_DN_SVH = 3, EXL3I_DN_SORTED = 4, EXL3I_DN_OFFSET = 5,
-       EXL3I_DN_RECORD_ODD = 6, EXL3I_DN_SUH_ODD = 7, EXL3I_DN_SVH_ODD = 8, EXL3I_DN_Y = 9, EXL3I_DN_N_OPD = 10 };
+       EXL3I_DN_RECORD_ODD = 6, EXL3I_DN_SUH_ODD = 7, EXL3I_DN_SVH_ODD = 8, EXL3I_DN_Y = 9, EXL3I_DN_W2 = 10,
+       EXL3I_DN_W2_TAIL = 11, EXL3I_DN_N_OPD = 12 };
 enum { EXL3I_UP_A = 0, EXL3I_UP_RECORD = 1, EXL3I_UP_SUH = 2, EXL3I_UP_SVH = 3, EXL3I_UP_DN_SUH = 4,
        EXL3I_UP_SORTED = 5, EXL3I_UP_OFFSET = 6, EXL3I_UP_RECORD_ODD = 7, EXL3I_UP_SUH_ODD = 8,
-       EXL3I_UP_SVH_ODD = 9, EXL3I_UP_DN_SUH_ODD = 10, EXL3I_UP_H = 11, EXL3I_UP_N_OPD = 12 };
+       EXL3I_UP_SVH_ODD = 9, EXL3I_UP_DN_SUH_ODD = 10, EXL3I_UP_H = 11, EXL3I_UP_W2 = 12, EXL3I_UP_W2_TAIL = 13,
+       EXL3I_UP_N_OPD = 14 };
 enum { EXL3I_GUD_A = 0,
        EXL3I_GUD_GU_RECORD = 1, EXL3I_GUD_GU_SUH = 2, EXL3I_GUD_GU_SUH1 = 3, EXL3I_GUD_GU_SVH = 4,
        EXL3I_GUD_DN_RECORD = 5, EXL3I_GUD_DN_SUH = 6, EXL3I_GUD_DN_SVH = 7,
@@ -120,23 +123,28 @@ enum { EXL3I_GUD_A = 0,
 typedef struct Exl3iMoePos {
     int x, sorted, offset, y, n_opd;
     int plane[2][EXL3I_MP_N];   /* [class][plane] -> operand, -1 for a plane the op has not */
+    int w2, w2_tail;            /* optional W2 control block operands, -1 if unsupported */
 } Exl3iMoePos;
 
 static inline const Exl3iMoePos* exl3i_moe_positions(int op) {
     static const Exl3iMoePos gu = { EXL3I_GU_A, EXL3I_GU_SORTED, EXL3I_GU_OFFSET, EXL3I_GU_H, EXL3I_GU_N_OPD,
         { { EXL3I_GU_RECORD, EXL3I_GU_SUH, EXL3I_GU_SUH1, EXL3I_GU_SVH, EXL3I_GU_DN_SUH, -1, -1 },
-          { EXL3I_GU_RECORD_ODD, EXL3I_GU_SUH_ODD, EXL3I_GU_SUH1_ODD, EXL3I_GU_SVH_ODD, EXL3I_GU_DN_SUH_ODD, -1, -1 } } };
+          { EXL3I_GU_RECORD_ODD, EXL3I_GU_SUH_ODD, EXL3I_GU_SUH1_ODD, EXL3I_GU_SVH_ODD, EXL3I_GU_DN_SUH_ODD, -1, -1 } },
+        EXL3I_GU_W2, EXL3I_GU_W2_TAIL };
     static const Exl3iMoePos dn = { EXL3I_DN_H, EXL3I_DN_SORTED, EXL3I_DN_OFFSET, EXL3I_DN_Y, EXL3I_DN_N_OPD,
         { { EXL3I_DN_RECORD, EXL3I_DN_SUH, -1, EXL3I_DN_SVH, -1, -1, -1 },
-          { EXL3I_DN_RECORD_ODD, EXL3I_DN_SUH_ODD, -1, EXL3I_DN_SVH_ODD, -1, -1, -1 } } };
+          { EXL3I_DN_RECORD_ODD, EXL3I_DN_SUH_ODD, -1, EXL3I_DN_SVH_ODD, -1, -1, -1 } },
+        EXL3I_DN_W2, EXL3I_DN_W2_TAIL };
     static const Exl3iMoePos up = { EXL3I_UP_A, EXL3I_UP_SORTED, EXL3I_UP_OFFSET, EXL3I_UP_H, EXL3I_UP_N_OPD,
         { { EXL3I_UP_RECORD, EXL3I_UP_SUH, -1, EXL3I_UP_SVH, EXL3I_UP_DN_SUH, -1, -1 },
-          { EXL3I_UP_RECORD_ODD, EXL3I_UP_SUH_ODD, -1, EXL3I_UP_SVH_ODD, EXL3I_UP_DN_SUH_ODD, -1, -1 } } };
+          { EXL3I_UP_RECORD_ODD, EXL3I_UP_SUH_ODD, -1, EXL3I_UP_SVH_ODD, EXL3I_UP_DN_SUH_ODD, -1, -1 } },
+        EXL3I_UP_W2, EXL3I_UP_W2_TAIL };
     static const Exl3iMoePos gud = { EXL3I_GUD_A, EXL3I_GUD_SORTED, EXL3I_GUD_OFFSET, EXL3I_GUD_Y, EXL3I_GUD_N_OPD,
         { { EXL3I_GUD_GU_RECORD, EXL3I_GUD_GU_SUH, EXL3I_GUD_GU_SUH1, EXL3I_GUD_GU_SVH,
             EXL3I_GUD_DN_SUH, EXL3I_GUD_DN_RECORD, EXL3I_GUD_DN_SVH },
           { EXL3I_GUD_GU_RECORD_ODD, EXL3I_GUD_GU_SUH_ODD, EXL3I_GUD_GU_SUH1_ODD, EXL3I_GUD_GU_SVH_ODD,
-            EXL3I_GUD_DN_SUH_ODD, EXL3I_GUD_DN_RECORD_ODD, EXL3I_GUD_DN_SVH_ODD } } };
+            EXL3I_GUD_DN_SUH_ODD, EXL3I_GUD_DN_RECORD_ODD, EXL3I_GUD_DN_SVH_ODD } },
+        -1, -1 };
     return op == EXL3I_MOE_GATE_UP ? &gu : op == EXL3I_MOE_DOWN ? &dn : op == EXL3I_MOE_UP ? &up :
            op == EXL3I_MOE_GUD ? &gud : 0;
 }
@@ -239,8 +247,10 @@ static inline const RadOpSchema* exl3i_moe_schema_at(int i) {
         { "suh_odd",       RAD_OPD_WTAB, 1 },
         { "suh1_odd",      RAD_OPD_WTAB, 1 },
         { "svh_odd",       RAD_OPD_WTAB, 1 },
-        { "dn_suh_odd",    RAD_OPD_WTAB, 1 },
-        { "h",             RAD_OPD_OUT,  0 },
+        { "dn_suh_odd",    RAD_OPD_WTAB,  1 },
+        { "h",             RAD_OPD_OUT,   0 },
+        { "w2",            RAD_OPD_INOUT, 1 },
+        { "w2_tail",       RAD_OPD_INOUT, 1 },
     };
     static const RadOperandSpec dn_opd[EXL3I_DN_N_OPD] = {
         { "h",             RAD_OPD_IN,   0 },
@@ -252,7 +262,9 @@ static inline const RadOpSchema* exl3i_moe_schema_at(int i) {
         { "record_odd",    RAD_OPD_WTAB, 1 },
         { "suh_odd",       RAD_OPD_WTAB, 1 },
         { "svh_odd",       RAD_OPD_WTAB, 1 },
-        { "y",             RAD_OPD_OUT,  0 },
+        { "y",             RAD_OPD_OUT,   0 },
+        { "w2",            RAD_OPD_INOUT, 1 },
+        { "w2_tail",       RAD_OPD_INOUT, 1 },
     };
     static const RadOperandSpec up_opd[EXL3I_UP_N_OPD] = {
         { "a",             RAD_OPD_IN,   0 },
@@ -266,7 +278,9 @@ static inline const RadOpSchema* exl3i_moe_schema_at(int i) {
         { "suh_odd",       RAD_OPD_WTAB, 1 },
         { "svh_odd",       RAD_OPD_WTAB, 1 },
         { "dn_suh_odd",    RAD_OPD_WTAB, 1 },
-        { "h",             RAD_OPD_OUT,  0 },
+        { "h",             RAD_OPD_OUT,   0 },
+        { "w2",            RAD_OPD_INOUT, 1 },
+        { "w2_tail",       RAD_OPD_INOUT, 1 },
     };
     static const RadOperandSpec gud_opd[EXL3I_GUD_N_OPD] = {
         { "a",              RAD_OPD_IN,   0 },

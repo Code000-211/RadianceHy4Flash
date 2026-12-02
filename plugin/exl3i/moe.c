@@ -13,6 +13,7 @@
 #include "exl3i_moe.h"
 #include "exl3i_moe_dev.h"
 #include "rad_types.h"
+#include "rad_w2.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -81,7 +82,7 @@ static int fill_common(const RadArgs* a, int op, Exl3iMoe* q, Exl3iMoeFused* qf)
     const Exl3iMoePos* at = exl3i_moe_positions(op);
     int rc = exl3i_moe_geom_parse(op, a->p, a->n_p, &g);
     if (rc != RAD_OK) return rc;
-    if (a->n_t < at->n_opd) return RAD_E_INVAL;
+    if (a->n_t < at->y + 1) return RAD_E_INVAL;
     const int gate_up = op == EXL3I_MOE_GATE_UP;
     const int is_up = op == EXL3I_MOE_UP;
     const int is_gud = op == EXL3I_MOE_GUD;
@@ -197,6 +198,19 @@ static int fill_common(const RadArgs* a, int op, Exl3iMoe* q, Exl3iMoeFused* qf)
     q->q.cb = g.cb;
     q->q.ksn = 1;
     q->chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
+    {
+        const RadTensor* tw2  = (at->w2 >= 0 && at->w2 < a->n_t) ? rad_arg_in(a, at->w2) : 0;
+        const RadTensor* tw2t = (at->w2_tail >= 0 && at->w2_tail < a->n_t) ? rad_arg_in(a, at->w2_tail) : 0;
+        q->w2_tail = (tw2t && tw2t->data) ? 1 : 0;
+        q->w2 = q->w2_tail ? tw2t->data : (tw2 && tw2->data ? tw2->data : 0);
+        if (q->w2 && q->w2_tail) {
+            const int32_t tail_max = (int32_t)rad_w2_tail_tiles((uint32_t)T);
+            if (tail_max < q->max_units) {
+                q->max_units = tail_max;
+                d->nslot = tail_max;
+            }
+        }
+    }
     if (qf) {
         qf->base = *q;
         qf->m_dn = g.m_dn;
@@ -405,6 +419,8 @@ static int op_shape(int op, const RadParam* p, int n_p, int operand, RadOpdDesc*
             desc(out, RAD_F16, 2, (int64_t[]){ ent, len }, RAD_FILL_NORMAL);
             if (!is_gud && pl == EXL3I_MP_DN_SUH && !g.h_rot) out->flags = RAD_OPD_F_ABSENT;
         }
+    } else if (operand == at->w2 || operand == at->w2_tail) {
+        out->flags = RAD_OPD_F_ABSENT;
     } else {
         return RAD_E_SHAPE;
     }
