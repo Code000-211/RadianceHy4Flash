@@ -10,14 +10,32 @@
 #include "registry.h"
 #include "../device/device.h"
 
+#include <cstring>
 #include <dlfcn.h>
 
 namespace rad {
 
 namespace {
 
+bool same_str(const char* a, const char* b) {
+    if (a == b) return true;
+    if (!a || !b) return false;
+    return std::strcmp(a, b) == 0;
+}
+
+bool same_declaration(const RadKernelInfo& a, const RadKernelInfo& b) {
+    return same_str(a.name, b.name) && same_str(a.op, b.op) &&
+           same_str(a.family, b.family) && same_str(a.computes, b.computes) &&
+           same_str(a.shape, b.shape) && same_str(a.dtypes, b.dtypes) &&
+           a.domain == b.domain && a.priority == b.priority &&
+           a.constraints == b.constraints && a.n_constraints == b.n_constraints &&
+           a.tunables == b.tunables && a.n_tunables == b.n_tunables &&
+           a.capabilities == b.capabilities;
+}
+
 bool same_hooks(const RadKernelInfo& a, const RadKernelInfo& b) {
-    return a.tune_valid == b.tune_valid && a.init == b.init && a.fini == b.fini &&
+    return same_declaration(a, b) &&
+           a.tune_valid == b.tune_valid && a.init == b.init && a.fini == b.fini &&
            a.launch == b.launch && a.scratch == b.scratch && a.layout == b.layout &&
            a.relayout == b.relayout && a.opd_shape == b.opd_shape &&
            a.unrelayout == b.unrelayout && a.replaces == b.replaces;
@@ -30,7 +48,7 @@ const char* hook_reload_fixed(const RadKernelInfo& served, const RadKernelInfo& 
      * only while selecting. */
 #define HOOK(h) if (served.h != rebuilt.h) return #h;
     HOOK(init) HOOK(fini) HOOK(layout) HOOK(relayout) HOOK(opd_shape) HOOK(unrelayout)
-    HOOK(replaces)
+    HOOK(replaces) HOOK(capabilities)
 #undef HOOK
     return nullptr;
 }
@@ -74,6 +92,12 @@ int Registry::reload_prepare(HookReload* out, std::string* why) {
         for (const KernelRow& r : set_->rows) {
             if (r.plugin != p.name) continue;
             const RadKernelInfo* n = at(r.index);
+            if (n && !same_declaration(*n, *r.info)) {
+                reload_finish(*out, false);
+                *why = p.name + ": row '" + (r.info->name ? r.info->name : "?") +
+                       "' changed non-hook metadata across reload";
+                return RAD_E_INVAL;
+            }
             if (n && !same_hooks(*n, *r.info)) out->next[r.info] = n;
         }
     }

@@ -641,12 +641,14 @@ extern "C" int r4d_rad_layernorm(const RadArgs* a, RadStream stream) {
     if (!r4d_contig(w) || (b && !r4d_contig(b))) return R4D_NO(RAD_E_STRIDE);
 
     const long long n = r4d_geti_or(a, "n", r4d_dim(w, (int)w->rank - 1));
-    if (n <= 0 || r4d_numel(w) < n || (b && r4d_numel(b) < n)) return R4D_NO(RAD_E_SHAPE);
+    if (n <= 0 || !r4d_u32_ok(n) || r4d_numel(w) < n || (b && r4d_numel(b) < n))
+        return R4D_NO(RAD_E_SHAPE);
     long long M = 0, My = 0;
     const long long x_ld = r4d_rows_pitch(x, n, &M);
     const long long y_ld = r4d_rows_pitch(y, n, &My);
     if (x_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
-    if (M <= 0 || My < M) return R4D_NO(RAD_E_SHAPE);
+    if (M <= 0 || !r4d_u32_ok(M) || My < M || !r4d_u32_ok(x_ld) || !r4d_u32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
     const float eps = (float)r4d_getf(a, "eps", 1e-5);
 #define R4D_LN(WF, TX)                                                                              \
     return R4D_EMIT(stream, (layernorm_kernel<WF, TX>), dim3((uint32_t)M), dim3(kThr), 0,          \
@@ -674,14 +676,20 @@ extern "C" int r4d_rad_grid_embed(const RadArgs* a, RadStream stream) {
     if (!r4d_contig(tab)) return R4D_NO(RAD_E_STRIDE);
     const long long n = r4d_geti_or(a, "n", r4d_dim(tab, (int)tab->rank - 1));
     const long long side = r4d_geti_or(a, "side", 0);
-    if (n <= 0 || side <= 0 || r4d_numel(tab) < side * side * n) return R4D_NO(RAD_E_SHAPE);
+    long long ss = 0, tab_need = 0;
+    if (n <= 0 || side <= 0 || side > INT32_MAX || !r4d_u32_ok(n) ||
+        !r4d_mul_ok(side, side, &ss) || ss - 1 > INT32_MAX ||
+        !r4d_mul_ok(ss, n, &tab_need) || !r4d_u32_ok(tab_need) || r4d_numel(tab) < tab_need)
+        return R4D_NO(RAD_E_SHAPE);
     long long M = 0;
     const long long x_ld = r4d_rows_pitch(x, n, &M);
     if (x_ld < 0) return R4D_NO(RAD_E_STRIDE);
     /* Four planes of coordinates, dense: [4, planes] with planes >= M. */
     if (crd->rank != 2 || crd->shape[0] < 4 || crd->shape[1] < M || !r4d_contig(crd))
         return R4D_NO(RAD_E_SHAPE);
-    if (M <= 0) return R4D_NO(RAD_E_SHAPE);
+    if (M <= 0 || !r4d_u32_ok(M) || !r4d_u32_ok(x_ld) ||
+        crd->shape[1] > (long long)(UINT32_MAX / 4u))
+        return R4D_NO(RAD_E_SHAPE);
     const uint32_t plane = (uint32_t)crd->shape[1];
     if (tab->dtype == RAD_F32)
         return R4D_EMIT(stream, grid_embed_kernel<true>, dim3((uint32_t)M), dim3(kThr), 0,
@@ -703,14 +711,19 @@ extern "C" int r4d_rad_grid_embed_aa(const RadArgs* a, RadStream stream) {
     if (!r4d_contig(tab)) return R4D_NO(RAD_E_STRIDE);
     const long long n = r4d_geti_or(a, "n", r4d_dim(tab, (int)tab->rank - 1));
     const long long side = r4d_geti_or(a, "side", 0);
-    if (n <= 0 || side <= 0 || side > 1024 || r4d_numel(tab) < side * side * n)
+    long long tab_need = 0;
+    if (n <= 0 || side <= 0 || side > 1024 || !r4d_u32_ok(n) ||
+        !r4d_mul3_ok(side, side, n, &tab_need) || !r4d_u32_ok(tab_need) ||
+        r4d_numel(tab) < tab_need)
         return R4D_NO(RAD_E_SHAPE);
     long long M = 0;
     const long long x_ld = r4d_rows_pitch(x, n, &M);
     if (x_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (crd->rank != 2 || crd->shape[0] < 4 || crd->shape[1] < M || !r4d_contig(crd))
         return R4D_NO(RAD_E_SHAPE);
-    if (M <= 0) return R4D_NO(RAD_E_SHAPE);
+    if (M <= 0 || !r4d_u32_ok(M) || !r4d_u32_ok(x_ld) ||
+        crd->shape[1] > (long long)(UINT32_MAX / 4u))
+        return R4D_NO(RAD_E_SHAPE);
     const uint32_t plane = (uint32_t)crd->shape[1];
     const size_t lds = (size_t)(2 * side) * sizeof(float);
     if (tab->dtype == RAD_F32)
@@ -733,19 +746,27 @@ extern "C" int r4d_rad_grid_embed_cpe(const RadArgs* a, RadStream stream) {
     if (!r4d_contig(tab)) return R4D_NO(RAD_E_STRIDE);
     const long long n = r4d_geti_or(a, "n", r4d_dim(tab, (int)tab->rank - 1));
     const long long side = r4d_geti_or(a, "side", 0);
-    if (n <= 0 || side <= 0 || r4d_numel(tab) < side * side * n) return R4D_NO(RAD_E_SHAPE);
+    long long ss = 0, tab_need = 0;
+    if (n <= 0 || side <= 0 || side > INT32_MAX || !r4d_u32_ok(n) ||
+        !r4d_mul_ok(side, side, &ss) || ss - 1 > INT32_MAX ||
+        !r4d_mul_ok(ss, n, &tab_need) || !r4d_u32_ok(tab_need) || r4d_numel(tab) < tab_need)
+        return R4D_NO(RAD_E_SHAPE);
     long long M = 0;
     const long long x_ld = r4d_rows_pitch(x, n, &M);
     if (x_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (crd->rank != 2 || crd->shape[0] < 4 || crd->shape[1] < M || !r4d_contig(crd))
         return R4D_NO(RAD_E_SHAPE);
-    if (M <= 0) return R4D_NO(RAD_E_SHAPE);
+    if (M <= 0 || !r4d_u32_ok(M) || !r4d_u32_ok(x_ld) ||
+        crd->shape[1] > (long long)(UINT32_MAX / 4u))
+        return R4D_NO(RAD_E_SHAPE);
     const uint32_t plane = (uint32_t)crd->shape[1];
     /* The prefix rows: bf16, contiguous, n_prefix rows of n. */
     const long long npre = r4d_geti_or(a, "n_prefix", 0);
+    if (npre < 0 || npre > INT32_MAX) return R4D_NO(RAD_E_SHAPE);
     const RadTensor* pre = npre > 0 ? r4d_opt(a, 3) : nullptr;
+    long long pre_need = 0;
     if (npre > 0 && (!pre || pre->dtype != RAD_BF16 || !r4d_contig(pre) ||
-                     r4d_numel(pre) < npre * n))
+                     !r4d_mul_ok(npre, n, &pre_need) || r4d_numel(pre) < pre_need))
         return R4D_NO(pre && pre->dtype != RAD_BF16 ? RAD_E_DTYPE : RAD_E_SHAPE);
     const unsigned short* pp = pre ? (const unsigned short*)r4d_p(pre) : nullptr;
     if (tab->dtype == RAD_F32)
@@ -769,14 +790,20 @@ extern "C" int r4d_rad_grid_embed_sf(const RadArgs* a, RadStream stream) {
     const long long n = r4d_geti_or(a, "n", r4d_dim(tab, (int)tab->rank - 1));
     const long long side = r4d_geti_or(a, "side", 0);
     const double offset = r4d_getf(a, "offset", 0.0);
-    if (n <= 0 || side <= 0 || r4d_numel(tab) < side * side * n) return R4D_NO(RAD_E_SHAPE);
+    long long ss = 0, tab_need = 0;
+    if (n <= 0 || side <= 0 || side > INT32_MAX || !r4d_u32_ok(n) ||
+        !r4d_mul_ok(side, side, &ss) || ss - 1 > INT32_MAX ||
+        !r4d_mul_ok(ss, n, &tab_need) || !r4d_u32_ok(tab_need) || r4d_numel(tab) < tab_need)
+        return R4D_NO(RAD_E_SHAPE);
     if (!(offset > -1.0) || offset != offset) return R4D_NO(RAD_E_INVAL);
     long long M = 0;
     const long long x_ld = r4d_rows_pitch(x, n, &M);
     if (x_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (crd->rank != 2 || crd->shape[0] < 4 || crd->shape[1] < M || !r4d_contig(crd))
         return R4D_NO(RAD_E_SHAPE);
-    if (M <= 0) return R4D_NO(RAD_E_SHAPE);
+    if (M <= 0 || !r4d_u32_ok(M) || !r4d_u32_ok(x_ld) ||
+        crd->shape[1] > (long long)(UINT32_MAX / 4u))
+        return R4D_NO(RAD_E_SHAPE);
     const uint32_t plane = (uint32_t)crd->shape[1];
     if (tab->dtype == RAD_F32)
         return R4D_EMIT(stream, grid_embed_sf_kernel<true>, dim3((uint32_t)M), dim3(kThr), 0,
@@ -805,18 +832,23 @@ extern "C" int r4d_rad_gemm_nt_bias(const RadArgs* a, RadStream stream) {
 
     const long long K = r4d_geti_or(a, "K", r4d_dim(W, (int)W->rank - 1));
     const long long N = r4d_geti_or(a, "N", r4d_numel(W) / (K > 0 ? K : 1));
-    if (K <= 0 || N <= 0 || (K % 8) || r4d_numel(W) < N * K || r4d_numel(B) < N)
+    long long nk = 0;
+    if (K <= 0 || N <= 0 || (K % 8) || K > INT32_MAX || N > INT32_MAX ||
+        !r4d_mul_ok(N, K, &nk) || nk >= (1ll << 32) || r4d_numel(W) < nk || r4d_numel(B) < N)
         return R4D_NO(RAD_E_SHAPE);
     long long M = 0, Ma = 0, Mr = 0;
     const long long ldc = r4d_rows_pitch(Y, N, &M);
     const long long lda = r4d_rows_pitch(A, K, &Ma);
     const long long ldr = R ? r4d_rows_pitch(R, N, &Mr) : 0;
     if (ldc < 0 || lda < 0 || ldr < 0) return R4D_NO(RAD_E_STRIDE);
-    if (M <= 0 || Ma < M || (R && Mr < M)) return R4D_NO(RAD_E_SHAPE);
+    if (M <= 0 || M > INT32_MAX || Ma < M || (R && Mr < M) || !r4d_u32_ok(lda) ||
+        !r4d_u32_ok(ldc) || (R && !r4d_u32_ok(ldr)))
+        return R4D_NO(RAD_E_SHAPE);
     /* 16-byte staged chunks: the operand rows must start on 16-byte boundaries. */
     if ((lda % 8) || !r4d_aligned(r4d_p(A), 16) || !r4d_aligned(r4d_p(W), 16))
         return R4D_NO(RAD_E_STRIDE);
-    if ((long long)M * lda >= (1ll << 32) || (long long)N * K >= (1ll << 32))
+    long long m_lda = 0;
+    if (!r4d_mul_ok(M, lda, &m_lda) || m_lda >= (1ll << 32))
         return R4D_NO(RAD_E_SHAPE);
 
     const char* act_s = r4d_gets(a, "act");

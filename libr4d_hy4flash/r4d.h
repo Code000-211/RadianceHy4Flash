@@ -97,50 +97,6 @@ __host__ __device__ __forceinline__ int r4d_q_total(const R4DArgs& a) {
 }
 
 extern "C" {
-// ---- attention: paged, causal, varlen ------------------------------------------------------
-// Compiled for head_dim 256, 6 queries per KV head, paged block size 16, bf16 query. The prefill
-// kernel tiles the query; the decode kernel splits the KV and takes at most 64 query rows
-// (q_len * gqa), the band a speculative-decode verify step falls in.
-// Return 0 on success, negative on a shape this instantiation does not serve.
-int  r4d_attn_prefill_h256_gqa6_i8kv  (const R4DArgs* a, hipStream_t stream);
-int  r4d_attn_prefill_h256_gqa6_bf16kv(const R4DArgs* a, hipStream_t stream);
-int  r4d_attn_decode_h256_gqa6_i8kv   (const R4DArgs* a, hipStream_t stream);
-int  r4d_attn_decode_h256_gqa6_bf16kv (const R4DArgs* a, hipStream_t stream);
-// The DFlash2 drafter's geometry: head_dim 128, 4 queries per KV head, sliding window. Decode
-// only (q_len * gqa <= 64).
-int  r4d_attn_decode_h128_gqa4_i8kv   (const R4DArgs* a, hipStream_t stream);
-int  r4d_attn_decode_h128_gqa4_bf16kv (const R4DArgs* a, hipStream_t stream);
-long r4d_attn_decode_h128_gqa4_scratch_bytes(const R4DArgs* a);
-// ...with R4DArgs::kv_rep and q_ld read: a gqa of 4 * kv_rep over a cache of kv_heads / kv_rep.
-int  r4d_attn_decode_h128_gqa4_rep_i8kv   (const R4DArgs* a, hipStream_t stream);
-int  r4d_attn_decode_h128_gqa4_rep_bf16kv (const R4DArgs* a, hipStream_t stream);
-// Bytes of split-KV partial buffer one decode launch of this shape needs. Independent of the cache
-// dtype: the partials are f16 either way.
-long r4d_attn_decode_h256_gqa6_scratch_bytes(const R4DArgs* a);
-// The Gemma 4 dense sliding-window geometry: head_dim 256, 2 queries per KV head. Both bands:
-// decode (q_len*gqa <= 64, i.e. q_len <= 32) and windowed prefill, which is the h256/gqa6
-// r4d_attn_prefill_kernel with the window bit on.
-int  r4d_attn_prefill_h256_gqa2_i8kv  (const R4DArgs* a, hipStream_t stream);
-int  r4d_attn_prefill_h256_gqa2_bf16kv(const R4DArgs* a, hipStream_t stream);
-int  r4d_attn_decode_h256_gqa2_i8kv   (const R4DArgs* a, hipStream_t stream);
-int  r4d_attn_decode_h256_gqa2_bf16kv (const R4DArgs* a, hipStream_t stream);
-long r4d_attn_decode_h256_gqa2_scratch_bytes(const R4DArgs* a);
-/* Gemma 3 sliding window (r4d_attn_paged_h128_gqa2w.hip): head_dim 128, gqa 2, window >= 1. */
-int  r4d_attn_prefill_h128_gqa2w_i8kv  (const R4DArgs* a, hipStream_t stream);
-int  r4d_attn_prefill_h128_gqa2w_bf16kv(const R4DArgs* a, hipStream_t stream);
-int  r4d_attn_decode_h128_gqa2w_i8kv   (const R4DArgs* a, hipStream_t stream);
-int  r4d_attn_decode_h128_gqa2w_bf16kv (const R4DArgs* a, hipStream_t stream);
-long r4d_attn_decode_h128_gqa2w_scratch_bytes(const R4DArgs* a);
-// ...with q at R4DArgs::q_ld (attn_paged_qrow).
-int  r4d_attn_decode_h256_gqa2_qld_i8kv   (const R4DArgs* a, hipStream_t stream);
-int  r4d_attn_decode_h256_gqa2_qld_bf16kv (const R4DArgs* a, hipStream_t stream);
-// ...and a tree verify's mask from R4DArgs::spec_parent (attn_paged_qrow_tree).
-int  r4d_attn_decode_h256_gqa2_qld_tree_i8kv   (const R4DArgs* a, hipStream_t stream);
-int  r4d_attn_decode_h256_gqa2_qld_tree_bf16kv (const R4DArgs* a, hipStream_t stream);
-// The geometry the attention kernels above are compiled for, so a caller can check a model
-// before the first launch.
-void r4d_attn_dims(int* head_dim, int* gqa, int* block_size, int* max_decode_rows);
-
 // ---- attention: vision encoder -------------------------------------------------------------
 // Dense, non-causal, multi-head attention at the vision tower's head_dim of 72, bf16 throughout.
 // q, k, v and o are contiguous [total_tokens, heads, 72]; cu_seqlens [num_seqs + 1] bounds one
@@ -620,30 +576,6 @@ int  r4d_gemm_w8a8_nt_m64_kpb(void);
 // staging" path, whose LDS buffer already holds bytes.
 void r4d_gemm_w8a8_tiled(long a, long ascale, long wq, long ws, long c, int M, int K, int N,
                          long stream, int variant = 0);
-
-// OCP-MXFP4 weight, fp8 activation. e2m1 elements with one E8M0 exponent per 32 K, folded
-// against a per-row reference exponent so the inner loop has no rescale; fp8 WMMA.
-// as_group 0 = one f32 activation scale per row, 128 = one per (row, 128 of K) at row stride as_rs.
-void r4d_gemm_mxfp4a8_nt_m64(long a, long ascale, long wq, long ws, long wref, long c,
-                             int M, int K, int N, int WV, int SK, int MB, int NPW,
-                             int as_group, int as_rs, long stream,
-                             int lda = 0, int ldws = 0, int ldc = 0);
-int  r4d_gemm_mxfp4a8_nt_m64_max_m(void);
-int  r4d_gemm_mxfp4a8_nt_m64_group(void);
-// The same weight tiled for prefill: a 256-row block reads A fragments from a fragment-ordered copy
-// of the activation (`at`, written by r4d_mxfp4a8_tile_a, at least r4d_mxfp4a8_tile_a_bytes long)
-// and unpacks the weight once per K slab. TN (2 or 4, 0 = by M) is the per-wave column width in
-// 16-column fragments. as_group as r4d_gemm_mxfp4a8_nt_m64.
-void r4d_gemm_mxfp4a8_tiled(long at, long ascale, long wq, long ws, long wref, long c,
-                            int M, int K, int N, int TN, int as_group, int as_rs, long stream,
-                            int ldws = 0, int ldc = 0);
-// `lda` is the activation's row pitch in bytes (0 = K), for a window of a wider plane.
-void r4d_mxfp4a8_tile_a(long a, long at, int M, int K, long stream, int lda = 0);
-long r4d_mxfp4a8_tile_a_bytes(int M, int K);
-int  r4d_gemm_mxfp4a8_tiled_group(void);
-// The decode band (M <= 128) is r4d_rad_gemm_mxfp4a8_decode only: its split-K partial is the op's
-// scratch, which only the plugin ABI provides.
-int  r4d_gemm_mxfp4a8_decode_max_m(void);
 
 // ---- Block-scaled FP8, as checkpoints ship it -------------------------------------------------
 //

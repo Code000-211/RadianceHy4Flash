@@ -87,20 +87,24 @@ int ref_sam_attn(const RadArgs* a, RadStream) {
     const int64_t gw  = p_int(a, "grid_w", 0);
     const int64_t win = p_int(a, "window", 0);
     if (hd <= 0 || nh <= 0 || gh <= 0 || gw <= 0 || win < 0) return RAD_E_SHAPE;
-    const int64_t W = nh * hd, R = gh * gw;
+    int64_t W = 0, R = 0, q_nel = 0, k_nel = 0, v_nel = 0, o_nel = 0, mw = 0;
+    if (!mul2_ok(nh, hd, &W) || !mul2_ok(gh, gw, &R)) return RAD_E_SHAPE;
     if (!q->data || !k->data || !v->data || !o->data || !th_tab->data || !tw_tab->data)
         return RAD_E_INVAL;
     for (const RadTensor* t : { q, k, v, o })
         if (t->rank < 2 || t->shape[t->rank - 1] != W) return RAD_E_SHAPE;
-    const int64_t M = numel(q) / W;
-    if (M <= 0) return RAD_E_SHAPE;
-    if (numel(k) != M * W || numel(v) != M * W || numel(o) < M * W) return RAD_E_SHAPE;
+    if (!numel_ok(q, &q_nel) || !numel_ok(k, &k_nel) || !numel_ok(v, &v_nel) ||
+        !numel_ok(o, &o_nel))
+        return RAD_E_SHAPE;
+    const int64_t M = q_nel / W;
+    if (M <= 0 || !mul2_ok(M, W, &mw)) return RAD_E_SHAPE;
+    if (k_nel != mw || v_nel != mw || o_nel < mw) return RAD_E_SHAPE;
 
     /* Segments: cu[s]..cu[s+1], each exactly one grid. */
-    int64_t nseq = 1;
+    int64_t nseq = 1, cu_nel = 0;
     if (cu->data) {
-        if (cu->rank == 0 || numel(cu) < 2) return RAD_E_SHAPE;
-        nseq = numel(cu) - 1;
+        if (cu->rank == 0 || !numel_ok(cu, &cu_nel) || cu_nel < 2) return RAD_E_SHAPE;
+        nseq = cu_nel - 1;
         if (cu_at(cu, 0) != 0 || cu_at(cu, nseq) != M) return RAD_E_SHAPE;
         for (int64_t s = 0; s < nseq; ++s)
             if (cu_at(cu, s + 1) - cu_at(cu, s) != R) return RAD_E_SHAPE;
@@ -112,10 +116,13 @@ int ref_sam_attn(const RadArgs* a, RadStream) {
 
     /* The tile geometry: window x window, or the whole grid. Table lengths follow the tile axes. */
     const int64_t th = win > 0 ? win : gh, tw = win > 0 ? win : gw;
-    const int64_t keys = th * tw;
+    int64_t keys = 0, th2 = 0, tw2 = 0, thw_chk = 0;
+    if (!mul2_ok(th, tw, &keys) || !mul2_ok(2, th, &th2) || !mul2_ok(2, tw, &tw2) ||
+        !mul2_ok(th2 - 1, hd, &thw_chk) || !mul2_ok(tw2 - 1, hd, &thw_chk))
+        return RAD_E_SHAPE;
     if (numel(th_tab) < hd || numel(tw_tab) < hd) return RAD_E_SHAPE;
-    std::vector<float> Rh = table_rows(th_tab, hd, 2 * th - 1);
-    std::vector<float> Rw = table_rows(tw_tab, hd, 2 * tw - 1);
+    std::vector<float> Rh = table_rows(th_tab, hd, th2 - 1);
+    std::vector<float> Rw = table_rows(tw_tab, hd, tw2 - 1);
 
     /* Every (channel-ordered) dot is written out in one place so the order is explicit: q[c] times
      * the row's element c, increasing c. */
@@ -126,7 +133,9 @@ int ref_sam_attn(const RadArgs* a, RadStream) {
     };
 
     /* One thread owns one output row; the work unit is about keys * head_dim per head. */
-    REF_PAR_FOR(nseq * R * nh * keys * hd)
+    int64_t par_work = 0;
+    if (!mul4_ok(M, nh, keys, hd, &par_work)) par_work = INT64_MAX;
+    REF_PAR_FOR(par_work)
     for (int64_t work = 0; work < nseq * R; ++work) {
         const int64_t s  = work / R, r = work % R;
         const int64_t ih = r / gw, iw = r % gw;

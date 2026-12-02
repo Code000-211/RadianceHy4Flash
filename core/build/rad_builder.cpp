@@ -2431,6 +2431,7 @@ void Builder::finish_layouts() {
     for (int d : { (int)RAD_DOMAIN_DEVICE, (int)RAD_DOMAIN_HOST })
     for (size_t i = 1; i < prog_.ops.size(); ++i) {
         const OpInfo& o = prog_.ops[i];
+        if (o.dropped) continue;
         if (o.weights.empty()) continue;
 
         /* The hook indexes the schema's positional operand list; OpInfo::weight_opd maps weights

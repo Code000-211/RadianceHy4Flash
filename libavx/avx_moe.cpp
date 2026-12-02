@@ -80,11 +80,15 @@ AVX_KERNEL(router_topk) {
     const int64_t n_expert = p_int(a, "n_expert", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
     const int64_t top_k = p_int(a, "top_k", 1);
     const int norm = (int)p_int(a, "norm", 0);
-    if (n_expert <= 0 || top_k <= 0 || top_k > n_expert) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_expert;
-    if (M <= 0 || numel(ids) < M * top_k || numel(w) < M * top_k) return RAD_E_SHAPE;
+    int64_t lg_nel = 0, ids_nel = 0, w_nel = 0, mt = 0, mn = 0;
+    if (n_expert <= 0 || top_k <= 0 || top_k > n_expert || !numel_ok(lg, &lg_nel))
+        return RAD_E_SHAPE;
+    const int64_t M = lg_nel / n_expert;
+    if (M <= 0 || !mul2_ok(M, top_k, &mt) || !numel_ok(ids, &ids_nel) || !numel_ok(w, &w_nel) ||
+        ids_nel < mt || w_nel < mt)
+        return RAD_E_SHAPE;
 
-    AVX_PARALLEL_FOR_IF(M * n_expert >= 1024)
+    AVX_PARALLEL_FOR_IF(!mul2_ok(M, n_expert, &mn) || mn >= 1024)
     for (int64_t m = 0; m < M; ++m) {
         float* buf = scratch_f32((size_t)n_expert);
         const float* v = in_row(lg, rowoff(lg, m, n_expert), n_expert, buf);
@@ -151,11 +155,16 @@ AVX_KERNEL(moe_scatter) {
     /* This rank's first expert, subtracted from every routed id so the sort uses local indices
      * (as the weight table, offsets and GEMM do). */
     const int64_t base = p_int(a, "expert_base", 0);
-    if (n_expert <= 0 || top_k <= 0 || base < 0) return RAD_E_SHAPE;
-    const int64_t M = numel(ids) / top_k;
-    const int64_t T = M * top_k;
-    if (M <= 0 || numel(sorted) < T) return RAD_E_SHAPE;
-    if (numel(off) < n_expert + 1 || numel(cnt) < n_expert) return RAD_E_SHAPE;
+    int64_t ids_nel = 0, sorted_nel = 0, off_nel = 0, cnt_nel = 0, T = 0, ne1 = 0;
+    if (n_expert <= 0 || top_k <= 0 || base < 0 || !add2_ok(n_expert, 1, &ne1) ||
+        !numel_ok(ids, &ids_nel))
+        return RAD_E_SHAPE;
+    const int64_t M = ids_nel / top_k;
+    if (M <= 0 || !mul2_ok(M, top_k, &T) || !numel_ok(sorted, &sorted_nel) || sorted_nel < T)
+        return RAD_E_SHAPE;
+    if (!numel_ok(off, &off_nel) || !numel_ok(cnt, &cnt_nel) || off_nel < ne1 ||
+        cnt_nel < n_expert)
+        return RAD_E_SHAPE;
     std::vector<int64_t> place;
     if (!sort_places(p_str(a, "protect", nullptr), n_expert, &place)) return RAD_E_SHAPE;
     /* A slot's place in the sort, or -1 for an expert outside this call's slice. */
@@ -1060,12 +1069,17 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
         const int64_t neq = (n_expert + nc - 1 - q) / nc;
         if (neq > 0 && (Wq[q]->rank < 3 || Wq[q]->shape[0] < neq)) return RAD_E_SHAPE;
     }
-    const int64_t T = numel(Y) / N;
-    if (T <= 0 || numel(sorted) < T || numel(off) < n_expert + 1) return RAD_E_SHAPE;
+    int64_t y_nel = 0, sorted_nel = 0, off_nel = 0, a_nel = 0, ne1 = 0, ark = 0;
+    if (!add2_ok(n_expert, 1, &ne1) || !numel_ok(Y, &y_nel)) return RAD_E_SHAPE;
+    const int64_t T = y_nel / N;
+    if (T <= 0 || !numel_ok(sorted, &sorted_nel) || sorted_nel < T ||
+        !numel_ok(off, &off_nel) || off_nel < ne1)
+        return RAD_E_SHAPE;
 
     const int64_t M = T / top_k;
     const int64_t AR = sorted_a ? T : M;
-    if (M <= 0 || numel(A) < AR * K) return RAD_E_SHAPE;
+    if (M <= 0 || !mul2_ok(AR, K, &ark) || !numel_ok(A, &a_nel) || a_nel < ark)
+        return RAD_E_SHAPE;
 
     const Mat ma = as_mat(A, K);
     const Scales SA = make_scales(as_, AR, K, false);
@@ -1191,7 +1205,8 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
         const Scales* sap = SA.p ? &SA : nullptr;
         if (gemm_q_bf16_jobs(ma, atok, T, sap, jobs.data(), (int64_t)jobs.size(), Y, N) ||
             gemm_tile_f32_jobs(ma, atok, T, sap, jobs.data(), (int64_t)jobs.size(), Y, N)) {
-            AVX_PARALLEL_FOR_IF(T * N >= AVX_PAR_MIN)
+            int64_t tn_par = 0;
+            AVX_PARALLEL_FOR_IF(!mul2_ok(T, N, &tn_par) || tn_par >= AVX_PAR_MIN)
             for (int64_t i = 0; i < T; ++i) {
                 const int64_t fc = atok[i] < 0 ? 0 : Nq[(int)(aexp[i] % nc)] / parts;
                 if (fc >= fy) continue;
@@ -1203,10 +1218,12 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
         }
     }
 
+    int64_t tk = 0, tn = 0, tnk = 0;
+    if (!mul2_ok(T, K, &tk) || (uint64_t)tk > (SIZE_MAX - 64) / sizeof(float)) return RAD_E_SHAPE;
     /* Activation panel: each output row's source row widened to f32 once, so the N loop reuses
      * it. Dropped slots have a negative token, and their output rows are zeroed below. */
-    float* apanel = (float*)scratch_raw((size_t)T * (size_t)K * sizeof(float) + 64);
-    AVX_PARALLEL_FOR_IF(T * K >= AVX_PAR_MIN)
+    float* apanel = (float*)scratch_raw((size_t)tk * sizeof(float) + 64);
+    AVX_PARALLEL_FOR_IF(tk >= AVX_PAR_MIN)
     for (int64_t i = 0; i < T; ++i) {
         if (atok[i] < 0) continue;
         float* row = apanel + i * K;
@@ -1215,7 +1232,7 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
             for (int64_t k = 0; k < K; ++k) row[k] *= SA.grp(atok[i], k / SA.group);
     }
 
-    AVX_PARALLEL_FOR_IF(T * N * K >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(!mul2_ok(T, N, &tn) || !mul2_ok(tn, K, &tnk) || tnk >= AVX_PAR_MIN)
     for (int64_t n = 0; n < N; ++n) {
         float* bbuf = scratch_f32((size_t)K);
         int64_t packed_e = -1;
@@ -1271,10 +1288,19 @@ AVX_KERNEL(moe_gather) {
     if (sh && act && std::strcmp(act, "sigmoid") && std::strcmp(act, "none")) return RAD_E_INVAL;
     const int64_t n = p_int(a, "n", 0);
     const int64_t top_k = p_int(a, "top_k", 1);
-    if (n <= 0 || top_k <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(Y) / n;
-    const int64_t T = M * top_k;
-    if (M <= 0 || numel(sorted) < T || numel(ew) < T || numel(ye) < T * n) return RAD_E_SHAPE;
+    int64_t y_nel = 0, sorted_nel = 0, ew_nel = 0, ye_nel = 0, T = 0, Tn = 0;
+    if (n <= 0 || top_k <= 0 || !numel_ok(Y, &y_nel)) return RAD_E_SHAPE;
+    const int64_t M = y_nel / n;
+    if (M <= 0 || !mul2_ok(M, top_k, &T) || !mul2_ok(T, n, &Tn) ||
+        !numel_ok(sorted, &sorted_nel) || !numel_ok(ew, &ew_nel) || !numel_ok(ye, &ye_nel) ||
+        sorted_nel < T || ew_nel < T || ye_nel < Tn)
+        return RAD_E_SHAPE;
+    if (sh) {
+        int64_t sh_nel = 0, sg_nel = 0, mn = 0;
+        if (!mul2_ok(M, n, &mn) || !numel_ok(sh, &sh_nel) || !numel_ok(sg, &sg_nel) ||
+            sh_nel < mn || sg_nel < M)
+            return RAD_E_SHAPE;
+    }
 
     int32_t* inv = (int32_t*)scratch_raw((size_t)T * sizeof(int32_t) + 64);
     for (int64_t i = 0; i < T; ++i) inv[i] = -1;
@@ -1291,7 +1317,7 @@ AVX_KERNEL(moe_gather) {
     const int64_t y_rs = Y->rank >= 2 ? Y->stride[Y->rank - 2] : n;
     const int64_t y_cs = Y->rank >= 2 ? Y->stride[Y->rank - 1] : 1;
 
-    AVX_PARALLEL_FOR_IF(M * n * top_k >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(Tn >= AVX_PAR_MIN)
     for (int64_t t = 0; t < M; ++t) {
         float* acc = scratch_f32((size_t)n);
         float* row = scratch_f32_b((size_t)n);
@@ -1355,21 +1381,28 @@ AVX_KERNEL(logit_rerank) {
     const int64_t K    = p_int(a, "n_embd", 0);
     const int64_t NV   = p_int(a, "n_vocab", 0);
     const int64_t voff = p_int(a, "vocab_off", 0);
-    if (R <= 0 || K <= 0 || NV <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(x) / K;
-    if (M <= 0 || numel(in) < M * R) return RAD_E_SHAPE;
-    if (numel(idx) < M * R || numel(val) < M * R) return RAD_E_SHAPE;
+    int64_t x_nel = 0, in_nel = 0, idx_nel = 0, val_nel = 0, w_nel = 0, p_nel = 0;
+    int64_t mr = 0, mr2 = 0, nvk = 0, pw = 0;
+    if (R <= 0 || K <= 0 || NV <= 0 || !numel_ok(x, &x_nel)) return RAD_E_SHAPE;
+    const int64_t M = x_nel / K;
+    if (M <= 0 || !mul2_ok(M, R, &mr) ||
+        !numel_ok(in, &in_nel) || !numel_ok(idx, &idx_nel) || !numel_ok(val, &val_nel) ||
+        in_nel < mr || idx_nel < mr || val_nel < mr)
+        return RAD_E_SHAPE;
     /* A head of codes and scale, joined (avx_planes.h), decodes a candidate's row as the core's
      * decoder does, so its scores are those of the decoded f32 head. */
     avxp::ScaledRows sr;
     const bool joined = avxp::is_joined(w);
     if (joined) {
         if (const int st = avxp::scaled_rows(w, NV, K, &sr); st != RAD_OK) return st;
-    } else if (numel(w) < NV * K) {
+    } else if (!mul2_ok(NV, K, &nvk) || !numel_ok(w, &w_nel) || w_nel < nvk) {
         return RAD_E_SHAPE;
     }
+    if (pairs && (pairs->dtype != RAD_F32 || !mul2_ok(mr, 2, &mr2) ||
+                  !numel_ok(pairs, &p_nel) || p_nel < mr2))
+        return RAD_E_SHAPE;
 
-    AVX_PARALLEL_FOR_IF(M * R * K >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(!mul2_ok(mr, K, &pw) || pw >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
         float* xb = scratch_f32((size_t)K);
         float* wb = scratch_f32_b((size_t)K);
@@ -1429,12 +1462,17 @@ AVX_KERNEL(row_topk) {
     const int64_t off = p_int(a, "vocab_off", 0);
     const int64_t N = p_int(a, "N", x->rank >= 2 ? x->shape[x->rank - 1] : 0);
     const int64_t R = p_int(a, "R", 1);
-    if (N <= 0 || R <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(x) / N;
-    if (M <= 0 || numel(idx) < M * R || numel(val) < M * R) return RAD_E_SHAPE;
-    if (pairs && (pairs->dtype != RAD_F32 || numel(pairs) < M * R * 2)) return RAD_E_SHAPE;
+    int64_t x_nel = 0, idx_nel = 0, val_nel = 0, p_nel = 0, mr = 0, mr2 = 0, mn = 0;
+    if (N <= 0 || R <= 0 || !numel_ok(x, &x_nel)) return RAD_E_SHAPE;
+    const int64_t M = x_nel / N;
+    if (M <= 0 || !mul2_ok(M, R, &mr) || !numel_ok(idx, &idx_nel) || !numel_ok(val, &val_nel) ||
+        idx_nel < mr || val_nel < mr)
+        return RAD_E_SHAPE;
+    if (pairs && (pairs->dtype != RAD_F32 || !mul2_ok(mr, 2, &mr2) ||
+                  !numel_ok(pairs, &p_nel) || p_nel < mr2))
+        return RAD_E_SHAPE;
 
-    AVX_PARALLEL_FOR_IF(M * N >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(!mul2_ok(M, N, &mn) || mn >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
         float* buf = scratch_f32((size_t)N);
         const float* v = in_row(x, rowoff(x, m, N), N, buf);
@@ -1467,12 +1505,17 @@ AVX_KERNEL(cast_row_topk) {
     const int64_t off = p_int(a, "vocab_off", 0);
     const int64_t N = p_int(a, "N", x->rank >= 2 ? x->shape[x->rank - 1] : 0);
     const int64_t R = p_int(a, "R", 1);
-    if (N <= 0 || R <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(x) / N;
-    if (M <= 0 || numel(idx) < M * R || numel(val) < M * R) return RAD_E_SHAPE;
-    if (pairs && (pairs->dtype != RAD_F32 || numel(pairs) < M * R * 2)) return RAD_E_SHAPE;
+    int64_t x_nel = 0, idx_nel = 0, val_nel = 0, p_nel = 0, mr = 0, mr2 = 0, mn = 0;
+    if (N <= 0 || R <= 0 || !numel_ok(x, &x_nel)) return RAD_E_SHAPE;
+    const int64_t M = x_nel / N;
+    if (M <= 0 || !mul2_ok(M, R, &mr) || !numel_ok(idx, &idx_nel) || !numel_ok(val, &val_nel) ||
+        idx_nel < mr || val_nel < mr)
+        return RAD_E_SHAPE;
+    if (pairs && (pairs->dtype != RAD_F32 || !mul2_ok(mr, 2, &mr2) ||
+                  !numel_ok(pairs, &p_nel) || p_nel < mr2))
+        return RAD_E_SHAPE;
 
-    AVX_PARALLEL_FOR_IF(M * N >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(!mul2_ok(M, N, &mn) || mn >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
         float* buf = scratch_f32((size_t)N);
         const float* v = in_row(x, rowoff(x, m, N), N, buf);
@@ -1509,23 +1552,30 @@ AVX_KERNEL(row_topk_merge) {
     const RadTensor *g = &a->t[0], *idx = &a->t[1], *val = &a->t[2];
     const int64_t R = p_int(a, "R", 1);
     const int64_t W = p_int(a, "world_size", 1);
-    if (R <= 0 || W <= 0) return RAD_E_SHAPE;
+    int64_t wr = 0, wr2 = 0, g_nel = 0, need_g = 0, mr = 0, idx_nel = 0, val_nel = 0;
+    if (R <= 0 || W <= 0 || !mul2_ok(W, R, &wr) || !mul2_ok(wr, 2, &wr2) ||
+        !numel_ok(g, &g_nel))
+        return RAD_E_SHAPE;
     /* Rows come from the operand; `M` is only the band's ceiling. */
-    const int64_t M = numel(g) / (W * R * 2);
-    if (M <= 0) return RAD_E_SHAPE;
-    if (g->dtype != RAD_F32 || numel(g) < M * W * R * 2) return RAD_E_SHAPE;
-    if (numel(idx) < M * R || numel(val) < M * R) return RAD_E_SHAPE;
+    const int64_t M = g_nel / wr2;
+    if (M <= 0 || g->dtype != RAD_F32 || !mul2_ok(M, wr2, &need_g) || g_nel < need_g)
+        return RAD_E_SHAPE;
+    if (!mul2_ok(M, R, &mr) || !numel_ok(idx, &idx_nel) || !numel_ok(val, &val_nel) ||
+        idx_nel < mr || val_nel < mr)
+        return RAD_E_SHAPE;
+    if ((uint64_t)wr > (SIZE_MAX - 16) / 4) return RAD_E_SHAPE;
 
-    AVX_PARALLEL_FOR_IF(M * W * R * R >= 4096)
+    int64_t mwr = 0, pw = 0;
+    AVX_PARALLEL_FOR_IF(!mul2_ok(M, wr, &mwr) || !mul2_ok(mwr, R, &pw) || pw >= 4096)
     for (int64_t m = 0; m < M; ++m) {
-        const float* const row = (const float*)g->data + m * W * R * 2;
-        unsigned char* used = (unsigned char*)scratch_f32((size_t)(W * R) / 4 + 4);
-        for (int64_t c = 0; c < W * R; ++c) used[c] = 0;
+        const float* const row = (const float*)g->data + m * wr2;
+        unsigned char* used = (unsigned char*)scratch_f32((size_t)wr / 4 + 4);
+        for (int64_t c = 0; c < wr; ++c) used[c] = 0;
         for (int64_t r = 0; r < R; ++r) {
             int64_t best = -1;
             float bv = 0.0f;
             int32_t bid = 0;
-            for (int64_t c = 0; c < W * R; ++c) {
+            for (int64_t c = 0; c < wr; ++c) {
                 if (used[c]) continue;
                 int32_t id;
                 std::memcpy(&id, row + c * 2, sizeof id);
@@ -1551,13 +1601,18 @@ AVX_KERNEL(pair_argmax) {
     const RadTensor *p = &a->t[0], *idx = &a->t[1];
     const RadTensor* val = rad_arg_in(a, 2);
     const int64_t n = p_int(a, "n", 0);
-    if (n <= 0) return RAD_E_SHAPE;
+    int64_t n2 = 0, p_nel = 0, mn2 = 0, idx_nel = 0, val_nel = 0, pw = 0;
+    if (n <= 0 || !mul2_ok(n, 2, &n2)) return RAD_E_SHAPE;
     if (p->dtype != RAD_F32) return RAD_E_DTYPE;   /* the id is carried by bit pattern */
-    const int64_t M = numel(p) / (n * 2);
-    if (M <= 0 || numel(idx) < M || (val && numel(val) < M)) return RAD_E_SHAPE;
+    if (!numel_ok(p, &p_nel)) return RAD_E_SHAPE;
+    const int64_t M = p_nel / n2;
+    if (M <= 0 || !mul2_ok(M, n2, &mn2) || p_nel < mn2 ||
+        !numel_ok(idx, &idx_nel) || idx_nel < M ||
+        (val && (!numel_ok(val, &val_nel) || val_nel < M)))
+        return RAD_E_SHAPE;
     const float* const pf = (const float*)p->data;
 
-    AVX_PARALLEL_FOR_IF(M * n >= 4096)
+    AVX_PARALLEL_FOR_IF(!mul2_ok(M, n, &pw) || pw >= 4096)
     for (int64_t m = 0; m < M; ++m) {
         int32_t bid = -1;
         float   bv  = -INFINITY;

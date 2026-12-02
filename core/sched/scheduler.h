@@ -212,7 +212,8 @@ public:
      * resolve one here. */
     int  init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCache* pc,
               const std::vector<BatchBuilder::RankIO>& ranks,
-              const ChunkGeometry* geo = nullptr);
+              const ChunkGeometry* geo = nullptr,
+              CvecCastState* cvec_cast = nullptr);
 
     /* The batch the last build produced for one rank; see BatchBuilder::batch_for. */
     const RadBatch* batch_for(int rank) const { return builder_.batch_for(rank); }

@@ -1159,6 +1159,8 @@ extern "C" int r4d_rad_act_mul(const RadArgs* a, RadStream s) {
     const long long b_ld = r4d_rows_pitch(B, n, &Mb);
     if (y_ld < 0 || a_ld < 0 || b_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (M <= 0 || Ma < M || Mb < M) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_i32_ok(M) || !r4d_i32_ok(n) || !r4d_i32_ok(a_ld) || !r4d_i32_ok(b_ld) || !r4d_i32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
     return enc_status(r4d_act_mul_bf16(r4d_addr(A), r4d_addr(B), r4d_addr(Y), (int)M, (int)n, ai,
                                        (int)a_ld, (int)b_ld, (int)y_ld, (long)(uintptr_t)s));
 }
@@ -1171,15 +1173,18 @@ extern "C" int r4d_rad_seg_mean(const RadArgs* a, RadStream s) {
     if (!X || !cu || !Y) return R4D_NO(RAD_E_INVAL);
     R4D_NEED(dt_bf16(X));
     R4D_NEED(dt_bf16(Y));
-    if (cu->dtype != RAD_I32 || !r4d_contig(cu) || r4d_numel(cu) < 2) return R4D_NO(RAD_E_SHAPE);
+    const long long cu_nel = r4d_numel(cu);
+    if (cu->dtype != RAD_I32 || !r4d_contig(cu) || cu_nel < 2) return R4D_NO(RAD_E_SHAPE);
     const long long n = r4d_geti_or(a, "n", r4d_dim(Y, (int)Y->rank - 1));
     if (n <= 0) return R4D_NO(RAD_E_SHAPE);
-    const long long S = r4d_numel(cu) - 1;
+    const long long S = cu_nel - 1;
     long long Mx = 0, My = 0;
     const long long x_ld = r4d_rows_pitch(X, n, &Mx);
     const long long y_ld = r4d_rows_pitch(Y, n, &My);
     if (x_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (My < S) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_i32_ok(S) || !r4d_i32_ok(n) || !r4d_i32_ok(x_ld) || !r4d_i32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
     return enc_status(r4d_seg_mean_bf16(r4d_addr(X), r4d_addr(cu), r4d_addr(Y), (int)S, (int)n,
                                         (int)x_ld, (int)y_ld, (long)(uintptr_t)s));
 }
@@ -1194,15 +1199,18 @@ extern "C" int r4d_rad_seg_softmax_pool(const RadArgs* a, RadStream s) {
     R4D_NEED(dt_bf16(V));
     R4D_NEED(dt_bf16(Y));
     if (!r4d_contig(Sc)) return R4D_NO(RAD_E_STRIDE);
-    if (cu->dtype != RAD_I32 || !r4d_contig(cu) || r4d_numel(cu) < 2) return R4D_NO(RAD_E_SHAPE);
+    const long long cu_nel = r4d_numel(cu);
+    if (cu->dtype != RAD_I32 || !r4d_contig(cu) || cu_nel < 2) return R4D_NO(RAD_E_SHAPE);
     const long long n = r4d_geti_or(a, "n", r4d_dim(Y, (int)Y->rank - 1));
     if (n <= 0) return R4D_NO(RAD_E_SHAPE);
-    const long long S = r4d_numel(cu) - 1;
+    const long long S = cu_nel - 1;
     long long Mv = 0, My = 0;
     const long long v_ld = r4d_rows_pitch(V, n, &Mv);
     const long long y_ld = r4d_rows_pitch(Y, n, &My);
     if (v_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (My < S || r4d_numel(Sc) < Mv) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_i32_ok(S) || !r4d_i32_ok(n) || !r4d_i32_ok(v_ld) || !r4d_i32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
     return enc_status(r4d_seg_softmax_pool_bf16(r4d_addr(Sc), r4d_addr(V), r4d_addr(cu),
                                                 r4d_addr(Y), (int)S, (int)n, (int)v_ld,
                                                 (int)y_ld, (long)(uintptr_t)s));
@@ -1214,6 +1222,8 @@ enum { QN_QKV = 0, QN_POS, QN_QW, QN_KW };
 static int parse_ints(const char* v, int* out, int max) {
     int n = 0;
     while (v && *v && n < max) {
+        while (*v == ' ' || *v == '\t' || *v == '\n' || *v == '\r' || *v == ',') ++v;
+        if (!*v) break;
         char* end = nullptr;
         const long x = std::strtol(v, &end, 10);
         if (end == v) break;
@@ -1251,7 +1261,10 @@ extern "C" int r4d_rad_qk_norm_rope(const RadArgs* a, RadStream s) {
      * pitch). */
     if (rot > 0 && !pos) return R4D_NO(RAD_E_INVAL);
     if (pos && pos->dtype != RAD_I32 && pos->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
-    if (pos && (pos->rank == 2 ? pos->stride[1] != 1 : !r4d_contig(pos)))
+    if (pos && (pos->rank == 2
+                    ? (pos->shape[0] < 1 || pos->shape[1] < 1 || pos->stride[1] != 1 ||
+                       pos->stride[0] < pos->shape[1])
+                    : !r4d_contig(pos)))
         return R4D_NO(RAD_E_STRIDE);
     const int pos_f32 = pos && pos->dtype == RAD_F32;
     const char* mode = r4d_gets(a, "mode");
@@ -1305,15 +1318,21 @@ extern "C" int r4d_rad_qk_norm_rope(const RadArgs* a, RadStream s) {
             return R4D_NO(RAD_E_SHAPE);
         M = r4d_numel(pos);
     }
-    const long long width = (nh + 2 * nkv) * hd;
+    long long nkv2 = 0, ntot = 0, width = 0;
+    if (!r4d_mul_ok(2LL, nkv, &nkv2) || !r4d_add_ok(nh, nkv2, &ntot) ||
+        !r4d_mul_ok(ntot, hd, &width))
+        return R4D_NO(RAD_E_SHAPE);
     long long Mq = 0;
     const long long ld = r4d_rows_pitch(qkv, width, &Mq);
     if (ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (rot == 0 && !pos) M = Mq;
-    if (M <= 0 || Mq < M) return R4D_NO(RAD_E_SHAPE);
+    const long long v_norm = r4d_geti_or(a, "v_norm", 0);
+    if (M <= 0 || Mq < M || !r4d_i32_ok(M) || !r4d_i32_ok(nh) || !r4d_i32_ok(nkv) ||
+        !r4d_i32_ok(ld) || !r4d_i32_ok(pplane) || !r4d_i32_ok(v_norm))
+        return R4D_NO(RAD_E_SHAPE);
     const int e = r4d_qk_norm_rope_bf16(r4d_addr(qkv), r4d_addr(pos), r4d_addr(qw), r4d_addr(kw),
                                         (int)M, (int)hd, (int)nh, (int)nkv, (int)rot, md,
-                                        (int)r4d_geti_or(a, "v_norm", 0),
+                                        (int)v_norm,
                                         (float)r4d_getf(a, "theta", 10000.0),
                                         (float)r4d_getf(a, "eps", 1e-6),
                                         (float)r4d_getf(a, "scale", 1.0),
@@ -1338,6 +1357,9 @@ extern "C" int r4d_rad_pool_rows(const RadArgs* a, RadStream s) {
     const long long y_ld = r4d_rows_pitch(Y, n, &My);
     if (x_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (Mx <= 0 || Mx % k || My < Mx / k) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_i32_ok(Mx / k) || !r4d_i32_ok(n) || !r4d_i32_ok(k) || !r4d_i32_ok(x_ld) ||
+        !r4d_i32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
     return enc_status(r4d_pool_rows_bf16(r4d_addr(X), r4d_addr(Y), (int)(Mx / k), (int)n, (int)k,
                                          (float)r4d_getf(a, "mult", 1.0), (int)x_ld, (int)y_ld,
                                          (long)(uintptr_t)s));
@@ -1357,6 +1379,9 @@ extern "C" int r4d_rad_pool_cols(const RadArgs* a, RadStream s) {
     const long long y_ld = r4d_rows_pitch(Y, n / k, &My);
     if (x_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (M <= 0 || My < M) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_i32_ok(M) || !r4d_i32_ok(n) || !r4d_i32_ok(k) || !r4d_i32_ok(x_ld) ||
+        !r4d_i32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
     return enc_status(r4d_pool_cols_bf16(r4d_addr(X), r4d_addr(Y), (int)M, (int)n, (int)k,
                                          (float)r4d_getf(a, "mult", 1.0), (int)x_ld, (int)y_ld,
                                          (long)(uintptr_t)s));
@@ -1369,14 +1394,19 @@ extern "C" int r4d_rad_point_fourier(const RadArgs* a, RadStream s) {
     if (!X || !Y) return R4D_NO(RAD_E_INVAL);
     if (X->dtype != RAD_F32 || Y->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
     const long long n = r4d_geti_or(a, "n", 0), F = r4d_geti_or(a, "freqs", 0);
-    if (n <= 0 || F <= 0 || F > 30) return R4D_NO(RAD_E_SHAPE);
+    const long long pi_arg = r4d_geti_or(a, "pi", 0);
+    long long yn = 0;
+    if (n <= 0 || F <= 0 || F > 30 || !r4d_mul_ok(n, 2 * F + 1, &yn)) return R4D_NO(RAD_E_SHAPE);
     long long M = 0, My = 0;
     const long long x_ld = r4d_rows_pitch(X, n, &M);
-    const long long y_ld = r4d_rows_pitch(Y, n * (2 * F + 1), &My);
+    const long long y_ld = r4d_rows_pitch(Y, yn, &My);
     if (x_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (M <= 0 || My < M) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_i32_ok(M) || !r4d_i32_ok(n) || !r4d_i32_ok(x_ld) || !r4d_i32_ok(y_ld) ||
+        !r4d_i32_ok(pi_arg))
+        return R4D_NO(RAD_E_SHAPE);
     return enc_status(r4d_point_fourier_f32(r4d_addr(X), r4d_addr(Y), (int)M, (int)n, (int)F,
-                                           (int)r4d_geti_or(a, "pi", 0), (int)x_ld, (int)y_ld,
+                                           (int)pi_arg, (int)x_ld, (int)y_ld,
                                            (long)(uintptr_t)s));
 }
 
@@ -1394,6 +1424,8 @@ extern "C" int r4d_rad_cast_widen(const RadArgs* a, RadStream s) {
     const long long x_ld = r4d_rows_pitch(x, n, &Mx);
     if (y_ld < 0 || x_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (M <= 0 || Mx < M) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_i32_ok(M) || !r4d_i32_ok(n) || !r4d_i32_ok(x_ld) || !r4d_i32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
     return enc_status(r4d_widen_bf16_f32(r4d_addr(x), r4d_addr(y), (int)M, (int)n, (int)x_ld,
                                          (int)y_ld, (long)(uintptr_t)s));
 }
@@ -1412,6 +1444,8 @@ extern "C" int r4d_rad_cast_f16(const RadArgs* a, RadStream s) {
     const long long x_ld = r4d_rows_pitch(x, n, &Mx);
     if (y_ld < 0 || x_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (M <= 0 || Mx < M) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_i32_ok(M) || !r4d_i32_ok(n) || !r4d_i32_ok(x_ld) || !r4d_i32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
     return enc_status(r4d_narrow_bf16_f16(r4d_addr(x), r4d_addr(y), (int)M, (int)n, (int)x_ld,
                                           (int)y_ld, (long)(uintptr_t)s));
 }
@@ -1430,6 +1464,8 @@ extern "C" int r4d_rad_cast_bf16(const RadArgs* a, RadStream s) {
     const long long x_ld = r4d_rows_pitch(x, n, &Mx);
     if (y_ld < 0 || x_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (M <= 0 || Mx < M) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_i32_ok(M) || !r4d_i32_ok(n) || !r4d_i32_ok(x_ld) || !r4d_i32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
     return enc_status(narrow_f32_bf16_emit(r4d_addr(x), r4d_addr(y), (int)M, (int)n, (int)x_ld,
                                            (int)y_ld, (long)(uintptr_t)s,
                                            r4d_geti_or(a, "chain", 0) != 0));
@@ -1450,6 +1486,8 @@ extern "C" int r4d_rad_relu(const RadArgs* a, RadStream s) {
     const long long x_ld = r4d_rows_pitch(X, n, &Mx);
     if (y_ld < 0 || x_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (M <= 0 || Mx < M) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_i32_ok(M) || !r4d_i32_ok(n) || !r4d_i32_ok(x_ld) || !r4d_i32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
     return enc_status(r4d_relu_bf16(r4d_addr(X), r4d_addr(Y), (int)M, (int)n, (int)x_ld, (int)y_ld,
                                     (long)(uintptr_t)s));
 }
@@ -1471,7 +1509,11 @@ extern "C" int r4d_rad_silu(const RadArgs* a, RadStream s) {
     if (y_ld < 0 || x_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (M <= 0 || Mx < M) return R4D_NO(RAD_E_SHAPE);
     if (x_f32) {
-        const uint64_t total = (uint64_t)M * (uint64_t)n;
+        long long tot_ll = 0;
+        if (!r4d_u32_ok(n) || !r4d_u32_ok(x_ld) || !r4d_u32_ok(y_ld) ||
+            !r4d_mul_ok(M, n, &tot_ll))
+            return R4D_NO(RAD_E_SHAPE);
+        const uint64_t total = (uint64_t)tot_ll;
         const dim3 grid((uint32_t)std::min<uint64_t>((total + kThreads - 1) / kThreads, 65536u));
         if (Y->dtype == RAD_F32)
             hipLaunchKernelGGL(silu_f32_kernel<float>, grid, dim3(kThreads), 0, (hipStream_t)s,
@@ -1483,6 +1525,8 @@ extern "C" int r4d_rad_silu(const RadArgs* a, RadStream s) {
                                (uint32_t)x_ld, (uint32_t)y_ld, total);
         return enc_status(hipGetLastError() == hipSuccess ? 0 : -4);
     }
+    if (!r4d_i32_ok(M) || !r4d_i32_ok(n) || !r4d_i32_ok(x_ld) || !r4d_i32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
     return enc_status(r4d_silu_bf16(r4d_addr(X), r4d_addr(Y), (int)M, (int)n, (int)x_ld, (int)y_ld,
                                     (long)(uintptr_t)s));
 }
@@ -1500,6 +1544,8 @@ extern "C" int r4d_rad_gelu(const RadArgs* a, RadStream s) {
     const long long x_ld = r4d_rows_pitch(X, n, &Mx);
     if (y_ld < 0 || x_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (M <= 0 || Mx < M) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_i32_ok(M) || !r4d_i32_ok(n) || !r4d_i32_ok(x_ld) || !r4d_i32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
     return enc_status(r4d_gelu_bf16(r4d_addr(X), r4d_addr(Y), (int)M, (int)n, (int)x_ld, (int)y_ld,
                                     (long)(uintptr_t)s));
 }
@@ -1522,6 +1568,8 @@ extern "C" int r4d_rad_clamp(const RadArgs* a, RadStream s) {
     const long long x_ld = r4d_rows_pitch(X, n, &Mx);
     if (y_ld < 0 || x_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (M <= 0 || Mx < M) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_i32_ok(M) || !r4d_i32_ok(n) || !r4d_i32_ok(x_ld) || !r4d_i32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
     return enc_status(r4d_clamp_bf16(r4d_addr(X), r4d_addr(L), r4d_addr(H), L->dtype == RAD_F32,
                                      r4d_addr(Y), (int)M, (int)n, (int)x_ld, (int)y_ld,
                                      (long)(uintptr_t)s));
@@ -1539,37 +1587,53 @@ extern "C" int r4d_rad_conv2d(const RadArgs* a, RadStream s) {
     R4D_NEED(dt_bf16(Wt));
     R4D_NEED(dt_bf16(Y));
     if (B && (dt_bf16(B) != RAD_OK || !r4d_contig(B))) return R4D_NO(RAD_E_DTYPE);
-    if (cu->dtype != RAD_I32 || !r4d_contig(cu) || r4d_numel(cu) < 2) return R4D_NO(RAD_E_SHAPE);
+    const long long cu_nel = r4d_numel(cu);
+    if (cu->dtype != RAD_I32 || !r4d_contig(cu) || cu_nel < 2) return R4D_NO(RAD_E_SHAPE);
     if (V && (V->dtype != RAD_I32 || !r4d_contig(V))) return R4D_NO(RAD_E_DTYPE);
     if (!r4d_contig(Wt)) return R4D_NO(RAD_E_STRIDE);
+    const long long W    = r4d_geti_or(a, "width", 0);
+    const long long cin  = r4d_geti_or(a, "cin", 0);
+    const long long cout = r4d_geti_or(a, "cout", 0);
+    const long long kh   = r4d_geti_or(a, "kh", 0);
+    const long long kw   = r4d_geti_or(a, "kw", 0);
+    const long long st   = r4d_geti_or(a, "stride", 1);
+    const long long pad  = r4d_geti_or(a, "pad", 0);
+    const long long cdiv = r4d_geti_or(a, "cu_div", 1);
+    const long long vst  = r4d_geti_or(a, "valid_stride", 1);
+    if (W <= 0 || cin <= 0 || cout <= 0 || kh <= 0 || kw <= 0 || st <= 0 || pad < 0 ||
+        cdiv <= 0 || vst <= 0 || !r4d_i32_ok(W) || !r4d_i32_ok(cin) || !r4d_i32_ok(cout) ||
+        !r4d_i32_ok(kh) || !r4d_i32_ok(kw) || !r4d_i32_ok(st) || !r4d_i32_ok(pad) ||
+        !r4d_i32_ok(cdiv) || !r4d_i32_ok(vst))
+        return R4D_NO(RAD_E_SHAPE);
+    const long long S = cu_nel - 1;
+    const long long wo_num = W + 2 * pad - kw;
+    if (wo_num < 0) return R4D_NO(RAD_E_SHAPE);
+    const long long Wo = wo_num / st + 1;
+    long long w_need = 0, wcin = 0, wocout = 0;
+    long long cikh = 0, cikhkw = 0;
+    const long long wt_nel = r4d_numel(Wt);
+    if (!r4d_i32_ok(Wo) || !r4d_i32_ok(S) || !r4d_mul3_ok(cin, kh, kw, &cikhkw) ||
+        !r4d_mul_ok(cout, cikhkw, &w_need) || wt_nel < w_need ||
+        !r4d_mul_ok(W, cin, &wcin) || !r4d_mul_ok(Wo, cout, &wocout))
+        return R4D_NO(RAD_E_SHAPE);
+    (void)cikh;
     ConvGeom g{};
-    g.W = (int)r4d_geti_or(a, "width", 0);
-    g.cin = (int)r4d_geti_or(a, "cin", 0);
-    g.cout = (int)r4d_geti_or(a, "cout", 0);
-    g.kh = (int)r4d_geti_or(a, "kh", 0);
-    g.kw = (int)r4d_geti_or(a, "kw", 0);
-    g.st = (int)r4d_geti_or(a, "stride", 1);
-    g.pad = (int)r4d_geti_or(a, "pad", 0);
-    g.cdiv = (int)r4d_geti_or(a, "cu_div", 1);
-    g.vst = (int)r4d_geti_or(a, "valid_stride", 1);
+    g.W = (int)W; g.cin = (int)cin; g.cout = (int)cout; g.kh = (int)kh; g.kw = (int)kw;
+    g.st = (int)st; g.pad = (int)pad; g.cdiv = (int)cdiv; g.vst = (int)vst;
     g.tl = r4d_geti_or(a, "t_last", 0) != 0 ? 1 : 0;
     const char* act = r4d_gets(a, "act");
     if (!act) act = "none";
     g.gelu = !std::strcmp(act, "gelu") ? 1 : 0;
     if (!g.gelu && std::strcmp(act, "none")) return R4D_NO(RAD_E_UNSUPPORTED);
-    if (g.W <= 0 || g.cin <= 0 || g.cout <= 0 || g.kh <= 0 || g.kw <= 0 || g.st <= 0 || g.pad < 0 ||
-        g.cdiv <= 0 || g.vst <= 0)
-        return R4D_NO(RAD_E_SHAPE);
-    g.Wo = (g.W + 2 * g.pad - g.kw) / g.st + 1;
-    g.S = (int)(r4d_numel(cu) - 1);
-    if (g.Wo <= 0 || r4d_numel(Wt) < (long long)g.cout * g.cin * g.kh * g.kw)
-        return R4D_NO(RAD_E_SHAPE);
+    g.Wo = (int)Wo;
+    g.S = (int)S;
     if (B && r4d_numel(B) < g.cout) return R4D_NO(RAD_E_SHAPE);
     long long Mx = 0, My = 0;
-    const long long x_ld = r4d_rows_pitch(X, (long long)g.W * g.cin, &Mx);
-    const long long y_ld = r4d_rows_pitch(Y, (long long)g.Wo * g.cout, &My);
+    const long long x_ld = r4d_rows_pitch(X, wcin, &Mx);
+    const long long y_ld = r4d_rows_pitch(Y, wocout, &My);
     if (x_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
-    if (Mx <= 0 || My <= 0) return R4D_NO(RAD_E_SHAPE);
+    if (Mx <= 0 || My <= 0 || !r4d_i32_ok(My) || !r4d_i32_ok(x_ld) || !r4d_i32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
     return enc_status(r4d_conv2d_bf16(r4d_addr(X), r4d_addr(Wt), r4d_addr(cu), V ? r4d_addr(V) : 0,
                                       B ? r4d_addr(B) : 0, r4d_addr(Y), (int)My, &g, (int)x_ld,
                                       (int)y_ld, (long)(uintptr_t)s));
@@ -1583,30 +1647,43 @@ extern "C" int r4d_rad_conv2d_unfold(const RadArgs* a, RadStream s) {
     if (!X || !cu || !Y) return R4D_NO(RAD_E_INVAL);
     R4D_NEED(dt_bf16(X));
     R4D_NEED(dt_bf16(Y));
-    if (cu->dtype != RAD_I32 || !r4d_contig(cu) || r4d_numel(cu) < 2) return R4D_NO(RAD_E_SHAPE);
+    const long long cu_nel = r4d_numel(cu);
+    if (cu->dtype != RAD_I32 || !r4d_contig(cu) || cu_nel < 2) return R4D_NO(RAD_E_SHAPE);
     if (V && (V->dtype != RAD_I32 || !r4d_contig(V))) return R4D_NO(RAD_E_DTYPE);
-    ConvGeom g{};
-    g.W = (int)r4d_geti_or(a, "width", 0);
-    g.cin = (int)r4d_geti_or(a, "cin", 0);
-    g.cout = 1;
-    g.kh = (int)r4d_geti_or(a, "kh", 0);
-    g.kw = (int)r4d_geti_or(a, "kw", 0);
-    g.st = (int)r4d_geti_or(a, "stride", 1);
-    g.pad = (int)r4d_geti_or(a, "pad", 0);
-    g.cdiv = (int)r4d_geti_or(a, "cu_div", 1);
-    g.vst = (int)r4d_geti_or(a, "valid_stride", 1);
-    g.tl = r4d_geti_or(a, "t_last", 0) != 0 ? 1 : 0;
-    if (g.W <= 0 || g.cin <= 0 || g.kh <= 0 || g.kw <= 0 || g.st <= 0 || g.pad < 0 ||
-        g.cdiv <= 0 || g.vst <= 0)
+    const long long W    = r4d_geti_or(a, "width", 0);
+    const long long cin  = r4d_geti_or(a, "cin", 0);
+    const long long kh   = r4d_geti_or(a, "kh", 0);
+    const long long kw   = r4d_geti_or(a, "kw", 0);
+    const long long st   = r4d_geti_or(a, "stride", 1);
+    const long long pad  = r4d_geti_or(a, "pad", 0);
+    const long long cdiv = r4d_geti_or(a, "cu_div", 1);
+    const long long vst  = r4d_geti_or(a, "valid_stride", 1);
+    if (W <= 0 || cin <= 0 || kh <= 0 || kw <= 0 || st <= 0 || pad < 0 ||
+        cdiv <= 0 || vst <= 0 || !r4d_i32_ok(W) || !r4d_i32_ok(cin) ||
+        !r4d_i32_ok(kh) || !r4d_i32_ok(kw) || !r4d_i32_ok(st) || !r4d_i32_ok(pad) ||
+        !r4d_i32_ok(cdiv) || !r4d_i32_ok(vst))
         return R4D_NO(RAD_E_SHAPE);
-    g.Wo = (g.W + 2 * g.pad - g.kw) / g.st + 1;
-    g.S = (int)(r4d_numel(cu) - 1);
-    if (g.Wo <= 0) return R4D_NO(RAD_E_SHAPE);
+    const long long S = cu_nel - 1;
+    const long long wo_num = W + 2 * pad - kw;
+    if (wo_num < 0) return R4D_NO(RAD_E_SHAPE);
+    const long long Wo = wo_num / st + 1;
+    long long wcin = 0, ywidth = 0;
+    if (!r4d_i32_ok(Wo) || !r4d_i32_ok(S) || !r4d_mul_ok(W, cin, &wcin) ||
+        !r4d_mul3_ok(cin, kh, kw, &ywidth))
+        return R4D_NO(RAD_E_SHAPE);
+    ConvGeom g{};
+    g.W = (int)W; g.cin = (int)cin; g.cout = 1; g.kh = (int)kh; g.kw = (int)kw;
+    g.st = (int)st; g.pad = (int)pad; g.cdiv = (int)cdiv; g.vst = (int)vst;
+    g.tl = r4d_geti_or(a, "t_last", 0) != 0 ? 1 : 0;
+    g.Wo = (int)Wo;
+    g.S = (int)S;
     long long Mx = 0, My = 0;
-    const long long x_ld = r4d_rows_pitch(X, (long long)g.W * g.cin, &Mx);
-    const long long y_ld = r4d_rows_pitch(Y, (long long)g.cin * g.kh * g.kw, &My);
+    const long long x_ld = r4d_rows_pitch(X, wcin, &Mx);
+    const long long y_ld = r4d_rows_pitch(Y, ywidth, &My);
     if (x_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
-    if (Mx <= 0 || My <= 0 || My % g.Wo) return R4D_NO(RAD_E_SHAPE);
+    if (Mx <= 0 || My <= 0 || My % g.Wo || !r4d_i32_ok(My / g.Wo) || !r4d_i32_ok(x_ld) ||
+        !r4d_i32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
     return enc_status(r4d_conv2d_unfold_bf16(r4d_addr(X), r4d_addr(cu), V ? r4d_addr(V) : 0,
                                              r4d_addr(Y), (int)(My / g.Wo), &g, (int)x_ld,
                                              (int)y_ld, (long)(uintptr_t)s));
@@ -1623,20 +1700,27 @@ extern "C" int r4d_rad_conv1d_dw(const RadArgs* a, RadStream s) {
     R4D_NEED(dt_bf16(Wt));
     R4D_NEED(dt_bf16(Y));
     if (B && B->dtype != RAD_BF16 && B->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
-    if (cu->dtype != RAD_I32 || !r4d_contig(cu) || r4d_numel(cu) < 2) return R4D_NO(RAD_E_SHAPE);
+    const long long cu_nel = r4d_numel(cu);
+    if (cu->dtype != RAD_I32 || !r4d_contig(cu) || cu_nel < 2) return R4D_NO(RAD_E_SHAPE);
     if (!r4d_contig(Wt) || (B && !r4d_contig(B))) return R4D_NO(RAD_E_STRIDE);
     const long long C = r4d_geti_or(a, "n", 0), K = r4d_geti_or(a, "k", 0);
     const long long cdiv = r4d_geti_or(a, "cu_div", 1);
-    if (C <= 0 || K <= 0 || cdiv <= 0 || r4d_numel(Wt) < C * K || (B && r4d_numel(B) < C))
+    long long ck = 0;
+    const long long wt_nel = r4d_numel(Wt);
+    if (C <= 0 || K <= 0 || cdiv <= 0 || !r4d_mul_ok(C, K, &ck) || wt_nel < ck ||
+        (B && r4d_numel(B) < C))
         return R4D_NO(RAD_E_SHAPE);
     long long Mx = 0, My = 0;
     const long long x_ld = r4d_rows_pitch(X, C, &Mx);
     const long long y_ld = r4d_rows_pitch(Y, C, &My);
     if (x_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
-    if (My <= 0 || Mx < My) return R4D_NO(RAD_E_SHAPE);
+    const long long S = cu_nel - 1;
+    if (My <= 0 || Mx < My || !r4d_i32_ok(My) || !r4d_i32_ok(C) || !r4d_i32_ok(K) ||
+        !r4d_i32_ok(cdiv) || !r4d_i32_ok(S) || !r4d_i32_ok(x_ld) || !r4d_i32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
     return enc_status(r4d_conv1d_dw_bf16(r4d_addr(X), r4d_addr(Wt), r4d_addr(cu), r4d_addr(Y),
                                          (int)My, (int)C, (int)K, (int)cdiv,
-                                         (int)(r4d_numel(cu) - 1), (int)x_ld, (int)y_ld,
+                                         (int)S, (int)x_ld, (int)y_ld,
                                          (long)(uintptr_t)s, B ? r4d_addr(B) : 0,
                                          B && B->dtype == RAD_F32 ? 1 : 0));
 }
@@ -1650,7 +1734,8 @@ extern "C" int r4d_rad_rel_sinusoid(const RadArgs* a, RadStream s) {
     long long M = 0;
     const long long y_ld = r4d_rows_pitch(Y, n, &M);
     if (y_ld < 0) return R4D_NO(RAD_E_STRIDE);
-    if (M <= 0) return R4D_NO(RAD_E_SHAPE);
+    if (M <= 0 || !r4d_i32_ok(M) || !r4d_i32_ok(n) || !r4d_i32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
     /* Round through float, as libref reads the parameter, so both agree. */
     const double mt = (double)(float)r4d_getf(a, "max_timescale", 10000.0);
     return enc_status(r4d_rel_sinusoid_bf16(r4d_addr(Y), (int)M, (int)n, mt, (int)y_ld,
@@ -1662,16 +1747,20 @@ extern "C" int r4d_rad_seg_sinusoid(const RadArgs* a, RadStream s) {
     const RadTensor* Y  = r4d_opt(a, 1);
     if (!cu || !Y) return R4D_NO(RAD_E_INVAL);
     R4D_NEED(dt_bf16(Y));
-    if (cu->dtype != RAD_I32 || !r4d_contig(cu) || r4d_numel(cu) < 2) return R4D_NO(RAD_E_SHAPE);
+    const long long cu_nel = r4d_numel(cu);
+    if (cu->dtype != RAD_I32 || !r4d_contig(cu) || cu_nel < 2) return R4D_NO(RAD_E_SHAPE);
     const long long n = r4d_geti_or(a, "n", 0), period = r4d_geti_or(a, "period", 0);
     const long long cdiv = r4d_geti_or(a, "cu_div", 1);
     if (n <= 0 || (n & 1) || period <= 0 || cdiv <= 0) return R4D_NO(RAD_E_SHAPE);
     long long M = 0;
     const long long y_ld = r4d_rows_pitch(Y, n, &M);
     if (y_ld < 0) return R4D_NO(RAD_E_STRIDE);
-    if (M <= 0) return R4D_NO(RAD_E_SHAPE);
+    const long long S = cu_nel - 1;
+    if (M <= 0 || !r4d_i32_ok(S) || !r4d_i32_ok(M) || !r4d_i32_ok(n) ||
+        !r4d_i32_ok(period) || !r4d_i32_ok(cdiv) || !r4d_i32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
     const double mt = (double)(float)r4d_getf(a, "max_timescale", 10000.0);
-    return enc_status(r4d_seg_sinusoid_bf16(r4d_addr(cu), (int)(r4d_numel(cu) - 1), r4d_addr(Y),
+    return enc_status(r4d_seg_sinusoid_bf16(r4d_addr(cu), (int)S, r4d_addr(Y),
                                             (int)M, (int)n, (int)period, (int)cdiv, mt, (int)y_ld,
                                             (long)(uintptr_t)s));
 }
@@ -1691,26 +1780,35 @@ extern "C" int r4d_rad_attn_local_rel(const RadArgs* a, RadStream s) {
     R4D_NEED(dt_bf16(rk));
     R4D_NEED(dt_bf16(o));
     if (pds->dtype != RAD_BF16 && pds->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
-    if (cu->dtype != RAD_I32 || !r4d_contig(cu) || r4d_numel(cu) < 2) return R4D_NO(RAD_E_SHAPE);
+    const long long cu_nel = r4d_numel(cu);
+    if (cu->dtype != RAD_I32 || !r4d_contig(cu) || cu_nel < 2) return R4D_NO(RAD_E_SHAPE);
     if (!r4d_contig(pds)) return R4D_NO(RAD_E_STRIDE);
     if (r4d_geti_or(a, "right", 0) != 0) return R4D_NO(RAD_E_UNSUPPORTED);
-    LocalRelGeom g{};
-    g.D = (int)r4d_geti_or(a, "head_dim", 0);
-    g.H = (int)r4d_geti_or(a, "n_head", 0);
-    g.L = (int)r4d_geti_or(a, "left", 0);
-    g.cdiv = (int)r4d_geti_or(a, "cu_div", 1);
-    g.cap = (float)r4d_getf(a, "softcap", 0.0);
-    if (g.D <= 0 || g.H <= 0 || g.L < 0 || g.L + 1 > kLrMaxKeys || g.cdiv <= 0 || !(g.cap > 0.0f))
+    const long long D    = r4d_geti_or(a, "head_dim", 0);
+    const long long H    = r4d_geti_or(a, "n_head", 0);
+    const long long L    = r4d_geti_or(a, "left", 0);
+    const long long cdiv = r4d_geti_or(a, "cu_div", 1);
+    const float cap = (float)r4d_getf(a, "softcap", 0.0);
+    if (D <= 0 || H <= 0 || L < 0 || L + 1 > kLrMaxKeys || cdiv <= 0 || !(cap > 0.0f) ||
+        !r4d_i32_ok(D) || !r4d_i32_ok(H) || !r4d_i32_ok(L) || !r4d_i32_ok(cdiv))
         return R4D_NO(RAD_E_SHAPE);
-    const long long Wd = (long long)g.H * g.D;
-    if (r4d_numel(pds) < g.D || r4d_numel(rk) < (long long)(g.L + 1) * Wd) return R4D_NO(RAD_E_SHAPE);
+    long long Wd = 0, rk_need = 0;
+    if (!r4d_mul_ok(H, D, &Wd) || !r4d_mul_ok(L + 1, Wd, &rk_need) ||
+        r4d_numel(pds) < D || r4d_numel(rk) < rk_need)
+        return R4D_NO(RAD_E_SHAPE);
     long long Mq = 0, Mk = 0, Mv = 0, Mr = 0, Mo = 0;
     const long long q_ld = r4d_rows_pitch(q, Wd, &Mq), k_ld = r4d_rows_pitch(k, Wd, &Mk);
     const long long v_ld = r4d_rows_pitch(v, Wd, &Mv), r_ld = r4d_rows_pitch(rk, Wd, &Mr);
     const long long o_ld = r4d_rows_pitch(o, Wd, &Mo);
     if (q_ld < 0 || k_ld < 0 || v_ld < 0 || r_ld < 0 || o_ld < 0) return R4D_NO(RAD_E_STRIDE);
-    if (Mo <= 0 || Mq < Mo || Mk < Mo || Mv < Mo) return R4D_NO(RAD_E_SHAPE);
-    g.S = (int)(r4d_numel(cu) - 1);
+    const long long S = cu_nel - 1;
+    if (Mo <= 0 || Mq < Mo || Mk < Mo || Mv < Mo || !r4d_i32_ok(Mo) || !r4d_i32_ok(S) ||
+        !r4d_u32_ok(q_ld) || !r4d_u32_ok(k_ld) || !r4d_u32_ok(v_ld) || !r4d_u32_ok(r_ld) ||
+        !r4d_u32_ok(o_ld))
+        return R4D_NO(RAD_E_SHAPE);
+    LocalRelGeom g{};
+    g.D = (int)D; g.H = (int)H; g.L = (int)L; g.cdiv = (int)cdiv; g.cap = cap;
+    g.S = (int)S;
     g.pds_f32 = pds->dtype == RAD_F32;
     g.qs = (float)(1.0 / std::sqrt((double)g.D) / std::log(2.0));
     g.ks = (float)(std::log(1.0 + std::exp(1.0)) / std::log(2.0));

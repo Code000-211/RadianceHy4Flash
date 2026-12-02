@@ -68,7 +68,10 @@ float softplus(float v) { return v > 20.0f ? v : std::log1p(std::exp(v)); }
 
 /* The anchor scratch's records: per window token 1 + head_dim + d_state floats behind the count. */
 int64_t anchor_tokens(int64_t P, int64_t Nst) {
-    const int64_t fit = (P * Nst - 1) / (1 + P + Nst);
+    int64_t pn = 0, p_nst = 0, rec = 0;
+    if (!mul2_ok(P, Nst, &pn) || !add2_ok(P, Nst, &p_nst) || !add2_ok(1, p_nst, &rec) || pn < 1)
+        return -1;
+    const int64_t fit = (pn - 1) / rec;
     return fit < 32 ? fit : 32;
 }
 
@@ -88,7 +91,11 @@ int ref_ssd_update(const RadArgs* a, RadStream) {
     const bool anchor = !std::strcmp(form, "anchor");
     if (!anchor && std::strcmp(form, "per_candidate")) return RAD_E_INVAL;
     if (H <= 0 || P <= 0 || Nst <= 0 || G <= 0 || H % G) return RAD_E_SHAPE;
-    const int64_t rec = 1 + P + Nst, deepest = anchor_tokens(P, Nst);
+    int64_t p_nst = 0, rec = 0, hp = 0, gn = 0, nh = 0;
+    if (!add2_ok(P, Nst, &p_nst) || !add2_ok(1, p_nst, &rec) || !mul2_ok(H, P, &hp) ||
+        !mul2_ok(G, Nst, &gn))
+        return RAD_E_SHAPE;
+    const int64_t deepest = anchor_tokens(P, Nst);
     if (anchor && deepest < 1) return RAD_E_SHAPE;
     const auto &x = a->t[0], &B = a->t[1], &C = a->t[2], &dt = a->t[3];
     const auto &alog = a->t[4], &dtb = a->t[5], &dskip = a->t[6], &state = a->t[7];
@@ -97,10 +104,13 @@ int ref_ssd_update(const RadArgs* a, RadStream) {
     const auto& out = a->t[12];
     if (x.rank < 2 || cu.rank != 1 || cu.dtype != RAD_I32 || cu.shape[0] < 2) return RAD_E_SHAPE;
     const int64_t T = x.shape[0], N = cu.shape[0] - 1;
-    if (T < 1) return RAD_E_SHAPE;
+    if (T < 1 || !mul2_ok(N, H, &nh)) return RAD_E_SHAPE;
+    int64_t alog_nel = 0, dtb_nel = 0, dskip_nel = 0;
+    if (!numel_ok(&alog, &alog_nel) || !numel_ok(&dtb, &dtb_nel) || !numel_ok(&dskip, &dskip_nel))
+        return RAD_E_SHAPE;
     if (!headed(x, T, H, P) || !headed(B, T, G, Nst) || !headed(C, T, G, Nst) ||
-        !headed(dt, T, H, 1) || !headed(out, T, H, P) || numel(&alog) != H || numel(&dtb) != H ||
-        numel(&dskip) != H || state.rank != 4 || state.dtype != RAD_F32 || state.shape[1] != H ||
+        !headed(dt, T, H, 1) || !headed(out, T, H, P) || alog_nel != H || dtb_nel != H ||
+        dskip_nel != H || state.rank != 4 || state.dtype != RAD_F32 || state.shape[1] != H ||
         state.shape[2] != P || state.shape[3] != Nst || idx.dtype != RAD_I32 || idx.rank != 2 ||
         idx.shape[0] < N || idx.shape[1] < 1 ||
         (accepted && (accepted->dtype != RAD_I32 || numel(accepted) < N)) ||

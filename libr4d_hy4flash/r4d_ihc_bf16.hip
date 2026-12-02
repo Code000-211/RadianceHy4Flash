@@ -283,7 +283,8 @@ extern "C" int r4d_rad_ihc_pre(const RadArgs* a, RadStream s) {
         if (pp < 0) return R4D_NO(RAD_E_STRIDE);
     }
     if (M < 1 || M > 65535 || Mx != M || (has_post && Mp != M)) return R4D_NO(RAD_E_SHAPE);
-    if (fn->rank != 2 || fn->shape[0] != rows || fn->shape[1] != W || fn->stride[1] != 1)
+    if (fn->rank != 2 || fn->shape[0] != rows || fn->shape[1] != W || fn->stride[1] != 1 ||
+        fn->stride[0] < W)
         return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(sc) != (has_post ? 2 : 1) || r4d_numel(bs) != rows) return R4D_NO(RAD_E_SHAPE);
     if (!r4d_contig(sc) || !r4d_contig(bs)) return R4D_NO(RAD_E_STRIDE);
@@ -446,7 +447,7 @@ int r4d_ihc_junction_args(const RadArgs* a, r4d_ihc::R4dIhcJunction* o) {
     if (tail) {
         const RadTensor* fn = t[IJ_FN];
         if (fn->rank != 2 || fn->shape[0] != rows || fn->shape[1] != W || fn->stride[1] != 1 ||
-            fn->stride[0] % 4 || ((uintptr_t)fn->data & 15))
+            fn->stride[0] < W || fn->stride[0] % 4 || ((uintptr_t)fn->data & 15))
             return RAD_E_SHAPE;
         if (r4d_numel(t[IJ_SCALE]) != (post ? 2 : 1) || r4d_numel(t[IJ_BASE]) != rows ||
             !r4d_contig(t[IJ_SCALE]) || !r4d_contig(t[IJ_BASE]))

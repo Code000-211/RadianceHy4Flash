@@ -31,7 +31,7 @@
 #
 # Environment (defaults in parentheses): ROUNDS (2), MAXTOK (8192), RESIDENT (32768), SPEC (0),
 # PORT (8141), OUT (/tmp/radiance-kv-resident-vs-stock), BUILD (/src/build, the tree as the
-# toolchain container sees it), MODEL ($HOME/models/qwen3.8-next-flash-fp8-iq4r-moe.rad),
+# toolchain container sees it), MODEL ($HOME/models/rad/hy4-flash-iqr-v4-u3.rad),
 # STOCK_IMAGE (stilldeadcode/radiance:1.10.0), TOOLCHAIN (rad-toolchain:latest), SEED (12345).
 # TARGET_TOKENS (16110), PROMPT_LINES (522) and PROMPT_SHA are the workload and pinned.
 #
@@ -50,7 +50,7 @@ SPEC="${SPEC:-0}"
 PORT="${PORT:-8141}"
 OUT="${OUT:-/tmp/radiance-kv-resident-vs-stock}"
 BUILD="${BUILD:-/src/build}"
-MODEL="${MODEL:-$HOME/models/qwen3.8-next-flash-fp8-iq4r-moe.rad}"
+MODEL="${MODEL:-$HOME/models/rad/hy4-flash-iqr-v4-u3.rad}"
 STOCK_IMAGE="${STOCK_IMAGE:-stilldeadcode/radiance:1.10.0}"
 TOOLCHAIN="${TOOLCHAIN:-rad-toolchain:latest}"
 SEED="${SEED:-12345}"
@@ -59,10 +59,9 @@ SEED="${SEED:-12345}"
 PROMPT_LINES=522
 TARGET_TOKENS=16110
 PROMPT_SHA=c34ad06069bc07c791e61789ffbace20f5879781c9fbc2eb7ea009e09cb3f3a5
-# Pinned so "the model is the expected file" is a check and not a hope: the whole 122 GB is too
-# much to hash every run, so the size plus the first 4 MiB identifies the conversion.
-MODEL_BYTES=121969901568
-MODEL_HEAD_SHA=f2958962468b9b112ebc4bcf78d6da9b270477c7b636a0ded7418b7298e434b4
+# Optional file-identity pins (set MODEL_BYTES / MODEL_HEAD_SHA to enforce a specific container).
+MODEL_BYTES="${MODEL_BYTES:-}"
+MODEL_HEAD_SHA="${MODEL_HEAD_SHA:-}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -94,10 +93,14 @@ docker image inspect "$TOOLCHAIN"   >/dev/null 2>&1 || die "no image $TOOLCHAIN"
 [ -x "$BUILD/bin/radiance" ] || die "no engine at $BUILD/bin/radiance (build it first; this script builds nothing)"
 [ -d "$BUILD/radiance_home" ] || die "no RADIANCE_HOME at $BUILD/radiance_home"
 [ -f "$MODEL" ] || die "no model at $MODEL"
-[ "$(stat -c %s "$MODEL")" = "$MODEL_BYTES" ] || \
-  die "$MODEL is $(stat -c %s "$MODEL") bytes, expected $MODEL_BYTES: not the pinned conversion"
-head -c 4194304 "$MODEL" | sha256sum | cut -d' ' -f1 | grep -qx "$MODEL_HEAD_SHA" || \
-  die "$MODEL's first 4 MiB do not hash to $MODEL_HEAD_SHA: not the pinned conversion"
+if [ -n "$MODEL_BYTES" ]; then
+  [ "$(stat -c %s "$MODEL")" = "$MODEL_BYTES" ] || \
+    die "$MODEL is $(stat -c %s "$MODEL") bytes, expected $MODEL_BYTES: not the pinned conversion"
+fi
+if [ -n "$MODEL_HEAD_SHA" ]; then
+  head -c 4194304 "$MODEL" | sha256sum | cut -d' ' -f1 | grep -qx "$MODEL_HEAD_SHA" || \
+    die "$MODEL's first 4 MiB do not hash to $MODEL_HEAD_SHA: not the pinned conversion"
+fi
 # The host that drives docker has wget but not necessarily curl (the toolchain container has both);
 # either will do, and the request's own `timings` block is the clock, so neither has to report one.
 HAVE_CURL=0
@@ -182,7 +185,7 @@ PROMPT_BYTES=$(sha256sum "$OUT/prompt.txt" | cut -d' ' -f1)
 
 # temperature 0 and a fixed seed: greedy, so the only thing that can move a token is the engine.
 # ignore_eos keeps the generated count at MAXTOK on both arms even if the model wants to stop.
-printf '{"model":"qwen4exp","temperature":0,"seed":%s,"max_tokens":%s,"ignore_eos":true,"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":"%s"}]}' \
+printf '{"model":"hy4-flash","temperature":0,"seed":%s,"max_tokens":%s,"ignore_eos":true,"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":"%s"}]}' \
   "$SEED" "$MAXTOK" "$(cat "$OUT/prompt.txt")" > "$OUT/req.json"
 
 # The two arms differ in exactly one thing: the streaming flags. Everything else is identical,

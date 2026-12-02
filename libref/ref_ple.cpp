@@ -80,23 +80,32 @@ int ref_ple_gate(const RadArgs* a, RadStream) {
 
     const int64_t n  = p_int(a, "n", 0);
     const int64_t hc = p_int(a, "hc", 0);
-    /* Rows come from `v` [M, n]; `M` is the band (see band_rows in ref_common.h). */
-    const int64_t M  = n > 0 ? band_rows(numel(v) / n, p_int(a, "M", 0)) : 0;
     const float eps  = p_f32(a, "eps", 1e-6f);
     const float wadd = p_f32(a, "wadd", 0.0f);
     /* The floor the gate's magnitude is clamped to before the square root; a model constant. */
     const float geps = p_f32(a, "gate_eps", 1e-6f);
-    if (M <= 0 || n <= 0 || hc <= 0) return RAD_E_SHAPE;
-    const int64_t hn = hc * n;
-    if (numel(k) < M * hn || numel(q) < M * hn || numel(v) < M * n) return RAD_E_SHAPE;
-    if (numel(wk) < hn || numel(wq) < hn || numel(wc) < hn) return RAD_E_SHAPE;
-    if (numel(gv) < M * hn || numel(gvn) < M * hn) return RAD_E_SHAPE;
+    int64_t v_nel = 0, hn = 0, mn = 0, mhn = 0;
+    int64_t k_nel = 0, q_nel = 0, wk_nel = 0, wq_nel = 0, wc_nel = 0, gv_nel = 0, gvn_nel = 0;
+    if (n <= 0 || hc <= 0 || !mul2_ok(hc, n, &hn) || !numel_ok(v, &v_nel)) return RAD_E_SHAPE;
+    /* Rows come from `v` [M, n]; `M` is the band (see band_rows in ref_common.h). */
+    const int64_t M  = band_rows(v_nel / n, p_int(a, "M", 0));
+    if (M <= 0 || !mul2_ok(M, n, &mn) || !mul2_ok(M, hn, &mhn) || v_nel < mn)
+        return RAD_E_SHAPE;
+    if (!numel_ok(k, &k_nel) || k_nel < mhn || !numel_ok(q, &q_nel) || q_nel < mhn)
+        return RAD_E_SHAPE;
+    if (!numel_ok(wk, &wk_nel) || wk_nel < hn || !numel_ok(wq, &wq_nel) || wq_nel < hn ||
+        !numel_ok(wc, &wc_nel) || wc_nel < hn)
+        return RAD_E_SHAPE;
+    if (!numel_ok(gv, &gv_nel) || gv_nel < mhn || !numel_ok(gvn, &gvn_nel) || gvn_nel < mhn)
+        return RAD_E_SHAPE;
 
     const int64_t kls = laststride(k), qls = laststride(q), vls = laststride(v);
     const int64_t wks = laststride(wk), wqs = laststride(wq), wcs = laststride(wc);
     const int64_t gls = laststride(gv), gnls = laststride(gvn);
 
-    REF_PAR_FOR(M * hn * 4)
+    int64_t pw = REF_PAR_MIN;
+    if (!mul2_ok(mhn, 4, &pw)) pw = REF_PAR_MIN;
+    REF_PAR_FOR(pw)
     for (int64_t m = 0; m < M; ++m) {
         const int64_t kb = rowoff(k, m, hn), qb = rowoff(q, m, hn), vb = rowoff(v, m, n);
         const int64_t gb = rowoff(gv, m, hn), nb = rowoff(gvn, m, hn);
@@ -205,23 +214,31 @@ static int depthwise_causal_conv(const RadArgs* a, const ConvArgs& o) {
 
     const int64_t n    = p_int(a, "n", 0);
     const int64_t wid  = p_int(a, "width", 0);
-    /* Rows come from `x` [M, n]; `M` is the band (see band_rows in ref_common.h). */
-    const int64_t M    = n > 0 ? band_rows(numel(x) / n, p_int(a, "M", 0)) : 0;
     const int64_t dil  = p_int(a, "dilation", 1);
-    if (M <= 0 || n <= 0 || wid <= 0 || dil <= 0) return RAD_E_SHAPE;
-    const int64_t hist_len = (wid - 1) * dil;
+    int64_t x_nel = 0, y_nel = 0, w_nel = 0, cu_nel = 0, res_nel = 0, b_nel = 0;
+    int64_t mn = 0, nw = 0, hist_len = 0, Nn = 0;
+    if (n <= 0 || wid <= 0 || dil <= 0 || !numel_ok(x, &x_nel) || !numel_ok(cu, &cu_nel))
+        return RAD_E_SHAPE;
+    /* Rows come from `x` [M, n]; `M` is the band (see band_rows in ref_common.h). */
+    const int64_t M    = band_rows(x_nel / n, p_int(a, "M", 0));
+    if (M <= 0) return RAD_E_SHAPE;
+    if (wid > 1 && !mul2_ok(wid - 1, dil, &hist_len)) return RAD_E_UNSUPPORTED;
     /* The read window lives in a stack frame (9 at this model's shape); wider is refused. */
     enum { kHistMax = 64 };
     if (hist_len > kHistMax) return RAD_E_UNSUPPORTED;
 
-    const int64_t N = numel(cu) - 1;
-    if (N <= 0) return RAD_E_SHAPE;
-    if (numel(x) < M * n || numel(y) < M * n || numel(w) < n * wid) return RAD_E_SHAPE;
-    if (resid && numel(resid) < M * n) return RAD_E_SHAPE;
-    if (b && numel(b) != n) return RAD_E_SHAPE;
+    const int64_t N = cu_nel - 1;
+    if (N <= 0 || !mul2_ok(M, n, &mn) || !mul2_ok(n, wid, &nw) || !mul2_ok(N, n, &Nn))
+        return RAD_E_SHAPE;
+    if (x_nel < mn || !numel_ok(y, &y_nel) || y_nel < mn || !numel_ok(w, &w_nel) || w_nel < nw)
+        return RAD_E_SHAPE;
+    if (resid && (!numel_ok(resid, &res_nel) || res_nel < mn)) return RAD_E_SHAPE;
+    if (b && (!numel_ok(b, &b_nel) || b_nel != n)) return RAD_E_SHAPE;
 
     const int64_t state_len = cs->rank >= 3 ? cs->shape[cs->rank - 1] : hist_len;
-    if (cs->data && state_len < hist_len) return RAD_E_SHAPE;
+    int64_t cs_slot_check = 0;
+    if (cs->data && (state_len < hist_len || !mul2_ok(n, state_len, &cs_slot_check)))
+        return RAD_E_SHAPE;
 
     /* Check every sequence before writing any: a state too shallow for the requested offset or for
      * a decode step's resulting window is a caller bug that would silently truncate history. */
@@ -245,7 +262,9 @@ static int depthwise_causal_conv(const RadArgs* a, const ConvArgs& o) {
     const int64_t cs_ch = cs3 ? cs->stride[cs->rank - 2] : state_len;
     const int64_t cs_t = cs3 ? cs->stride[cs->rank - 1] : 1;
 
-    REF_PAR_FOR(M * n * wid)
+    int64_t pw = REF_PAR_MIN;
+    if (!mul2_ok(mn, wid, &pw)) pw = REF_PAR_MIN;
+    REF_PAR_FOR(pw)
     for (int64_t sc = 0; sc < N * n; ++sc) {
         const int64_t s = sc / n, c = sc % n;
         const int64_t bos = cu_at(cu, s);

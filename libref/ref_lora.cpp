@@ -66,7 +66,10 @@ int ref_lora_shrink(const RadArgs* a, RadStream) {
     if (K <= 0 || R <= 0 || S <= 0) return RAD_E_SHAPE;
     const int64_t M = band_rows(numel(T) / R, p_int(a, "M", 0));
     if (M <= 0) return RAD_E_SHAPE;                         /* zero rows is not a call */
-    if (numel(X) < M * K || numel(SL) < M || numel(LA) < S * R * K) return RAD_E_SHAPE;
+    int64_t mk = 0, mr = 0, srk = 0;
+    if (!mul2_ok(M, K, &mk) || !mul2_ok(M, R, &mr) || !mul3_ok(S, R, K, &srk))
+        return RAD_E_SHAPE;
+    if (numel(X) < mk || numel(SL) < M || numel(LA) < srk) return RAD_E_SHAPE;
     if (!float_act(X->dtype) && !coded_act(X->dtype)) return RAD_E_DTYPE;
     if (coded_act(X->dtype) && !XS) return RAD_E_INVAL;     /* a code without its scale */
     if (T->dtype != RAD_F32) return RAD_E_DTYPE;
@@ -109,7 +112,11 @@ static int lora_expand_impl(const RadArgs* a, bool bf16_t) {
     if (N <= 0 || R <= 0 || S <= 0) return RAD_E_SHAPE;
     const int64_t M = band_rows(numel(Y) / N, p_int(a, "M", 0));
     if (M <= 0) return RAD_E_SHAPE;                         /* zero rows is not a call */
-    if (numel(T) < M * R || numel(SL) < M || numel(LB) < S * N * R || numel(SC) < S * N)
+    int64_t mr = 0, mn = 0, snr = 0, sn = 0;
+    if (!mul2_ok(M, R, &mr) || !mul2_ok(M, N, &mn) ||
+        !mul3_ok(S, N, R, &snr) || !mul2_ok(S, N, &sn))
+        return RAD_E_SHAPE;
+    if (numel(T) < mr || numel(SL) < M || numel(LB) < snr || numel(SC) < sn)
         return RAD_E_SHAPE;
     if (Y->dtype != RAD_BF16 && Y->dtype != RAD_F16 && Y->dtype != RAD_F32) return RAD_E_DTYPE;
     if (T->dtype != RAD_F32 || SC->dtype != RAD_F32) return RAD_E_DTYPE;

@@ -115,8 +115,14 @@ int ref_ngram_ids(const RadArgs* a, RadStream) {
     if (heads <= 0) return RAD_E_SHAPE;
     /* The token vector holds the call's tokens plus the `ahead` tokens; `M` is the band (see
      * band_rows in ref_common.h). */
-    const int64_t A     = ahead ? numel(ahead) / heads : 0;
-    const int64_t M     = band_rows(numel(tok) - A, p_int(a, "M", 0));
+    int64_t ahead_nel = 0, tok_nel = 0, mult_nel = 0, vsz_nel = 0, off_nel = 0, ids_nel = 0,
+            mh = 0;
+    if (!numel_ok(tok, &tok_nel) || !numel_ok(mult, &mult_nel) || !numel_ok(vsz, &vsz_nel) ||
+        !numel_ok(off_, &off_nel) || !numel_ok(ids, &ids_nel))
+        return RAD_E_SHAPE;
+    if (ahead && !numel_ok(ahead, &ahead_nel)) return RAD_E_SHAPE;
+    const int64_t A     = ahead ? ahead_nel / heads : 0;
+    const int64_t M     = band_rows(tok_nel - A, p_int(a, "M", 0));
     const int64_t ngram = p_int(a, "ngram", 0);
     const int64_t eos   = p_int(a, "eos", -1);
     if (M <= 0 || ngram < 2 || eos < 0) return RAD_E_SHAPE;
@@ -127,8 +133,8 @@ int ref_ngram_ids(const RadArgs* a, RadStream) {
     const int64_t ctx = ngram - 1;
     if (ngram > 8) return RAD_E_UNSUPPORTED;      /* the shift window lives in a stack frame */
 
-    if (numel(mult) < ngram || numel(vsz) < heads || numel(off_) < heads) return RAD_E_SHAPE;
-    if (numel(ids) < M * heads) return RAD_E_SHAPE;
+    if (mult_nel < ngram || vsz_nel < heads || off_nel < heads) return RAD_E_SHAPE;
+    if (!mul2_ok(M, heads, &mh) || ids_nel < mh) return RAD_E_SHAPE;
     for (int64_t h = 0; h < heads; ++h)
         if (ld_int(vsz->dtype, vsz->data, h) <= 0 || ld_int(off_->dtype, off_->data, h) < 0)
             return RAD_E_SHAPE;

@@ -16,6 +16,8 @@
 
 namespace rad {
 
+struct CvecCastState;
+
 /* One sequence's participation in one step. The scheduler fills these; the builder turns them
  * into device arrays. */
 struct StepEntry {
@@ -133,7 +135,9 @@ public:
     /* `prog` is non-const because derived buffers are written into its arena, whose pointer lands
      * in BufferInfo::ptr after the buffer plan runs. */
     int  init(Program& prog, const Config& cfg, const ChunkGeometry& geo,
-              const KVGeom& kvg, const std::vector<RankIO>& ranks);
+              const KVGeom& kvg, const std::vector<RankIO>& ranks,
+              CvecCastState* cvec_cast = nullptr);
+    void set_cvec_cast(CvecCastState* st) { cvec_cast_ = st; }
     void fini();
 
     /* Bytes init() allocates on each rank's card (the step slab and, with an encoder, the media
@@ -367,6 +371,7 @@ private:
 
     int64_t               derived_bytes_ = 0;
     std::vector<Derived>  derived_;
+    CvecCastState*        cvec_cast_ = nullptr;
 
     /* Media staging, allocated only when the program declares an encoder (mm_on_).
      *

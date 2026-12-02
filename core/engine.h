@@ -30,6 +30,7 @@
 #include "mem/pcstore.h"
 #include "runtime/ctx.h"   /* KVStageRun */
 #include "sched/mem_iface.h"
+#include "sched/derive.h"
 #include "sched/scheduler.h"
 #include "sched/draft_depth.h"       /* --draft-depth adaptive: the stop rule */
 #include "sample/vocab_view.h"
@@ -1038,6 +1039,7 @@ private:
      * prefix cache between the mode on and off, so a conversation's KV and linear state are never
      * reused by a step that would compute different hidden states from the same tokens. */
     ControlVector                  cvec_;
+    CvecCastState                  cvec_cast_;
     std::vector<RadControlVector>  cvec_views_;
     uint64_t                       cvec_salt_ = 0;
     /* Runtime default for requests that name no choice (flippable through

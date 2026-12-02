@@ -35,7 +35,10 @@ void row_axpy(float* s, const float* b, float decay, float u, int64_t n) {
     for (; d < n; ++d) s[d] = s[d] * decay + u * b[d];
 }
 int64_t anchor_tokens(int64_t P, int64_t Nst) {
-    const int64_t fit = (P * Nst - 1) / (1 + P + Nst);
+    int64_t pn = 0, p_nst = 0, rec = 0;
+    if (!mul2_ok(P, Nst, &pn) || !add2_ok(P, Nst, &p_nst) || !add2_ok(1, p_nst, &rec) || pn < 1)
+        return -1;
+    const int64_t fit = (pn - 1) / rec;
     return fit < 32 ? fit : 32;
 }
 
@@ -72,7 +75,11 @@ AVX_KERNEL(ssd_update) {
     const bool anchor = !std::strcmp(form, "anchor");
     if (!anchor && std::strcmp(form, "per_candidate")) return RAD_E_INVAL;
     if (H < 1 || P < 1 || Nst < 1 || G < 1 || H % G) return RAD_E_SHAPE;
-    const int64_t rec = 1 + P + Nst, deepest = anchor_tokens(P, Nst);
+    int64_t p_nst = 0, rec = 0, hp = 0, gn = 0, nh = 0, pn = 0;
+    if (!add2_ok(P, Nst, &p_nst) || !add2_ok(1, p_nst, &rec) || !mul2_ok(H, P, &hp) ||
+        !mul2_ok(G, Nst, &gn) || !mul2_ok(P, Nst, &pn))
+        return RAD_E_SHAPE;
+    const int64_t deepest = anchor_tokens(P, Nst);
     if (anchor && deepest < 1) return RAD_E_SHAPE;
     const auto &x = a->t[0], &B = a->t[1], &C = a->t[2], &dt = a->t[3];
     const auto &al = a->t[4], &dtb = a->t[5], &dskip = a->t[6], &s = a->t[7];
@@ -81,10 +88,13 @@ AVX_KERNEL(ssd_update) {
     const auto* init = rad_arg_in(a, 11);
     if (x.rank < 2 || cu.rank != 1 || cu.dtype != RAD_I32 || cu.shape[0] < 2) return RAD_E_SHAPE;
     const int64_t T = x.shape[0], N = cu.shape[0] - 1, slots = s.shape[0];
-    if (T < 1) return RAD_E_SHAPE;
+    if (T < 1 || !mul2_ok(N, H, &nh)) return RAD_E_SHAPE;
+    int64_t al_nel = 0, dtb_nel = 0, dskip_nel = 0;
+    if (!numel_ok(&al, &al_nel) || !numel_ok(&dtb, &dtb_nel) || !numel_ok(&dskip, &dskip_nel))
+        return RAD_E_SHAPE;
     if (!headed(x, T, H, P) || !headed(B, T, G, Nst) || !headed(C, T, G, Nst) ||
-        !headed(dt, T, H, 1) || !headed(out, T, H, P) || numel(&al) != H || numel(&dtb) != H ||
-        numel(&dskip) != H || s.rank != 4 || s.dtype != RAD_F32 || s.shape[1] != H ||
+        !headed(dt, T, H, 1) || !headed(out, T, H, P) || al_nel != H || dtb_nel != H ||
+        dskip_nel != H || s.rank != 4 || s.dtype != RAD_F32 || s.shape[1] != H ||
         s.shape[2] != P || s.shape[3] != Nst || idx.rank != 2 || idx.dtype != RAD_I32 ||
         idx.shape[0] < N || idx.shape[1] < 1 ||
         (accepted && (accepted->dtype != RAD_I32 || numel(accepted) < N)) ||
@@ -115,8 +125,8 @@ AVX_KERNEL(ssd_update) {
         }
     }
     const int64_t per_group = H / G;
-    AVX_PARALLEL_FOR_IF(N * H * P * Nst >= AVX_PAR_MIN)
-    for (int64_t sh = 0; sh < N * H; ++sh) {
+    AVX_PARALLEL_FOR_IF((double)nh * (double)P * (double)Nst >= (double)AVX_PAR_MIN)
+    for (int64_t sh = 0; sh < nh; ++sh) {
         const int64_t seq = sh / H, head = sh % H, grp = head / per_group;
         const int64_t begin = ldi(&cu, seq * cu.stride[0]);
         const int64_t end = ldi(&cu, (seq + 1) * cu.stride[0]);

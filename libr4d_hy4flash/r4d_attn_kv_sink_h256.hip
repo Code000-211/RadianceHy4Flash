@@ -391,13 +391,22 @@ __global__ __launch_bounds__(Tile<BQ>::threads) void attn_kv_sink_kernel(Args A)
 /* [rows, heads, hd] with the last stride 1, or [rows, heads * hd] */
 static bool head_view(const RadTensor* t, int64_t heads, int64_t hd, int64_t* rows, int64_t* rs,
                       int64_t* hs) {
+    if (!t) return false;
     if (t->rank == 3) {
-        if (t->shape[2] != hd || t->shape[1] != heads || t->stride[2] != 1) return false;
+        int64_t min_rs = 0;
+        if (t->shape[0] < 1 || t->shape[2] != hd || t->shape[1] != heads || t->stride[2] != 1)
+            return false;
+        if (t->stride[1] < hd || __builtin_mul_overflow(t->stride[1], heads, &min_rs) ||
+            t->stride[0] < min_rs)
+            return false;
         *rows = t->shape[0]; *rs = t->stride[0]; *hs = t->stride[1];
         return true;
     }
     if (t->rank == 2) {
-        if (t->shape[1] != heads * hd || t->stride[1] != 1) return false;
+        int64_t hh = 0;
+        if (t->shape[0] < 1 || __builtin_mul_overflow(heads, hd, &hh) || t->shape[1] != hh ||
+            t->stride[1] != 1 || t->stride[0] < hh)
+            return false;
         *rows = t->shape[0]; *rs = t->stride[0]; *hs = hd;
         return true;
     }
@@ -433,6 +442,8 @@ static int launch(const RadArgs* a, RadStream stream) {
         return RAD_E_SHAPE;
     if (cq->rank != 1 || ck->rank != 1 || cq->shape[0] != ck->shape[0] || cq->shape[0] < 2)
         return RAD_E_SHAPE;
+    if (cq->stride[0] != 1 || ck->stride[0] != 1 || !rad_tensor_is_contiguous(sk))
+        return RAD_E_STRIDE;
     if (rad_tensor_numel(sk) != H) return RAD_E_SHAPE;
     const int64_t n_seq = cq->shape[0] - 1;
     if (n_seq > (1 << 24)) return RAD_E_SHAPE;

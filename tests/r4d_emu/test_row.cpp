@@ -275,7 +275,11 @@ static const RadKernelInfo* libref_op(const char* op) {
             if ((h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL))) break;
         if (!h) return nullptr;
         auto open = (int (*)(void))dlsym(h, "rad_plugin_open");
-        if (open && open() < 0) return nullptr;
+        if (open && open() < 0) {
+            dlclose(h);
+            h = nullptr;
+            return nullptr;
+        }
     }
     auto cnt = (int (*)(void))dlsym(h, "rad_kernel_count");
     auto at = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");

@@ -299,17 +299,19 @@ extern "C" int r4d_fuse_gated_quant_fp8(const RadParam* p, int n_p, uint64_t pre
     /* The shim (r4d_fused_quant_fp8.hip) defaults this row's `mode` to 0 (silu). */
     if (!act_is(p, n_p, "silu", "silu")) return RAD_E_UNSUPPORTED;
 
+    const int16_t mid = RAD_FUSE_HAS(present, 3) ? (int16_t)3 : RAD_FUSE_TMP(0);
+
     switch (step) {
     case 0: {
         /* silu(gate) * up over the packed [M, 2n] plane, into the bf16 the codes are taken over. */
         Step s(out, "silu_mul");
         s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "dtype");
-        return s.wire({ 0, 3 });                    /* gate_up, y */
+        return s.wire({ 0, mid });                  /* gate_up, y */
     }
     case 1: {
         Step s(out, "quant_act_fp8");
         s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "group").mirror(p, n_p, "dtype");
-        return s.wire({ 3, 1, 2 });                 /* x, q, scale */
+        return s.wire({ mid, 1, 2 });               /* x, q, scale */
     }
     default:
         return RAD_E_NOTFOUND;
@@ -457,12 +459,12 @@ extern "C" int r4d_fuse_gate_quant_fp8(const RadParam* p, int n_p, uint64_t pres
     case 1: {
         Step s(out, "mul");
         s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "dtype");
-        return s.wire({ RAD_FUSE_TMP(0), 1, 4 });   /* a, b, y */
+        return s.wire({ RAD_FUSE_TMP(0), 1, mid }); /* a, b, y */
     }
     case 2: {
         Step s(out, "quant_act_fp8");
         s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "group").mirror(p, n_p, "dtype");
-        return s.wire({ 4, 2, 3 });                 /* x, q, scale */
+        return s.wire({ mid, 2, 3 });               /* x, q, scale */
     }
     default:
         return RAD_E_NOTFOUND;
@@ -546,155 +548,6 @@ extern "C" int r4d_fuse_gemm_nt_q_dual_iqr(const RadParam* p, int n_p, uint64_t 
          .mirror(p, n_p, "group").mirror(p, n_p, "dtype");
         /* the second weight reads the same a and a_scale */
         return s.wire({ 0, 1, 5, 6, 7, RAD_FUSE_NONE, RAD_FUSE_NONE });
-    }
-    default:
-        return RAD_E_NOTFOUND;
-    }
-}
-
-/* ==========================================================================================
- * gdn_conv_recurrent_update -- the decode convolution folded into the recurrent update's prologue.
- * (row: gdn_conv_recurrent_update_k128_v128_bf16; kernel: libr4d/
- * r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip, r4d_gdn_recurrent_update_kernel under CV)
- *
- * Operands: [0] x  [1] conv_w  [2] conv_b  [3] conv_state  [4] conv_idx  [5] a  [6] b  [7] A_log
- *           [8] dt_bias  [9] state  [10] state_idx  [11] num_accepted  [12] cu  [13] z
- *           [14] norm_w  [15] o  [16] o_q  [17] o_scale
- *
- * The pair's q, k and v are the three temporaries. Every parameter has the same name in the step
- * op, so each step mirrors its own: the convolution's four, then the recurrent update's. */
-extern "C" int r4d_fuse_gdn_conv_recurrent_update(const RadParam* p, int n_p, uint64_t present,
-                                                  int step, RadFuseStep* out) {
-    if (!out) return RAD_E_INVAL;
-    const int16_t cb = opt_opd(present, 2), oq = opt_opd(present, 16), os = opt_opd(present, 17);
-    switch (step) {
-    case 0: {
-        Step s(out, "gdn_conv_update");
-        s.mirror(p, n_p, "q_len").mirror(p, n_p, "head_k").mirror(p, n_p, "head_v")
-         .mirror(p, n_p, "conv_width");
-        /* x, w, b, conv_state, state_idx, num_accepted, cu, q, k, v */
-        return s.wire({ 0, 1, cb, 3, 4, 11, 12, RAD_FUSE_TMP(0), RAD_FUSE_TMP(1),
-                        RAD_FUSE_TMP(2) });
-    }
-    case 1: {
-        Step s(out, "gdn_recurrent_update");
-        s.mirror(p, n_p, "q_len").mirror(p, n_p, "head_k").mirror(p, n_p, "head_v")
-         .mirror_opt(p, n_p, "n_head_v").mirror_opt(p, n_p, "scale").mirror_opt(p, n_p, "eps")
-         .mirror_opt(p, n_p, "l2_eps").mirror_opt(p, n_p, "softplus_thr")
-         .mirror_opt(p, n_p, "act").mirror_opt(p, n_p, "state_fp16")
-         .mirror_opt(p, n_p, "state_form");
-        /* q, k, v, a, b, A_log, dt_bias, state, state_idx, num_accepted, cu, z, norm_w, o, o_q,
-         * o_scale */
-        return s.wire({ RAD_FUSE_TMP(0), RAD_FUSE_TMP(1), RAD_FUSE_TMP(2), 5, 6, 7, 8, 9, 10, 11,
-                        12, 13, 14, 15, oq, os });
-    }
-    default:
-        return RAD_E_NOTFOUND;
-    }
-}
-
-/* ==========================================================================================
- * qk_norm_rope_gate_kv_store -- the gated-attention prologue with the cache store folded on.
- * (rows: qk_norm_rope_gate_kv_store_fp8 and _bf16; kernel: libr4d/r4d_qk_norm_rope_gate.hip,
- * r4d_qk_norm_rope_gate_kernel under KV)
- *
- * Operands: [0] q_gate?  [1] k  [2] cos_sin  [3] positions  [4] q_w?  [5] k_w  [6] q_out?
- *           [7] k_out  [8] gate_out?  [9] v  [10] slot_mapping  [11] kv_cache
- *
- * No temporaries: the store reads the prologue's own `k_out`, which the fold writes as well. */
-extern "C" int r4d_fuse_qk_norm_rope_gate_kv_store(const RadParam* p, int n_p, uint64_t present,
-                                                   int step, RadFuseStep* out) {
-    if (!out) return RAD_E_INVAL;
-    auto opt = [present](int i) { return opt_opd(present, i); };
-    switch (step) {
-    case 0: {
-        Step s(out, "qk_norm_rope_gate");
-        s.mirror(p, n_p, "M").mirror(p, n_p, "head_dim").mirror(p, n_p, "n_head")
-         .mirror(p, n_p, "n_head_kv").mirror(p, n_p, "rot").mirror(p, n_p, "q_dtype")
-         .mirror_opt(p, n_p, "eps").mirror_opt(p, n_p, "wadd").mirror_opt(p, n_p, "cs_f32")
-         .mirror_opt(p, n_p, "pos_i64");
-        return s.wire({ opt(0), 1, 2, 3, opt(4), 5, opt(6), 7, opt(8) });
-    }
-    case 1: {
-        Step s(out, "kv_store");
-        s.mirror(p, n_p, "M").mirror(p, n_p, "head_dim").mirror(p, n_p, "n_head_kv")
-         .mirror(p, n_p, "block_size").mirror(p, n_p, "kv_dtype")
-         .mirror_opt(p, n_p, "k_scale").mirror_opt(p, n_p, "v_scale");
-        /* k, v, slot_mapping, kv_cache */
-        return s.wire({ 7, 9, 10, 11 });
-    }
-    default:
-        return RAD_E_NOTFOUND;
-    }
-}
-
-/* ==========================================================================================
- * qk_norm_rope_gate_kv_store_streamed -- the same prologue with the streamed store folded on.
- * (rows: qk_norm_rope_gate_kv_store_streamed_{fp8,bf16}; kernel: r4d_qk_norm_rope_gate.hip under
- * QK_KV_STREAMED)
- *
- * Operands: [0] q_gate?  [1] k  [2] cos_sin  [3] positions  [4] q_w?  [5] k_w  [6] q_out?
- *           [7] k_out  [8] gate_out?  [9] v  [10] slot_mapping  [11] kv_cache
- *           [12] res  [13] host
- *
- * The store is `kv_store_streamed`, whose `k` is the prologue's own `k_out`. */
-extern "C" int r4d_fuse_qk_norm_rope_gate_kv_store_streamed(const RadParam* p, int n_p,
-                                                            uint64_t present, int step,
-                                                            RadFuseStep* out) {
-    if (!out) return RAD_E_INVAL;
-    auto opt = [present](int i) { return opt_opd(present, i); };
-    switch (step) {
-    case 0: {
-        Step s(out, "qk_norm_rope_gate");
-        s.mirror(p, n_p, "M").mirror(p, n_p, "head_dim").mirror(p, n_p, "n_head")
-         .mirror(p, n_p, "n_head_kv").mirror(p, n_p, "rot").mirror(p, n_p, "q_dtype")
-         .mirror_opt(p, n_p, "eps").mirror_opt(p, n_p, "wadd").mirror_opt(p, n_p, "cs_f32")
-         .mirror_opt(p, n_p, "pos_i64");
-        return s.wire({ opt(0), 1, 2, 3, opt(4), 5, opt(6), 7, opt(8) });
-    }
-    case 1: {
-        Step s(out, "kv_store_streamed");
-        s.mirror(p, n_p, "M").mirror(p, n_p, "head_dim").mirror(p, n_p, "n_head_kv")
-         .mirror(p, n_p, "block_size").mirror(p, n_p, "kv_dtype")
-         .mirror_opt(p, n_p, "k_scale").mirror_opt(p, n_p, "v_scale");
-        /* k_out, v, slot_mapping, kv_cache, res, host */
-        return s.wire({ 7, 9, 10, 11, 12, 13 });
-    }
-    default:
-        return RAD_E_NOTFOUND;
-    }
-}
-
-/* ==========================================================================================
- * qkv_norm_rope_kv_store -- qkv_norm_rope, then kv_store of its finished k and v.
- * (rows: qkv_norm_rope_kv_store_fp8 and _bf16; kernel: libr4d/r4d_qkv_norm_rope.hip,
- * qkv_norm_rope_kernel under KV)
- *
- * Operands: [0] q  [1] k  [2] v  [3] positions  [4] q_w  [5] k_w  [6] slot_mapping  [7] kv_cache
- *
- * No temporaries: the prologue rewrites q, k and v in place and the store reads k and v as the
- * prologue left them, which is what the kernel stores. */
-extern "C" int r4d_fuse_qkv_norm_rope_kv_store(const RadParam* p, int n_p, uint64_t present,
-                                               int step, RadFuseStep* out) {
-    (void)present;
-    if (!out) return RAD_E_INVAL;
-    switch (step) {
-    case 0: {
-        Step s(out, "qkv_norm_rope");
-        s.mirror(p, n_p, "M").mirror(p, n_p, "head_dim").mirror(p, n_p, "n_head")
-         .mirror(p, n_p, "n_head_kv").mirror(p, n_p, "theta").mirror(p, n_p, "eps")
-         .mirror_opt(p, n_p, "scale").mirror_opt(p, n_p, "mode").mirror_opt(p, n_p, "rotary_dim")
-         .mirror_opt(p, n_p, "ladder").mirror_opt(p, n_p, "wadd").mirror_opt(p, n_p, "v_from_k")
-         .mirror(p, n_p, "dtype").mirror_opt(p, n_p, "v_norm");
-        return s.wire({ 0, 1, 2, 3, 4, 5 });
-    }
-    case 1: {
-        Step s(out, "kv_store");
-        s.mirror(p, n_p, "M").mirror(p, n_p, "head_dim").mirror(p, n_p, "n_head_kv")
-         .mirror(p, n_p, "block_size").mirror(p, n_p, "kv_dtype")
-         .mirror_opt(p, n_p, "k_scale").mirror_opt(p, n_p, "v_scale");
-        /* k, v, slot_mapping, kv_cache */
-        return s.wire({ 1, 2, 6, 7 });
     }
     default:
         return RAD_E_NOTFOUND;
@@ -866,55 +719,6 @@ extern "C" int r4d_fuse_add_rmsnorm(const RadParam* p, int n_p, uint64_t present
     default:
         return RAD_E_NOTFOUND;
     }
-}
-
-/* ==========================================================================================
- * attn_paged_gate_quant -- attn_paged, then gate_quant_fp8 over its output.
- * (row: attn_decode_gq_h256_gqa12_fp8kv; kernels: libr4d/r4d_attn_decode_h256_gqa6.hip, the
- * `_gq` split-KV merges)
- *
- * Operands: [0] q  [1] kv_cache  [2] block_table  [3] seqused  [4] k_descale?  [5] v_descale?
- *           [6] cu_seqlens?  [7] out  [8] gate  [9] q8  [10] q8_scale
- *
- * No temporaries: gate_quant_fp8 reads `out` and writes its bf16 product back over it, the
- * in-place pair the fold replaces. Its rows are attn_paged's (token, head) pairs, so its `M` is the
- * band's query rows times the head count (a bound, which is how its shim reads it) and its `n` is
- * `head_dim`. */
-static int fuse_attn_paged_gate(const RadParam* p, int n_p, uint64_t present, int step,
-                                RadFuseStep* out, const char* gate_op) {
-    if (!out) return RAD_E_INVAL;
-    auto opt = [present](int i) { return opt_opd(present, i); };
-    const int64_t q_len = pi(p, n_p, "q_len"), nh = pi(p, n_p, "n_head");
-    const int64_t hd = pi(p, n_p, "head_dim"), seqs = pi(p, n_p, "max_seqs", 1);
-    if (q_len <= 0 || nh <= 0 || hd <= 0 || seqs <= 0) return RAD_E_UNSUPPORTED;
-    switch (step) {
-    case 0: {
-        Step s(out, "attn_paged");
-        s.mirror(p, n_p, "q_len").mirror(p, n_p, "head_dim").mirror(p, n_p, "gqa")
-         .mirror(p, n_p, "block_size").mirror(p, n_p, "causal").mirror(p, n_p, "window")
-         .mirror(p, n_p, "q_dtype").mirror(p, n_p, "kv_dtype").mirror_opt(p, n_p, "scale")
-         .mirror_opt(p, n_p, "max_ctx").mirror_opt(p, n_p, "n_head")
-         .mirror_opt(p, n_p, "max_seqs");
-        return s.wire({ 0, 1, 2, 3, opt(4), opt(5), opt(6), 7 });
-    }
-    case 1: {
-        Step s(out, gate_op);
-        s.pint("M", (long long)(seqs * q_len * nh)).pint("n", (long long)hd)
-         .mirror(p, n_p, "group").pstr("dtype", "bf16").mirror(p, n_p, "act");
-        return s.wire({ 8, 7, 9, 10, 7 });   /* gate, x, q, scale, out_bf16 */
-    }
-    default:
-        return RAD_E_NOTFOUND;
-    }
-}
-extern "C" int r4d_fuse_attn_paged_gate_quant(const RadParam* p, int n_p, uint64_t present,
-                                              int step, RadFuseStep* out) {
-    return fuse_attn_paged_gate(p, n_p, present, step, out, "gate_quant_fp8");
-}
-/* attn_paged_gate_had_quant -- the same two steps with gate_had_quant_i8g as the second. */
-extern "C" int r4d_fuse_attn_paged_gate_had_quant(const RadParam* p, int n_p, uint64_t present,
-                                                  int step, RadFuseStep* out) {
-    return fuse_attn_paged_gate(p, n_p, present, step, out, "gate_had_quant_i8g");
 }
 
 /* ==========================================================================================

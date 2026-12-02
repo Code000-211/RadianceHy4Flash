@@ -230,9 +230,14 @@ typedef struct RadTensor {
 } RadTensor;
 
 static inline int64_t rad_tensor_numel(const RadTensor* t) {
-    if (!t || t->rank == 0) return 0;
+    if (!t || t->rank == 0 || t->rank > RAD_MAX_RANK) return 0;
     int64_t n = 1;
-    for (uint32_t i = 0; i < t->rank; ++i) n *= t->shape[i];
+    for (uint32_t i = 0; i < t->rank; ++i) {
+        if (t->shape[i] < 0) return -1;
+        if (t->shape[i] == 0) { n = 0; continue; }
+        if (n > INT64_MAX / t->shape[i]) return -1;
+        n *= t->shape[i];
+    }
     return n;
 }
 
@@ -240,10 +245,15 @@ static inline int64_t rad_tensor_numel(const RadTensor* t) {
  * may carry any stride and still describe the same bytes, so its stride is not checked. */
 static inline int rad_tensor_is_contiguous(const RadTensor* t) {
     if (!t || t->rank == 0) return 1;
+    if (t->rank > RAD_MAX_RANK) return 0;
     int64_t acc = 1;
     for (int i = (int)t->rank - 1; i >= 0; --i) {
+        if (t->shape[i] < 0) return 0;
         if (t->shape[i] != 1 && t->stride[i] != acc) return 0;
-        acc *= t->shape[i];
+        if (i > 0) {
+            if (t->shape[i] > 0 && acc > INT64_MAX / t->shape[i]) return 0;
+            acc *= t->shape[i];
+        }
     }
     return 1;
 }

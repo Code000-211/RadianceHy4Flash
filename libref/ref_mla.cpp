@@ -18,7 +18,8 @@ int ref_mla_project(const RadArgs* a, RadStream) {
     const char* mode = p_str(a, "mode", "");
     const bool absorb = !std::strcmp(mode, "absorb"), expand = !std::strcmp(mode, "expand");
     auto heads_view = [&](RadTensor& t, int64_t width) {
-        if (h > 0 && width > 0 && t.rank == 2 && t.shape[1] == h * width) {
+        int64_t hw = 0;
+        if (h > 0 && width > 0 && t.rank == 2 && mul2_ok(h, width, &hw) && t.shape[1] == hw) {
             t.rank = 3;
             t.shape[1] = h;
             t.shape[2] = width;
@@ -28,9 +29,11 @@ int ref_mla_project(const RadArgs* a, RadStream) {
     };
     heads_view(x, absorb ? d : l);
     heads_view(y, absorb ? l : d);
-    if ((!absorb && !expand) || h < 1 || d < 1 || l < 1 || x.rank != 3 || w.rank != 2 ||
-        y.rank != 3 || x.shape[0] < 1 || x.shape[1] != h || x.shape[2] != (absorb ? d : l) ||
-        w.shape[0] != h * 2 * d || w.shape[1] != l || y.shape[0] != x.shape[0] || y.shape[1] != h ||
+    int64_t h2 = 0, h2d = 0;
+    if ((!absorb && !expand) || h < 1 || d < 1 || l < 1 || !mul2_ok(h, 2, &h2) ||
+        !mul2_ok(h2, d, &h2d) || x.rank != 3 || w.rank != 2 || y.rank != 3 || x.shape[0] < 1 ||
+        x.shape[1] != h || x.shape[2] != (absorb ? d : l) || w.shape[0] != h2d ||
+        w.shape[1] != l || y.shape[0] != x.shape[0] || y.shape[1] != h ||
         y.shape[2] != (absorb ? l : d))
         return RAD_E_SHAPE;
     if (x.dtype != RAD_BF16 || w.dtype != RAD_BF16 || y.dtype != RAD_BF16) return RAD_E_DTYPE;
@@ -68,7 +71,8 @@ int ref_mla_attn_paged(const RadArgs* a, RadStream) {
                   R = p_int(a, "rope_dim", 0), bs = p_int(a, "block_size", 0);
     const float scale = p_f32(a, "scale", 0);
     auto heads_view = [&](RadTensor& t, int64_t width) {
-        if (h > 0 && width > 0 && t.rank == 2 && t.shape[1] == h * width) {
+        int64_t hw = 0;
+        if (h > 0 && width > 0 && t.rank == 2 && mul2_ok(h, width, &hw) && t.shape[1] == hw) {
             t.rank = 3;
             t.shape[1] = h;
             t.shape[2] = width;
@@ -79,26 +83,30 @@ int ref_mla_attn_paged(const RadArgs* a, RadStream) {
     heads_view(q, L);
     heads_view(qr, R);
     heads_view(o, L);
-    if (h < 1 || L < 1 || L > 2048 || R < 0 || bs < 1 || !std::isfinite(scale) || scale <= 0 ||
-        q.rank != 3 || q.shape[0] < 1 || q.shape[1] != h || q.shape[2] != L || (R && (qr.rank != 3 ||
-        qr.shape[0] != q.shape[0] || qr.shape[1] != h || qr.shape[2] != R)) || kv.rank != 4 ||
-        kv.shape[1] != 1 || kv.shape[2] != bs || kv.shape[3] < L + R || bt.rank != 2 ||
-        su.rank != 1 || cu.rank != 1 || numel(&cu) != numel(&su) + 1 || o.rank != 3 ||
+    int64_t lr = 0, cu_nel = 0, su_nel = 0, rh = 0, bt_cap = 0;
+    if (h < 1 || L < 1 || L > 2048 || R < 0 || bs < 1 || !add2_ok(L, R, &lr) ||
+        !numel_ok(&cu, &cu_nel) || !numel_ok(&su, &su_nel) || su_nel >= INT64_MAX ||
+        !std::isfinite(scale) || scale <= 0 || q.rank != 3 || q.shape[0] < 1 || q.shape[1] != h ||
+        q.shape[2] != L ||
+        (R && (qr.rank != 3 || qr.shape[0] != q.shape[0] || qr.shape[1] != h || qr.shape[2] != R)) ||
+        kv.rank != 4 || kv.shape[1] != 1 || kv.shape[2] != bs || kv.shape[3] < lr ||
+        bt.rank != 2 || su.rank != 1 || cu.rank != 1 || cu_nel != su_nel + 1 || o.rank != 3 ||
         o.shape[0] != q.shape[0] || o.shape[1] != h || o.shape[2] != L ||
         (gate && (gate->rank != 2 || gate->shape[0] != q.shape[0] || gate->shape[1] < h)))
         return RAD_E_SHAPE;
     if (!q.data || (R && !qr.data) || !kv.data || !bt.data || !su.data || !cu.data || !o.data)
         return RAD_E_INVAL;
-    const int64_t n_seq = numel(&su), rows = q.shape[0];
+    const int64_t n_seq = su_nel, rows = q.shape[0];
+    if (!mul2_ok(rows, h, &rh) || !mul2_ok(bt.shape[1], bs, &bt_cap)) return RAD_E_SHAPE;
     if (cu_at(&cu, 0) != 0 || cu_at(&cu, n_seq) != rows) return RAD_E_SHAPE;
 #pragma omp parallel for schedule(dynamic)
-    for (int64_t job = 0; job < rows * h; ++job) {
+    for (int64_t job = 0; job < rh; ++job) {
         const int64_t r = job / h, head = job % h;
         const int64_t s = seq_of(&cu, n_seq, r);
         const int64_t qlen = cu_at(&cu, s + 1) - cu_at(&cu, s), i = r - cu_at(&cu, s);
         const int64_t ctx = ld_int(su.dtype, su.data, s * su.stride[0]);
         const int64_t pos = ctx - qlen + i;
-        const int64_t live = std::min(pos + 1, bt.shape[1] * bs);
+        const int64_t live = pos < bt_cap ? pos + 1 : bt_cap;
         auto key_offset = [&](int64_t token) -> int64_t {
             const int64_t page =
                 ld_int(bt.dtype, bt.data, s * bt.stride[0] + (token / bs) * bt.stride[1]);
@@ -122,12 +130,16 @@ int ref_mla_attn_paged(const RadArgs* a, RadStream) {
             if (base >= 0) max = std::max(max, score(base));
         }
         float val[2048] = {}, den = 0;
-        for (int64_t j = 0; j < live; ++j) {
-            const auto base = key_offset(j);
-            if (base < 0) continue;
-            const float w = std::exp(score(base) - max);
-            den += w;
-            for (int64_t c = 0; c < L; ++c) val[c] += w * ldt(&kv, base + c * kv.stride[3]);
+        if (max > -INFINITY) {
+            for (int64_t j = 0; j < live; ++j) {
+                const auto base = key_offset(j);
+                if (base < 0) continue;
+                const float s = score(base);
+                if (s == -INFINITY) continue;
+                const float w = std::exp(s - max);
+                den += w;
+                for (int64_t c = 0; c < L; ++c) val[c] += w * ldt(&kv, base + c * kv.stride[3]);
+            }
         }
         const float g = gate ? round_dt(RAD_BF16, act_sigmoid(ldt(gate, r * gate->stride[0] +
                                                                        head * gate->stride[1])))
@@ -147,20 +159,22 @@ int ref_mla_attn(const RadArgs* a, RadStream) {
     const int64_t d = p_int(a, "latent_dim", 0), h = p_int(a, "heads", 0),
                   bs = p_int(a, "block_size", 0);
     const float scale = p_f32(a, "scale", 0);
+    int64_t qh = 0, bt_cap = 0;
     if (d < 1 || d > 2048 || h < 1 || bs < 1 || !std::isfinite(scale) || scale <= 0 ||
         q.rank != 3 || q.shape[0] < 1 || q.shape[1] != h || q.shape[2] != d || kv.rank != 4 ||
         kv.shape[1] != 1 || kv.shape[2] != bs || kv.shape[3] != d || bt.rank != 2 ||
         bt.shape[0] != q.shape[0] || len.rank != 1 || len.shape[0] != q.shape[0] || out.rank != 3 ||
         out.shape[0] != q.shape[0] || out.shape[1] != h || out.shape[2] != d ||
-        bt.dtype != RAD_I32 || len.dtype != RAD_I32)
+        bt.dtype != RAD_I32 || len.dtype != RAD_I32 || !mul2_ok(q.shape[0], h, &qh) ||
+        !mul2_ok(bt.shape[1], bs, &bt_cap))
         return RAD_E_SHAPE;
     for (int i = 0; i < 5; ++i)
         if (!a->t[i].data) return RAD_E_INVAL;
 #pragma omp parallel for schedule(static)
-    for (int64_t job = 0; job < q.shape[0] * h; ++job) {
+    for (int64_t job = 0; job < qh; ++job) {
         const int64_t r = job / h, head = job % h;
-        const int64_t live = std::clamp(ld_int(len.dtype, len.data, r * len.stride[0]), (int64_t)0,
-                                        bt.shape[1] * bs);
+        const int64_t live =
+            std::clamp(ld_int(len.dtype, len.data, r * len.stride[0]), (int64_t)0, bt_cap);
         auto key_offset = [&](int64_t token) -> int64_t {
             const int64_t page =
                 ld_int(bt.dtype, bt.data, r * bt.stride[0] + (token / bs) * bt.stride[1]);
@@ -181,12 +195,16 @@ int ref_mla_attn(const RadArgs* a, RadStream) {
             if (base >= 0) max = std::max(max, dot(base));
         }
         float val[2048] = {}, den = 0;
-        for (int64_t j = 0; j < live; ++j) {
-            const auto base = key_offset(j);
-            if (base < 0) continue;
-            const float w = std::exp(dot(base) - max);
-            den += w;
-            for (int64_t c = 0; c < d; ++c) val[c] += w * ldt(&kv, base + c * kv.stride[3]);
+        if (max > -INFINITY) {
+            for (int64_t j = 0; j < live; ++j) {
+                const auto base = key_offset(j);
+                if (base < 0) continue;
+                const float s = dot(base);
+                if (s == -INFINITY) continue;
+                const float w = std::exp(s - max);
+                den += w;
+                for (int64_t c = 0; c < d; ++c) val[c] += w * ldt(&kv, base + c * kv.stride[3]);
+            }
         }
         for (int64_t c = 0; c < d; ++c)
             stt(&out, r * out.stride[0] + head * out.stride[1] + c * out.stride[2],

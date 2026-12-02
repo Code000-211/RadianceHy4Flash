@@ -28,17 +28,26 @@
  */
 #include "rad_test.h"
 
+#include "rad_abi.h"
 #include "rad_sample.h"
 #include "rad_spechub.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <map>
 #include <numeric>
 #include <random>
+#include <string>
 #include <vector>
+
+#ifndef RAD_SPECHUB_LIB
+#define RAD_SPECHUB_LIB ""
+#endif
 
 namespace {
 
@@ -533,6 +542,179 @@ TEST(a_refused_draw_takes_the_walks_argmax) {
         CHECK_EQ(tok[k], want);
         CHECK_EQ(st[k].x, tok[k]);
         pid = tok[k];
+    }
+}
+
+namespace {
+struct SpechubDso {
+    void* handle = nullptr;
+    int (*count)() = nullptr;
+    const RadKernelInfo* (*at)(int) = nullptr;
+    bool open() {
+        std::vector<std::string> paths;
+        if (RAD_SPECHUB_LIB[0]) paths.emplace_back(RAD_SPECHUB_LIB);
+        if (const char* home = std::getenv("RADIANCE_HOME"))
+            paths.push_back(std::string(home) + "/kernels/spechub.so");
+        paths.emplace_back("radiance_home/kernels/spechub.so");
+        for (const auto& p : paths) {
+            handle = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
+            if (handle) break;
+        }
+        if (!handle) return false;
+        count = (int (*)())dlsym(handle, "rad_kernel_count");
+        at = (const RadKernelInfo* (*)(int))dlsym(handle, "rad_kernel_at");
+        return count && at;
+    }
+    const RadKernelInfo* row(const char* name) const {
+        for (int i = 0; i < count(); ++i) {
+            const RadKernelInfo* r = at(i);
+            if (r && r->name && std::strcmp(r->name, name) == 0) return r;
+        }
+        return nullptr;
+    }
+    ~SpechubDso() { if (handle) dlclose(handle); }
+};
+
+RadParam df_pi(const char* k, int64_t v) {
+    RadParam p{};
+    p.key = k;
+    p.kind = RAD_P_INT;
+    p.ival = v;
+    return p;
+}
+
+RadTensor df_t2(void* d, uint32_t dt, int64_t r0, int64_t r1, int64_t s0 = 0, int64_t s1 = 1) {
+    RadTensor t{};
+    t.data = d;
+    t.dtype = dt;
+    t.rank = 2;
+    t.shape[0] = r0; t.shape[1] = r1;
+    t.stride[0] = s0 ? s0 : r1; t.stride[1] = s1;
+    return t;
+}
+
+RadTensor df_t1(void* d, uint32_t dt, int64_t r0) {
+    RadTensor t{};
+    t.data = d;
+    t.dtype = dt;
+    t.rank = 1;
+    t.shape[0] = r0;
+    t.stride[0] = 1;
+    return t;
+}
+}  /* namespace */
+
+TEST(dflash_couple_propose_rejects_int64_overflow_and_invalid_strides) {
+    SpechubDso pl;
+    if (!pl.open()) {
+        std::fprintf(stderr, "  skip dflash_couple overflow test (spechub.so not found)\n");
+        return;
+    }
+    const RadKernelInfo* ref_df = pl.row("ref_dflash_couple_propose");
+    const RadKernelInfo* dev_df = pl.row("spechub_dflash_couple_propose");
+    REQUIRE(ref_df != nullptr);
+
+    alignas(16) int32_t  i32_a[256] = {}, i32_anc[256] = {}, i32_seq[64] = {}, i32_tok[64] = {};
+    alignas(16) float    f32_u[256] = {};
+    alignas(16) uint16_t bf16_hp[256] = {}, bf16_p[256] = {}, bf16_s[256] = {};
+    alignas(16) uint32_t u32_dr[256] = {}, u32_st[2048] = {};
+
+    auto check_both = [&](const RadArgs* a, int expect) {
+        CHECK_EQ(ref_df->launch(a, nullptr), expect);
+        if (dev_df) CHECK_EQ(dev_df->launch(a, nullptr), expect);
+    };
+
+    /* 1. anchor_stride = (1LL << 60) + 100 wraps (M - 1) * astr + 1 and M * astr. */
+    {
+        const int64_t astr_ovf = (1LL << 60) + 100;
+        const RadParam ps[] = {
+            df_pi("M", 16), df_pi("steps", 1), df_pi("top_k", 1), df_pi("rank", 8),
+            df_pi("n_vocab", 16), df_pi("anchor_stride", astr_ovf), df_pi("max_rounds", 1),
+        };
+        RadOpdDesc d{};
+        CHECK_EQ(ref_df->opd_shape(ps, 7, 3, &d), RAD_E_UNSUPPORTED);
+        if (dev_df) CHECK_EQ(dev_df->opd_shape(ps, 7, 3, &d), RAD_E_UNSUPPORTED);
+
+        RadTensor ts[10] = {
+            df_t2(i32_a, RAD_I32, 16, 1), df_t2(f32_u, RAD_F32, 16, 1),
+            df_t2(bf16_hp, RAD_BF16, 16, 8), df_t1(i32_anc, RAD_I32, 1),
+            df_t2(bf16_p, RAD_BF16, 16, 8), df_t2(bf16_s, RAD_BF16, 16, 8),
+            df_t1(i32_seq, RAD_I32, 16), df_t2(u32_dr, RAD_U32, 16, RAD_MTP_COUPLE_DRAW_WORDS),
+            df_t2(i32_tok, RAD_I32, 16, 1), {},
+        };
+        ts[9].data = u32_st; ts[9].dtype = RAD_U32; ts[9].rank = 3;
+        ts[9].shape[0] = 1; ts[9].shape[1] = 16; ts[9].shape[2] = RAD_MTP_COUPLE_STATE_WORDS;
+        ts[9].stride[2] = 1; ts[9].stride[1] = RAD_MTP_COUPLE_STATE_WORDS;
+        ts[9].stride[0] = 16 * RAD_MTP_COUPLE_STATE_WORDS;
+        RadArgs a{}; a.t = ts; a.n_t = 10; a.p = ps; a.n_p = 7;
+        check_both(&a, RAD_E_UNSUPPORTED);
+    }
+
+    /* 2. Valid geometry with st.stride[1] * M overflow, bad inner/outer strides, and output aliasing. */
+    {
+        const RadParam ps[] = {
+            df_pi("M", 8), df_pi("steps", 1), df_pi("top_k", 1), df_pi("rank", 8),
+            df_pi("n_vocab", 4), df_pi("anchor_stride", 1), df_pi("max_rounds", 1),
+        };
+        RadTensor base[10] = {
+            df_t2(i32_a, RAD_I32, 8, 1), df_t2(f32_u, RAD_F32, 8, 1),
+            df_t2(bf16_hp, RAD_BF16, 8, 8), df_t1(i32_anc, RAD_I32, 8),
+            df_t2(bf16_p, RAD_BF16, 4, 8), df_t2(bf16_s, RAD_BF16, 4, 8),
+            df_t1(i32_seq, RAD_I32, 8), df_t2(u32_dr, RAD_U32, 8, RAD_MTP_COUPLE_DRAW_WORDS),
+            df_t2(i32_tok, RAD_I32, 8, 1), {},
+        };
+        base[9].data = u32_st; base[9].dtype = RAD_U32; base[9].rank = 3;
+        base[9].shape[0] = 1; base[9].shape[1] = 8; base[9].shape[2] = RAD_MTP_COUPLE_STATE_WORDS;
+        base[9].stride[2] = 1; base[9].stride[1] = RAD_MTP_COUPLE_STATE_WORDS;
+        base[9].stride[0] = 8 * RAD_MTP_COUPLE_STATE_WORDS;
+
+        /* st.stride[1] * M overflow */
+        RadTensor ovf[10]; std::memcpy(ovf, base, sizeof(base));
+        ovf[9].stride[1] = ((LLONG_MAX / 4) & ~1LL);
+        RadArgs a{}; a.t = ovf; a.n_t = 10; a.p = ps; a.n_p = 7;
+        check_both(&a, RAD_E_SHAPE);
+
+        /* inner stride[1] != 1 on 1-column tok plane */
+        RadTensor bad_s1[10]; std::memcpy(bad_s1, base, sizeof(base));
+        bad_s1[8].stride[1] = 2;
+        a.t = bad_s1;
+        check_both(&a, RAD_E_SHAPE);
+
+        /* tokens aliases cand */
+        RadTensor alias[10]; std::memcpy(alias, base, sizeof(base));
+        alias[8].data = i32_a;
+        a.t = alias;
+        check_both(&a, RAD_E_INVAL);
+    }
+
+    /* 3. mtp_trav_verify rejects topo aliasing and overflowed span. */
+    const RadKernelInfo* ref_tv = pl.row("ref_mtp_trav_verify");
+    const RadKernelInfo* dev_tv = pl.row("spechub_mtp_trav_verify");
+    if (ref_tv) {
+        const RadParam pv[] = { df_pi("M", 2), df_pi("n_cand", 4), df_pi("n_vocab", 16) };
+        alignas(16) int32_t idx[8] = {}, tok[2] = {}, topo[4] = { -1, 0, 0, 1 };
+        alignas(16) float val[8] = {};
+        alignas(16) uint32_t prm[48] = {}, st[2 * RAD_MTP_COUPLE_STATE_WORDS] = {};
+        RadTensor tv[6] = {
+            df_t2(idx, RAD_I32, 2, 4),
+            df_t2(val, RAD_F32, 2, 4),
+            df_t2(prm, RAD_U32, 2, 24),
+            df_t2(st, RAD_U32, 2, RAD_MTP_COUPLE_STATE_WORDS),
+            df_t1(tok, RAD_I32, 2),
+            df_t2(topo, RAD_I32, 2, 2),
+        };
+        RadArgs a{}; a.t = tv; a.n_t = 6; a.p = pv; a.n_p = 3;
+
+        /* Aliasing topo == tok */
+        tv[5].data = tok;
+        CHECK_EQ(ref_tv->launch(&a, nullptr), RAD_E_INVAL);
+        if (dev_tv) CHECK_EQ(dev_tv->launch(&a, nullptr), RAD_E_INVAL);
+
+        /* Overflowing topo stride */
+        tv[5].data = topo;
+        tv[5].stride[0] = LLONG_MAX;
+        CHECK_EQ(ref_tv->launch(&a, nullptr), RAD_E_SHAPE);
+        if (dev_tv) CHECK_EQ(dev_tv->launch(&a, nullptr), RAD_E_SHAPE);
     }
 }
 

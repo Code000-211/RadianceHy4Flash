@@ -82,8 +82,9 @@ AVX_KERNEL(dsa_score) {
     const RadTensor* cu_part = rad_arg_in(a, 9);
     const int64_t n = p_int(a, "n", 0), h = p_int(a, "heads", 0);
     const int64_t part = p_int(a, "row_part", -1);
+    int64_t gh = 0;
     if (h > 0 && q.rank == 2 && qs.rank == 2 && qs.shape[1] == 1 && g.rank == 2 &&
-        q.shape[0] == g.shape[0] * h && qs.shape[0] == q.shape[0]) {
+        mul2_ok(g.shape[0], h, &gh) && q.shape[0] == gh && qs.shape[0] == q.shape[0]) {
         q.rank = 3;
         q.shape[0] = g.shape[0];
         q.shape[2] = q.shape[1];
@@ -96,14 +97,16 @@ AVX_KERNEL(dsa_score) {
         qs.stride[1] = qs.stride[0];
         qs.stride[0] *= h;
     }
-    if (n < 1 || h < 1 || h > 64 || q.rank != 3 || q.shape[0] < 1 || q.shape[1] != h ||
-        q.shape[2] != n || qs.rank != 2 || g.rank != 2 || qs.shape[0] != q.shape[0] ||
-        g.shape[0] != q.shape[0] || qs.shape[1] != h || g.shape[1] != h || k.rank != 2 ||
-        k.shape[1] != n || ks.rank != 1 || ks.shape[0] != k.shape[0] || bt.rank != 2 ||
-        cu.rank != 1 || nc.rank != 1 || cu.shape[0] != bt.shape[0] + 1 ||
-        nc.shape[0] != bt.shape[0] || out.rank != 2 ||
+    int64_t hn = 0, part_rows = 0;
+    if (n < 1 || h < 1 || h > 64 || !mul2_ok(h, n, &hn) || q.rank != 3 || q.shape[0] < 1 ||
+        q.shape[1] != h || q.shape[2] != n || qs.rank != 2 || g.rank != 2 ||
+        qs.shape[0] != q.shape[0] || g.shape[0] != q.shape[0] || qs.shape[1] != h ||
+        g.shape[1] != h || k.rank != 2 || k.shape[1] != n || ks.rank != 1 ||
+        ks.shape[0] != k.shape[0] || bt.rank != 2 || cu.rank != 1 || nc.rank != 1 ||
+        cu.shape[0] != bt.shape[0] + 1 || nc.shape[0] != bt.shape[0] || out.rank != 2 ||
         (part < 0 ? out.shape[0] != q.shape[0]
-                  : out.shape[0] < 1 || q.shape[0] < (part + 1) * out.shape[0]) ||
+                  : out.shape[0] < 1 || part >= INT64_MAX ||
+                        !mul2_ok(part + 1, out.shape[0], &part_rows) || q.shape[0] < part_rows) ||
         out.shape[1] > bt.shape[1])
         return RAD_E_SHAPE;
     if (cu_part && (part < 0 || cu_part->rank != 1 || cu_part->shape[0] != cu.shape[0]))

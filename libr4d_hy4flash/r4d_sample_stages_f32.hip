@@ -1295,7 +1295,11 @@ static int params_ok(const RadTensor* t, long long M) {
     if (!t || !t->data) return R4D_NO(RAD_E_INVAL);
     if (t->dtype != RAD_U32 && t->dtype != RAD_I32 && t->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
     if (!r4d_contig(t)) return R4D_NO(RAD_E_STRIDE);
-    if (r4d_numel(t) * 4 < M * (long long)sizeof(RadSampleParams)) return R4D_NO(RAD_E_SHAPE);
+    const long long tnel = r4d_numel(t);
+    long long tbytes = 0, mbytes = 0;
+    if (tnel <= 0 || !r4d_mul_ok(tnel, 4LL, &tbytes) ||
+        !r4d_mul_ok(M, (long long)sizeof(RadSampleParams), &mbytes) || tbytes < mbytes)
+        return R4D_NO(RAD_E_SHAPE);
     return RAD_OK;
 }
 
@@ -1327,6 +1331,7 @@ extern "C" int r4d_rad_sample_temp(const RadArgs* a, RadStream s) {
     R4D_NEED(logits_of(a, &lg, &M, &nv, &ld));
     const RadTensor* pr = r4d_opt(a, V_PARAMS);
     R4D_NEED(params_ok(pr, M));
+    if (!r4d_i32_ok(M) || !r4d_i32_ok(nv) || !r4d_i32_ok(ld)) return R4D_NO(RAD_E_SHAPE);
     /* The chained form at decode heights, where the row resolved with `chain`. */
     const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
     return r4d_sample_temp_f32(r4d_addr(lg), r4d_addr(pr), (int)M, (int)nv, (int)ld,
@@ -1345,9 +1350,11 @@ extern "C" int r4d_rad_sample_mask(const RadArgs* a, RadStream s) {
     if (!r4d_contig(bm)) return R4D_NO(RAD_E_STRIDE);
     /* The plane is [rows, ceil(n_vocab/32)] and shorter than M: constrained and unconstrained
      * sequences share it, and `mask_row` is -1 for the latter. */
-    const long long words = (nv + 31) / 32;
-    const long long rows = r4d_numel(bm) / (words > 0 ? words : 1);
-    if (rows <= 0) return R4D_NO(RAD_E_SHAPE);
+    const long long bm_nel = r4d_numel(bm);
+    const long long words = 1 + (nv - 1) / 32;
+    const long long rows = bm_nel > 0 ? (bm_nel / words) : 0;
+    if (rows <= 0 || !r4d_i32_ok(M) || !r4d_i32_ok(nv) || !r4d_i32_ok(rows) || !r4d_i32_ok(ld))
+        return R4D_NO(RAD_E_SHAPE);
     return r4d_sample_mask_f32(r4d_addr(lg), r4d_addr(pr), r4d_addr(bm), (int)M, (int)nv,
                                (int)rows, (int)ld, (long)(uintptr_t)s);
 }
@@ -1366,16 +1373,20 @@ static int penal(const RadArgs* a, int dry, RadStream s) {
     if (!h) return R4D_NO(RAD_E_INVAL);
     R4D_NEED(dt_i32(h));
     if (!r4d_contig(h)) return R4D_NO(RAD_E_STRIDE);
-    const long long hmax = r4d_numel(h) / M;
-    if (hmax <= 0) return R4D_NO(RAD_E_SHAPE);
+    const long long h_nel = r4d_numel(h);
+    const long long hmax = h_nel > 0 ? (h_nel / M) : 0;
     const long long voff = r4d_pgeti_or(a->p, a->n_p, "vocab_off", 0);
+    if (hmax <= 0 || !r4d_i32_ok(M) || !r4d_i32_ok(nv) || !r4d_i32_ok(hmax) ||
+        !r4d_i32_ok(ld) || !r4d_i32_ok(voff))
+        return R4D_NO(RAD_E_SHAPE);
     if (dry) {
         const RadTensor* b = r4d_opt(a, V_AUX + 1);
         if (b) {
             if (b->dtype != RAD_U8 && b->dtype != RAD_I8 && b->dtype != RAD_BOOL)
                 return R4D_NO(RAD_E_DTYPE);
             if (!r4d_contig(b)) return R4D_NO(RAD_E_STRIDE);
-            if (r4d_numel(b) < M * hmax) return R4D_NO(RAD_E_SHAPE);
+            long long mh = 0;
+            if (!r4d_mul_ok(M, hmax, &mh) || r4d_numel(b) < mh) return R4D_NO(RAD_E_SHAPE);
         }
         if (hmax > (long long)kDryMaxHist) return R4D_NO(RAD_E_SHAPE);
         return r4d_sample_dry_f32(r4d_addr(lg), r4d_addr(pr), r4d_addr(h),
@@ -1399,6 +1410,7 @@ extern "C" int r4d_rad_sample_argmax(const RadArgs* a, RadStream s) {
     if (!tok) return R4D_NO(RAD_E_INVAL);
     R4D_NEED(dt_i32(tok));
     if (!r4d_contig(tok) || r4d_numel(tok) < M) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_i32_ok(M) || !r4d_i32_ok(nv) || !r4d_i32_ok(ld)) return R4D_NO(RAD_E_SHAPE);
     return r4d_sample_argmax_f32(r4d_addr(lg), r4d_addr(tok), (int)M, (int)nv, (int)ld,
                                  (long)(uintptr_t)s);
 }
@@ -1419,8 +1431,10 @@ extern "C" int r4d_rad_sample_logprobs(const RadArgs* a, RadStream s) {
     long long Ms = 0;
     const long long st_ld = r4d_rows_pitch(st, 2 + 2 * k, &Ms);
     if (st_ld < 0) return R4D_NO(RAD_E_STRIDE);
-    if (Ms < M) return R4D_NO(RAD_E_SHAPE);
     const long long voff = r4d_pgeti_or(a->p, a->n_p, "vocab_off", 0);
+    if (Ms < M || !r4d_i32_ok(M) || !r4d_i32_ok(nv) || !r4d_i32_ok(ld) ||
+        !r4d_i32_ok(st_ld) || !r4d_i32_ok(voff))
+        return R4D_NO(RAD_E_SHAPE);
     return r4d_sample_logprobs_f32(r4d_addr(lg), r4d_addr(pr), r4d_addr(st), (int)M, (int)nv,
                                    (int)k, (int)ld, (int)st_ld, (int)voff,
                                    (long)(uintptr_t)s);
@@ -1444,7 +1458,9 @@ extern "C" int r4d_rad_sample_topk(const RadArgs* a, RadStream s) {
 
     /* The candidate width is the buffer's, not the request's: the deployment bound the arena was
      * sized for, read by every later stage. A narrower top_k leaves holes. */
-    const long long n_cand = ci->rank >= 2 ? ci->shape[ci->rank - 1] : r4d_numel(ci) / M;
+    const long long ci_nel = ci->rank >= 2 ? 0 : r4d_numel(ci);
+    const long long n_cand = ci->rank >= 2 ? ci->shape[ci->rank - 1]
+                                           : (ci_nel > 0 ? ci_nel / M : 0);
     if (n_cand <= 0 || n_cand > (int)kMaxCand) return R4D_NO(RAD_E_SHAPE);
     long long Mi = 0, Mv = 0;
     const long long ci_ld = r4d_rows_pitch(ci, n_cand, &Mi);
@@ -1461,9 +1477,12 @@ extern "C" int r4d_rad_sample_topk(const RadArgs* a, RadStream s) {
         R4D_NEED(dt_i32(pp));
         pr_ld = r4d_rows_pitch(pp, 2 * n_cand, &Mp);
         if (pr_ld < 0) return R4D_NO(RAD_E_STRIDE);
-        if (Mp < M) return R4D_NO(RAD_E_SHAPE);
+        if (Mp < M || !r4d_i32_ok(pr_ld)) return R4D_NO(RAD_E_SHAPE);
     }
     const long long voff = r4d_pgeti_or(a->p, a->n_p, "vocab_off", 0);
+    if (!r4d_i32_ok(M) || !r4d_i32_ok(nv) || !r4d_i32_ok(ld) || !r4d_i32_ok(ci_ld) ||
+        !r4d_i32_ok(cv_ld) || !r4d_i32_ok(voff))
+        return R4D_NO(RAD_E_SHAPE);
 
     const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
     return r4d_sample_topk_f32(r4d_addr(lg), r4d_addr(pr), r4d_addr(ci), r4d_addr(cv),
@@ -1490,7 +1509,9 @@ static int narrow(const RadArgs* a, int which, RadStream s) {
     const long long ci_ld = r4d_rows_pitch(ci, n_cand, &M);
     const long long cv_ld = r4d_rows_pitch(cv, n_cand, &Mv);
     if (ci_ld < 0 || cv_ld < 0) return R4D_NO(RAD_E_STRIDE);
-    if (M <= 0 || Mv < M) return R4D_NO(RAD_E_SHAPE);
+    if (M <= 0 || Mv < M || !r4d_i32_ok(M) || !r4d_i32_ok(n_cand) || !r4d_i32_ok(ci_ld) ||
+        !r4d_i32_ok(cv_ld))
+        return R4D_NO(RAD_E_SHAPE);
     R4D_NEED(params_ok(pr, M));
 
     return r4d_sample_narrow_f32(r4d_addr(ci), r4d_addr(cv), r4d_addr(pr), (int)M,
@@ -1524,7 +1545,9 @@ extern "C" int r4d_rad_sample_pick(const RadArgs* a, RadStream s) {
     const long long ci_ld = r4d_rows_pitch(ci, n_cand, &M);
     const long long cv_ld = r4d_rows_pitch(cv, n_cand, &Mv);
     if (ci_ld < 0 || cv_ld < 0) return R4D_NO(RAD_E_STRIDE);
-    if (M <= 0 || Mv < M || r4d_numel(tok) < M) return R4D_NO(RAD_E_SHAPE);
+    if (M <= 0 || Mv < M || r4d_numel(tok) < M || !r4d_i32_ok(M) || !r4d_i32_ok(n_cand) ||
+        !r4d_i32_ok(ci_ld) || !r4d_i32_ok(cv_ld))
+        return R4D_NO(RAD_E_SHAPE);
     R4D_NEED(params_ok(pr, M));
 
     const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
@@ -1557,11 +1580,17 @@ extern "C" int r4d_rad_sample_merge_topk(const RadArgs* a, RadStream s) {
     const long long ci_ld = r4d_rows_pitch(ci, n_cand, &M);
     const long long cv_ld = r4d_rows_pitch(cv, n_cand, &Mv);
     if (ci_ld < 0 || cv_ld < 0) return R4D_NO(RAD_E_STRIDE);
-    if (M <= 0 || Mv < M) return R4D_NO(RAD_E_SHAPE);
+    if (M <= 0 || Mv < M || !r4d_i32_ok(M) || !r4d_i32_ok(n_cand) || !r4d_i32_ok(ci_ld) ||
+        !r4d_i32_ok(cv_ld))
+        return R4D_NO(RAD_E_SHAPE);
+    R4D_NEED(params_ok(pr, M));
 
-    const long long per_row = r4d_numel(gt) / M;
+    const long long ngt = r4d_numel(gt);
+    if (ngt <= 0 || ngt % M != 0) return R4D_NO(RAD_E_SHAPE);
+    const long long per_row = ngt / M;
+    if (per_row % 2 != 0) return R4D_NO(RAD_E_SHAPE);
     const long long n_in = per_row / 2;
-    if (n_in <= 0 || n_in > (int)kMaxCand) return R4D_NO(RAD_E_SHAPE);
+    if (n_in <= 0 || n_in > (int)kMaxCand || !r4d_i32_ok(per_row)) return R4D_NO(RAD_E_SHAPE);
 
     const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
     return r4d_sample_merge_topk_f32(r4d_addr(gt), r4d_addr(pr), r4d_addr(ci), r4d_addr(cv),

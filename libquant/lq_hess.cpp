@@ -228,6 +228,7 @@ void blocked(const float* D, int64_t R, int64_t K, const float* H, float* G,
     }
 }
 
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target("avx512f")))
 void run_avx512(const float* D, int64_t K, const float* H, int64_t j0, float* G, int64_t b0,
                 int64_t b1, float* pack) {
@@ -238,6 +239,7 @@ void run_avx2(const float* D, int64_t K, const float* H, int64_t j0, float* G, i
               int64_t b1, float* pack) {
     task<4, 16>(D, K, H, j0, G, b0, b1, pack);
 }
+#endif
 void run_base(const float* D, int64_t K, const float* H, int64_t j0, float* G, int64_t b0,
               int64_t b1, float* pack) {
     task<4, 8>(D, K, H, j0, G, b0, b1, pack);
@@ -382,9 +384,13 @@ Gram calib_gram(const char* dir, const char* name, int64_t K, int64_t domain, co
 void mat_hess(const float* D, int64_t R, int64_t K, const float* H, float* G) {
     if (R <= 0 || K <= 0) return;
     int64_t rf = 0, cf = 0;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
     if (__builtin_cpu_supports("avx512f")) blocked<8, 32>(D, R, K, H, G, run_avx512, &rf, &cf);
     else if (__builtin_cpu_supports("avx2")) blocked<4, 16>(D, R, K, H, G, run_avx2, &rf, &cf);
     else blocked<4, 8>(D, R, K, H, G, run_base, &rf, &cf);
+#else
+    blocked<4, 8>(D, R, K, H, G, run_base, &rf, &cf);
+#endif
     /* The column edge of the blocked rows, then the row edge across every column. */
     if (cf < K && rf > 0) {
 #ifdef _OPENMP

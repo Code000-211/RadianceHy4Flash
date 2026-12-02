@@ -115,10 +115,16 @@ static inline int64_t r4d_prefill_scratch(const RadArgs* a, int head_dim, long l
     const long long n_head   = r4d_geti_or(a, "n_head", 0);
     const long long max_seqs = r4d_geti_or(a, "max_seqs", 0);
     if (n_head > 0 && max_seqs > 0) {
-        const long long gqa = r4d_geti_or(a, "gqa", 1);
-        const int kv   = (int)std::max(1LL, gqa > 0 ? n_head / gqa : n_head);
-        const int band = (int)std::max(1LL, r4d_geti_or(a, "q_len", 1));
-        const int mctx = (int)r4d_geti_or(a, "max_ctx", 0);
+        const long long gqa     = r4d_geti_or(a, "gqa", 1);
+        const long long kv_ll   = std::max(1LL, gqa > 0 ? n_head / gqa : n_head);
+        const long long band_ll = std::max(1LL, r4d_geti_or(a, "q_len", 1));
+        const long long mctx_ll = r4d_geti_or(a, "max_ctx", 0);
+        if (!r4d_i32_ok(n_head) || !r4d_i32_ok(max_seqs) || !r4d_i32_ok(kv_ll) ||
+            !r4d_i32_ok(band_ll) || !r4d_i32_ok(mctx_ll))
+            return 0;
+        const int kv   = (int)kv_ll;
+        const int band = (int)band_ll;
+        const int mctx = (int)mctx_ll;
         const int w    = r4d_prefill_wgps(a);
         const int64_t per_row = (int64_t)n_head * (head_dim + 2) * 4;
         int64_t worst = 0;

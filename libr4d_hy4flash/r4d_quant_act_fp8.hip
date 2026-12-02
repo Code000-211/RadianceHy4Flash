@@ -207,12 +207,19 @@ static int rad_quant_act_fp8(const RadArgs* a, RadStream stream, bool rot, bool 
     const RadTensor* q  = r4d_opt(a, QF_Q);
     const RadTensor* sc = r4d_opt(a, QF_S);
     if (!x || !q || !sc) return R4D_NO(RAD_E_INVAL);
+    if (x->dtype != RAD_BF16 || q->dtype != (i8 ? (uint32_t)RAD_I8 : (uint32_t)RAD_F8E4M3) ||
+        sc->dtype != RAD_F32)
+        return R4D_NO(RAD_E_DTYPE);
     /* Rows are dim 0 and everything after is the row, as r4d_row_pitch reads it. A GDN block's
      * out-projection input is [tokens, heads, width] (the scan kernels require that rank) and its
      * K is heads*width; one row per head would put scales on a grid the GEMM does not read.
      * `q` and `sc` are written for the GEMM and stay rank 2. */
-    if (x->rank < 2 || q->rank != 2 || sc->rank != 2) return R4D_NO(RAD_E_SHAPE);
-    const long long M = x->shape[0], K = r4d_numel(x) / (x->shape[0] > 0 ? x->shape[0] : 1);
+    if (x->rank < 2 || x->rank > RAD_MAX_RANK || q->rank != 2 || sc->rank != 2)
+        return R4D_NO(RAD_E_SHAPE);
+    long long x_nel = 0;
+    if (!r4d_numel_ok(x, &x_nel) || x->shape[0] <= 0 || x_nel <= 0 || x_nel % x->shape[0])
+        return R4D_NO(RAD_E_SHAPE);
+    const long long M = x->shape[0], K = x_nel / M;
     /* The group is fixed by the weight's scale grid: 128, or 256 for the int8 quantisers (IQ8R).
      * Any other declared group is refused. */
     const long long g0 = r4d_quant_act_fp8_group();
@@ -224,6 +231,8 @@ static int rad_quant_act_fp8(const RadArgs* a, RadStream stream, bool rot, bool 
     if (sc->shape[0] != M || sc->shape[1] != nkb) return R4D_NO(RAD_E_SHAPE);
     const long long xp = r4d_row_pitch(x), qp = r4d_row_pitch(q), sp = r4d_row_pitch(sc);
     if (xp < 0 || qp < 0 || sp < 0) return R4D_NO(RAD_E_STRIDE);
+    if (!r4d_i32_ok(M) || !r4d_i32_ok(K) || !r4d_i32_ok(xp) || !r4d_i32_ok(qp) || !r4d_i32_ok(sp))
+        return R4D_NO(RAD_E_SHAPE);
     const int e = quant_act_fp8_launch(r4d_addr(x), r4d_addr(q), r4d_addr(sc), (int)M, (int)K,
                                        (int)xp, (int)qp, (int)sp, stream, rot, i8,
                                        r4d_geti_or(a, "chain", 0) != 0, wide);
@@ -490,11 +499,15 @@ extern "C" int r4d_rad_quant_act_fp8_grp(const RadArgs* a, RadStream stream) {
     if (!r4d_contig(x) || !r4d_contig(q) || !r4d_contig(sc)) return R4D_NO(RAD_E_STRIDE);
     const long long n = r4d_geti_or(a, "n", 0), g = r4d_geti_or(a, "group", 0);
     if (n <= 0 || n % 4 || g <= 0 || g % 4 || g > (long long)kGroup) return R4D_NO(RAD_E_SHAPE);
-    const long long rows = r4d_numel(q) / n, nkb = (n + g - 1) / g;
-    if (rows <= 0 || r4d_numel(x) < rows * n || r4d_numel(sc) < rows * nkb)
+    const long long q_nel = r4d_numel(q);
+    const long long rows = q_nel > 0 ? (q_nel / n) : 0, nkb = 1 + (n - 1) / g;
+    long long rn = 0, rnkb = 0;
+    if (rows <= 0 || !r4d_mul_ok(rows, n, &rn) || !r4d_mul_ok(rows, nkb, &rnkb) ||
+        r4d_numel(x) < rn || r4d_numel(sc) < rnkb ||
+        !r4d_u32_ok(rows) || !r4d_u32_ok(n) || !r4d_u32_ok(g) || !r4d_u32_ok(nkb))
         return R4D_NO(RAD_E_SHAPE);
-    const long long units = rows * nkb;
-    const long long blocks = (units + kWaves - 1) / kWaves;
+    const long long units = rnkb;
+    const long long blocks = 1 + (units - 1) / kWaves;
     if (blocks > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);
     const bool ch = r4d_geti_or(a, "chain", 0) != 0 && rows <= 1024;   /* decode rows times heads */
     hipLaunchKernelGGL(ch ? quant_act_fp8_grp_kernel<r4dchain> : quant_act_fp8_grp_kernel<R4dUnchained>,
@@ -520,13 +533,17 @@ extern "C" int r4d_rad_dequant_fp8(const RadArgs* a, RadStream stream) {
     if (n <= 0) return R4D_NO(RAD_E_SHAPE);
     /* libref's rule: the rows are y's, the group count the scale's extent a row; `group` 0
      * derives the group from it. */
-    const long long rows = r4d_numel(y) / n;
-    if (rows <= 0 || r4d_numel(q) < rows * n) return R4D_NO(RAD_E_SHAPE);
-    const long long ngrp = r4d_numel(sc) / rows > 0 ? r4d_numel(sc) / rows : 1;
+    const long long y_nel = r4d_numel(y), sc_nel = r4d_numel(sc);
+    const long long rows = y_nel > 0 ? (y_nel / n) : 0;
+    long long rn = 0;
+    if (rows <= 0 || sc_nel <= 0 || !r4d_mul_ok(rows, n, &rn) || r4d_numel(q) < rn)
+        return R4D_NO(RAD_E_SHAPE);
+    const long long ngrp = sc_nel / rows > 0 ? sc_nel / rows : 1;
     long long g = r4d_geti_or(a, "group", 0);
-    if (g <= 0) g = (n + ngrp - 1) / ngrp;
-    if ((n + g - 1) / g != ngrp) return R4D_NO(RAD_E_SHAPE);
-    const size_t total = (size_t)rows * (size_t)n;
+    if (g <= 0) g = 1 + (n - 1) / ngrp;
+    if (1 + (n - 1) / g != ngrp || !r4d_u32_ok(n) || !r4d_u32_ok(g) || !r4d_u32_ok(ngrp))
+        return R4D_NO(RAD_E_SHAPE);
+    const size_t total = (size_t)rn;
     const size_t want = (total + kThreads - 1) / kThreads;
     const uint32_t grid = (uint32_t)(want < 65536 ? want : 65536);
     const bool ch = r4d_geti_or(a, "chain", 0) != 0 && rows <= 1024;

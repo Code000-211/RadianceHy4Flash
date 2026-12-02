@@ -52,22 +52,34 @@ AVX_KERNEL(ple_gate) {
     const RadTensor* gvn = &a->t[7];
 
     const int64_t n = p_int(a, "n", 0);
-    /* Rows come from `v` ([M, n]); the `M` parameter is the band's upper bound. */
-    const int64_t M = n > 0 ? band_rows(numel(v) / n, p_int(a, "M", 0)) : 0;
     const int64_t hc = p_int(a, "hc", 0);
     const float eps = p_f32(a, "eps", 1e-6f);
     const float wadd = p_f32(a, "wadd", 0.0f);
     /* Floor for the gate's magnitude before the square root. */
     const float geps = p_f32(a, "gate_eps", 1e-6f);
-    if (M <= 0 || n <= 0 || hc <= 0) return RAD_E_SHAPE;
-    const int64_t hn = hc * n;
-    if (numel(k) < M * hn || numel(q) < M * hn || numel(v) < M * n) return RAD_E_SHAPE;
-    if (numel(wk) < hn || numel(wq) < hn || numel(wc) < hn) return RAD_E_SHAPE;
-    if (numel(gv) < M * hn || numel(gvn) < M * hn) return RAD_E_SHAPE;
+    int64_t v_nel = 0, hn = 0, three_hn = 0, mn = 0, mhn = 0;
+    int64_t k_nel = 0, q_nel = 0, wk_nel = 0, wq_nel = 0, wc_nel = 0, gv_nel = 0, gvn_nel = 0;
+    int64_t hn_plus_n = 0, scratch_out = 0;
+    if (n <= 0 || hc <= 0 || !mul2_ok(hc, n, &hn) || !mul2_ok(3, hn, &three_hn) ||
+        !add2_ok(hn, n, &hn_plus_n) || !add2_ok(hn_plus_n, 16, &scratch_out) ||
+        !numel_ok(v, &v_nel))
+        return RAD_E_SHAPE;
+    /* Rows come from `v` ([M, n]); the `M` parameter is the band's upper bound. */
+    const int64_t M = band_rows(v_nel / n, p_int(a, "M", 0));
+    if (M <= 0 || !mul2_ok(M, n, &mn) || !mul2_ok(M, hn, &mhn) || v_nel < mn)
+        return RAD_E_SHAPE;
+    if (!numel_ok(k, &k_nel) || k_nel < mhn || !numel_ok(q, &q_nel) || q_nel < mhn)
+        return RAD_E_SHAPE;
+    if (!numel_ok(wk, &wk_nel) || wk_nel < hn || !numel_ok(wq, &wq_nel) || wq_nel < hn ||
+        !numel_ok(wc, &wc_nel) || wc_nel < hn)
+        return RAD_E_SHAPE;
+    if (!numel_ok(gv, &gv_nel) || gv_nel < mhn || !numel_ok(gvn, &gvn_nel) || gvn_nel < mhn)
+        return RAD_E_SHAPE;
+    if ((uint64_t)three_hn > (SIZE_MAX - 64) / sizeof(float)) return RAD_E_SHAPE;
 
     /* The three gains, widened once with `wadd` folded in, in one allocation: a second
      * scratch_raw call could free this one under the worker threads. */
-    float* gains = (float*)scratch_raw((size_t)(3 * hn) * sizeof(float) + 64);
+    float* gains = (float*)scratch_raw((size_t)three_hn * sizeof(float) + 64);
     float* gk = gains;
     float* gq = gains + hn;
     float* gc = gains + 2 * hn;
@@ -166,25 +178,33 @@ static int depthwise_causal_conv(const RadArgs* a, const ConvOps& o) {
     if (!x || !w || !cs || !cu || !y) return RAD_E_INVAL;
 
     const int64_t n = p_int(a, "n", 0);
-    /* Rows come from `x` ([M, n]); the `M` parameter is the band's upper bound. */
-    const int64_t M = n > 0 ? band_rows(numel(x) / n, p_int(a, "M", 0)) : 0;
     const int64_t wid = p_int(a, "width", 0);
     const int64_t dil = p_int(a, "dilation", 1);
-    if (M <= 0 || n <= 0 || wid <= 0 || dil <= 0) return RAD_E_SHAPE;
-    const int64_t hist_len = (wid - 1) * dil;
+    int64_t x_nel = 0, y_nel = 0, w_nel = 0, cu_nel = 0, res_nel = 0, b_nel = 0;
+    int64_t mn = 0, nw = 0, hist_len = 0, Nn = 0;
+    if (n <= 0 || wid <= 0 || dil <= 0 || !numel_ok(x, &x_nel) || !numel_ok(cu, &cu_nel))
+        return RAD_E_SHAPE;
+    /* Rows come from `x` ([M, n]); the `M` parameter is the band's upper bound. */
+    const int64_t M = band_rows(x_nel / n, p_int(a, "M", 0));
+    if (M <= 0) return RAD_E_SHAPE;
+    if (wid > 1 && !mul2_ok(wid - 1, dil, &hist_len)) return RAD_E_UNSUPPORTED;
     /* The read window is a stack array (9 at PLE's shape); wider windows are refused rather than
      * overflowing. Same bound as libref. */
     enum { kHistMax = 64 };
     if (hist_len > kHistMax) return RAD_E_UNSUPPORTED;
 
-    const int64_t N = numel(cu) - 1;
-    if (N <= 0) return RAD_E_SHAPE;
-    if (numel(x) < M * n || numel(y) < M * n || numel(w) < n * wid) return RAD_E_SHAPE;
-    if (resid && numel(resid) < M * n) return RAD_E_SHAPE;
-    if (b && numel(b) != n) return RAD_E_SHAPE;
+    const int64_t N = cu_nel - 1;
+    if (N <= 0 || !mul2_ok(M, n, &mn) || !mul2_ok(n, wid, &nw) || !mul2_ok(N, n, &Nn))
+        return RAD_E_SHAPE;
+    if (x_nel < mn || !numel_ok(y, &y_nel) || y_nel < mn || !numel_ok(w, &w_nel) || w_nel < nw)
+        return RAD_E_SHAPE;
+    if (resid && (!numel_ok(resid, &res_nel) || res_nel < mn)) return RAD_E_SHAPE;
+    if (b && (!numel_ok(b, &b_nel) || b_nel != n)) return RAD_E_SHAPE;
 
     const int64_t state_len = cs->rank >= 3 ? cs->shape[cs->rank - 1] : hist_len;
-    if (cs->data && state_len < hist_len) return RAD_E_SHAPE;
+    int64_t cs_slot_check = 0;
+    if (cs->data && (state_len < hist_len || !mul2_ok(n, state_len, &cs_slot_check)))
+        return RAD_E_SHAPE;
 
     /* Validate every sequence before writing any (an OpenMP body cannot return): the state must
      * be deep enough for the offset and for the window a decode step leaves behind. */
@@ -337,10 +357,13 @@ AVX_KERNEL(ngram_ids) {
     if (!tok || !st || !cu || !mult || !vsz || !off_ || !ids) return RAD_E_INVAL;
 
     const int64_t heads = p_int(a, "heads", 0);
-    if (heads <= 0) return RAD_E_SHAPE;
+    int64_t tok_nel = 0, ahd_nel = 0, mult_nel = 0, vsz_nel = 0, off_nel = 0, ids_nel = 0, cu_nel = 0;
+    if (heads <= 0 || !numel_ok(tok, &tok_nel) || !numel_ok(cu, &cu_nel)) return RAD_E_SHAPE;
+    if (ahead && !numel_ok(ahead, &ahd_nel)) return RAD_E_SHAPE;
     /* Rows come from `tok` minus the prompt ahead; the `M` parameter is the band's upper bound. */
-    const int64_t A = ahead ? numel(ahead) / heads : 0;
-    const int64_t M = band_rows(numel(tok) - A, p_int(a, "M", 0));
+    const int64_t A = ahead ? ahd_nel / heads : 0;
+    if (tok_nel <= A) return RAD_E_SHAPE;
+    const int64_t M = band_rows(tok_nel - A, p_int(a, "M", 0));
     const int64_t ngram = p_int(a, "ngram", 0);
     const int64_t eos = p_int(a, "eos", -1);
     if (M <= 0 || ngram < 2 || eos < 0) return RAD_E_SHAPE;
@@ -350,10 +373,18 @@ AVX_KERNEL(ngram_ids) {
     const int64_t ctx = ngram - 1;
     if (ngram > 8) return RAD_E_UNSUPPORTED;      /* the shift window is a stack array */
 
-    if (numel(mult) < ngram || numel(vsz) < heads || numel(off_) < heads) return RAD_E_SHAPE;
-    if (numel(tok) < M + A || numel(ids) < M * heads) return RAD_E_SHAPE;
+    int64_t mh = 0, ma = 0, two_h = 0, tab_n = 0;
+    if (!mul2_ok(M, heads, &mh) || !add2_ok(M, A, &ma) ||
+        !mul2_ok(2, heads, &two_h) || !add2_ok(two_h, ngram, &tab_n) ||
+        (uint64_t)tab_n > (SIZE_MAX - 64) / sizeof(int64_t))
+        return RAD_E_SHAPE;
+    if (!numel_ok(mult, &mult_nel) || mult_nel < ngram ||
+        !numel_ok(vsz, &vsz_nel) || vsz_nel < heads ||
+        !numel_ok(off_, &off_nel) || off_nel < heads)
+        return RAD_E_SHAPE;
+    if (tok_nel < ma || !numel_ok(ids, &ids_nel) || ids_nel < mh) return RAD_E_SHAPE;
 
-    const int64_t n_seq = numel(cu) - 1;
+    const int64_t n_seq = cu_nel - 1;
     if (n_seq <= 0) return RAD_E_SHAPE;
     const int64_t W = st->rank >= 2 ? st->shape[st->rank - 1] : ctx;
     if (W < ctx) return RAD_E_SHAPE;
@@ -471,12 +502,15 @@ AVX_KERNEL(all_reduce) {
     if (!rad_args_have(a, 1)) return RAD_E_INVAL;
     const RadTensor* x = &a->t[0];
     const RadTensor* y = rad_arg_in(a, 1);
+    int64_t x_nel = 0, y_nel = 0;
+    if (!numel_ok(x, &x_nel)) return RAD_E_SHAPE;
     /* The element count comes from the operand; the `numel` parameter is the band. */
-    const int64_t nel = band_rows(numel(x), p_int(a, "numel", 0));
+    const int64_t nel = band_rows(x_nel, p_int(a, "numel", 0));
     if (nel <= 0) return RAD_E_SHAPE;
-    if (y && numel(y) < nel) return RAD_E_SHAPE;
+    if (y && (!numel_ok(y, &y_nel) || y_nel < nel)) return RAD_E_SHAPE;
 
-    const int world = (int)p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    const int64_t world = p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    if (world <= 0) return RAD_E_SHAPE;
     if (world > 1) return RAD_E_UNSUPPORTED;
 
     /* In place: nothing to do. With a separate destination, copy x into it. */
@@ -497,10 +531,12 @@ AVX_KERNEL(all_reduce) {
 AVX_KERNEL(all_gather) {
     if (!rad_args_have(a, 2)) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *y = &a->t[1];
+    int64_t x_nel = 0, y_nel = 0, nw = 0;
+    if (!numel_ok(x, &x_nel) || !numel_ok(y, &y_nel)) return RAD_E_SHAPE;
     /* The element count comes from the operand; the `numel` parameter is the band. */
-    const int64_t nel = band_rows(numel(x), p_int(a, "numel", 0));
-    const int world = (int)p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
-    if (nel <= 0 || numel(y) < nel * world) return RAD_E_SHAPE;
+    const int64_t nel = band_rows(x_nel, p_int(a, "numel", 0));
+    const int64_t world = p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    if (nel <= 0 || world <= 0 || !mul2_ok(nel, world, &nw) || y_nel < nw) return RAD_E_SHAPE;
     if (world > 1) return RAD_E_UNSUPPORTED;
 
     /* `row` has no effect at world 1 but is still validated, so an invalid graph fails the same

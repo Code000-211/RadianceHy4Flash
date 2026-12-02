@@ -2,7 +2,7 @@ server:
   host: 127.0.0.1
   port: 8041
   log: debug
-  kernels: libr4d,libavx,spechub
+  kernels: libr4d_hy4flash,libavx,spechub
 memory:
   gpu-headroom-mib: 128
 models:

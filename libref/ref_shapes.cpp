@@ -95,6 +95,17 @@ static const char* gs(const RadParam* p, int n_p, const char* k) {
     return rad_param_gets(p, n_p, k, nullptr);
 }
 
+static inline bool mul2_ok(int64_t a, int64_t b, int64_t* out) {
+    return a > 0 && b > 0 && !__builtin_mul_overflow(a, b, out);
+}
+static inline bool mul3_ok(int64_t a, int64_t b, int64_t c, int64_t* out) {
+    int64_t ab = 0;
+    return mul2_ok(a, b, &ab) && c > 0 && !__builtin_mul_overflow(ab, c, out);
+}
+static inline bool add2_ok(int64_t a, int64_t b, int64_t* out) {
+    return a >= 0 && b >= 0 && !__builtin_add_overflow(a, b, out);
+}
+
 /* ================================================================== dtype names
  * The ABI's parser, so a dtype added to the ABI is understood here too. */
 static uint32_t dt_parse(const char* n) { return rad_dtype_parse(n); }
@@ -611,25 +622,32 @@ int ref_lili_attn_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = gi(p, n_p, "M", 0), S = gi(p, n_p, "steps", 0), k = gi(p, n_p, "k", 0);
     const int64_t nh = gi(p, n_p, "n_head", 0), hd = gi(p, n_p, "head_dim", 0);
-    if (M <= 0 || S <= 0 || k <= 0 || nh <= 0 || hd <= 0) return RAD_E_UNSUPPORTED;
-    const int64_t rows = (M + S * k - 1) / (S * k) * (S * k);   /* whole lattices */
+    int64_t sk = 0, nhd = 0, nhd3 = 0, s2 = 0, s2p1 = 0, rows = 0;
+    if (M <= 0 || S <= 0 || k <= 0 || nh <= 0 || hd <= 0 ||
+        !mul2_ok(S, k, &sk) || !mul2_ok(nh, hd, &nhd) || !mul2_ok(3, nhd, &nhd3) ||
+        !mul2_ok(2, S, &s2) || !add2_ok(s2, 1, &s2p1))
+        return RAD_E_UNSUPPORTED;
+    const int64_t q = (M - 1) / sk + 1;
+    if (!mul2_ok(q, sk, &rows)) return RAD_E_UNSUPPORTED;
     Opd o;
-    o.t(D, { rows, 3 * nh * hd });                 /* qkv */
-    o.t((uint32_t)RAD_F32, { nh, 2 * S + 1 });     /* rel */
+    o.t(D, { rows, nhd3 });                        /* qkv */
+    o.t((uint32_t)RAD_F32, { nh, s2p1 });          /* rel */
     o.t((uint32_t)RAD_F32, { nh });                /* same */
-    o.t(D, { rows, nh * hd });                     /* out */
+    o.t(D, { rows, nhd });                         /* out */
     return o.finish("lili_attn", operand, out);
 }
 
 int ref_lili_factor_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = gi(p, n_p, "M", 0), L = gi(p, n_p, "L", 0), n = gi(p, n_p, "n", 0);
-    if (M <= 0 || L <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
-    const int64_t rows = (M + L - 1) / L * L;
+    int64_t n3 = 0, rows = 0;
+    if (M <= 0 || L <= 0 || n <= 0 || !mul2_ok(3, n, &n3)) return RAD_E_UNSUPPORTED;
+    const int64_t q = (M - 1) / L + 1;
+    if (!mul2_ok(q, L, &rows)) return RAD_E_UNSUPPORTED;
     Opd o;
     o.t(D, { rows, n });                           /* h */
-    o.t(D, { rows / L, n });                       /* a */
-    o.t(D, { rows, 3 * n });                       /* y */
+    o.t(D, { q, n });                              /* a */
+    o.t(D, { rows, n3 });                          /* y */
     return o.finish("lili_factor", operand, out);
 }
 
@@ -637,11 +655,14 @@ int ref_lili_walk_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = gi(p, n_p, "M", 0), S = gi(p, n_p, "steps", 0), k = gi(p, n_p, "k", 0);
     const int64_t n = gi(p, n_p, "n", 0);
-    if (M <= 0 || S <= 0 || k <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    int64_t ms = 0, msk = 0, n2 = 0;
+    if (M <= 0 || S <= 0 || k <= 0 || n <= 0 ||
+        !mul2_ok(M, S, &ms) || !mul2_ok(ms, k, &msk) || !mul2_ok(2, n, &n2))
+        return RAD_E_UNSUPPORTED;
     Opd o;
-    o.t(D, { M * S * k, 2 * n });                  /* edges */
+    o.t(D, { msk, n2 });                           /* edges */
     o.t(D, { M, n });                              /* aout */
-    o.t_idx({ M * S, k }, 1000, -1, 0);            /* cand: ids, copied */
+    o.t_idx({ ms, k }, 1000, -1, 0);               /* cand: ids, copied */
     o.t((uint32_t)RAD_I32, { M, S });              /* tokens */
     o.t((uint32_t)RAD_F32, { M, S, k, k });        /* scores */
     return o.finish("lili_walk", operand, out);
@@ -834,17 +855,24 @@ int ref_conv2d_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t kh = gi(p, n_p, "kh", 0), kw = gi(p, n_p, "kw", 0);
     const int64_t st = gi(p, n_p, "stride", 1), pad = gi(p, n_p, "pad", 0);
     const int64_t cdiv = gi(p, n_p, "cu_div", 1), vst = gi(p, n_p, "valid_stride", 1);
-    if (M <= 0 || W <= 0 || st <= 0 || cdiv <= 0 || vst <= 0 || M % (cdiv * st))
+    int64_t cst = 0, pad2 = 0, t_pad = 0, w_pad = 0, wcin = 0, tvst = 0, wocout = 0;
+    if (M <= 0 || W <= 0 || cin <= 0 || cout <= 0 || kh <= 0 || kw <= 0 || st <= 0 || pad < 0 ||
+        cdiv <= 0 || vst <= 0 || !mul2_ok(cdiv, st, &cst) || M % cst)
         return RAD_E_UNSUPPORTED;
     const int64_t T = M / cdiv;
-    const int64_t To = (T + 2 * pad - kh) / st + 1, Wo = (W + 2 * pad - kw) / st + 1;
+    if ((pad > 0 && !mul2_ok(2, pad, &pad2)) || !add2_ok(T, pad2, &t_pad) ||
+        !add2_ok(W, pad2, &w_pad) || t_pad < kh || w_pad < kw ||
+        !mul2_ok(W, cin, &wcin) || !mul2_ok(T, vst, &tvst))
+        return RAD_E_UNSUPPORTED;
+    const int64_t To = (t_pad - kh) / st + 1, Wo = (w_pad - kw) / st + 1;
+    if (!mul2_ok(Wo, cout, &wocout)) return RAD_E_UNSUPPORTED;
     Opd o;
-    o.t(D, { T, W * cin });                                   /* x */
+    o.t(D, { T, wcin });                                      /* x */
     if (gi(p, n_p, "t_last", 0)) o.t(D, { cout, cin, kw, kh });   /* w, time last */
     else                         o.t(D, { cout, cin, kh, kw });   /* w */
     o.t_idx({ 2 }, 0, -1, (uint32_t)RAD_OPD_F_IDX_CU);        /* cu_seqlens */
-    o.t_idx({ T * vst }, 2, -1, 0);                           /* valid: 0 or 1 a row */
-    o.t(D, { To, Wo * cout });                                /* y */
+    o.t_idx({ tvst }, 2, -1, 0);                              /* valid: 0 or 1 a row */
+    o.t(D, { To, wocout });                                   /* y */
     o.t(D, { cout });                                         /* b */
     return o.finish("conv2d", operand, out);
 }
@@ -855,15 +883,22 @@ int ref_conv2d_unfold_shape(const RadParam* p, int n_p, int operand, RadOpdDesc*
     const int64_t kh = gi(p, n_p, "kh", 0), kw = gi(p, n_p, "kw", 0);
     const int64_t st = gi(p, n_p, "stride", 1), pad = gi(p, n_p, "pad", 0);
     const int64_t cdiv = gi(p, n_p, "cu_div", 1), vst = gi(p, n_p, "valid_stride", 1);
-    if (M <= 0 || W <= 0 || st <= 0 || cdiv <= 0 || vst <= 0 || M % (cdiv * st))
+    int64_t cst = 0, pad2 = 0, t_pad = 0, w_pad = 0, wcin = 0, tvst = 0, towo = 0, ckhkw = 0;
+    if (M <= 0 || W <= 0 || cin <= 0 || kh <= 0 || kw <= 0 || st <= 0 || pad < 0 ||
+        cdiv <= 0 || vst <= 0 || !mul2_ok(cdiv, st, &cst) || M % cst)
         return RAD_E_UNSUPPORTED;
     const int64_t T = M / cdiv;
-    const int64_t To = (T + 2 * pad - kh) / st + 1, Wo = (W + 2 * pad - kw) / st + 1;
+    if ((pad > 0 && !mul2_ok(2, pad, &pad2)) || !add2_ok(T, pad2, &t_pad) ||
+        !add2_ok(W, pad2, &w_pad) || t_pad < kh || w_pad < kw ||
+        !mul2_ok(W, cin, &wcin) || !mul2_ok(T, vst, &tvst))
+        return RAD_E_UNSUPPORTED;
+    const int64_t To = (t_pad - kh) / st + 1, Wo = (w_pad - kw) / st + 1;
+    if (!mul2_ok(To, Wo, &towo) || !mul3_ok(cin, kh, kw, &ckhkw)) return RAD_E_UNSUPPORTED;
     Opd o;
-    o.t(D, { T, W * cin });                                   /* x */
+    o.t(D, { T, wcin });                                      /* x */
     o.t_idx({ 2 }, 0, -1, (uint32_t)RAD_OPD_F_IDX_CU);        /* cu_seqlens */
-    o.t_idx({ T * vst }, 2, -1, 0);                           /* valid */
-    o.t(D, { To * Wo, cin * kh * kw });                       /* y */
+    o.t_idx({ tvst }, 2, -1, 0);                              /* valid */
+    o.t(D, { towo, ckhkw });                                  /* y */
     return o.finish("conv2d_unfold", operand, out);
 }
 
@@ -2704,9 +2739,9 @@ int ref_moe_gemm_q_mod4_shape(const RadParam* p, int n_p, int operand, RadOpdDes
     return o.finish("moe_gemm_q_mod4", operand, out);
 }
 
-/* The grouped int4 GEMM: an int8 activation with an f32 scale per (row, 128 of K), two's-
- * complement int4 experts (nibbles, -8..7) with an f32 scale per (row, 128 of K); one weight
- * table, token-order a only. */
+/* The grouped int4 GEMM: an int8 (or fp8_e4m3) activation with an f32 scale per (row, 128 of K),
+ * two's-complement int4 experts (nibbles, -8..7) with a bf16 scale per (row, 128 of K); two parity
+ * weight tables (`w` / `w_odd`) and token- or sorted-order `a`. */
 int ref_moe_gemm_w4a8_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M  = gi(p, n_p, "M", 0);
     const int64_t N0 = gi(p, n_p, "N", 0), K0 = gi(p, n_p, "K", 0);

@@ -37,9 +37,6 @@
 #include <cstdlib>
 #include <cstring>
 
-/* The f32 reference encoder shares rope's schema but keeps its activations in f32. */
-extern "C" int r4d_rad_encoder_rope(const RadArgs*, RadStream);
-
 namespace {
 
 constexpr uint32_t kWave    = 32;
@@ -2058,13 +2055,17 @@ extern "C" int r4d_rad_embed_lookup(const RadArgs* a, RadStream stream) {
     const long long n_embd = r4d_geti_or(a, "n_embd", r4d_dim(wte, (int)wte->rank - 1));
     const long long n_vocab = r4d_geti_or(a, "n_vocab", r4d_dim(wte, (int)wte->rank - 2));
     const long long voff = r4d_geti_or(a, "vocab_offset", 0);
-    if (n_embd <= 0 || n_vocab <= 0 || voff < 0) return R4D_NO(RAD_E_SHAPE);
-    if (r4d_numel(wte) < n_vocab * n_embd) return R4D_NO(RAD_E_SHAPE);
+    long long wn = 0;
+    if (n_embd <= 0 || n_vocab <= 0 || voff < 0 || !r4d_mul_ok(n_vocab, n_embd, &wn) ||
+        r4d_numel(wte) < wn)
+        return R4D_NO(RAD_E_SHAPE);
 
     long long M = 0;
     const long long x_ld = r4d_rows_pitch(x, n_embd, &M);
     if (x_ld < 0) return R4D_NO(RAD_E_STRIDE);
-    if (M <= 0 || r4d_numel(tok) < M) return R4D_NO(RAD_E_SHAPE);
+    if (M <= 0 || r4d_numel(tok) < M || !r4d_i32_ok(M) || !r4d_i32_ok(n_embd) ||
+        !r4d_i32_ok(n_vocab) || !r4d_i32_ok(voff) || !r4d_i32_ok(x_ld))
+        return R4D_NO(RAD_E_SHAPE);
 
     const float mult = (float)r4d_getf(a, "mult", 1.0);
     /* The chained form at decode heights, where the row resolved with `chain`. */
@@ -2097,8 +2098,10 @@ extern "C" int r4d_rad_embed_lookup_q(const RadArgs* a, RadStream stream) {
     const long long n_embd = r4d_geti_or(a, "n_embd", r4d_dim(wte, (int)wte->rank - 1));
     const long long n_vocab = r4d_geti_or(a, "n_vocab", r4d_dim(wte, (int)wte->rank - 2));
     const long long voff = r4d_geti_or(a, "vocab_offset", 0);
-    if (n_embd <= 0 || n_vocab <= 0 || voff < 0) return R4D_NO(RAD_E_SHAPE);
-    if (r4d_numel(wte) < n_vocab * n_embd) return R4D_NO(RAD_E_SHAPE);
+    long long wn = 0;
+    if (n_embd <= 0 || n_vocab <= 0 || voff < 0 || !r4d_mul_ok(n_vocab, n_embd, &wn) ||
+        r4d_numel(wte) < wn)
+        return R4D_NO(RAD_E_SHAPE);
     /* One scale entry a table row (n_vocab of them, indexed by the row after the vocabulary
      * offset), or a single entry for the table; any other count is libref's E_SHAPE too. */
     const bool sc_row = sc && n_vocab > 1 && r4d_numel(sc) == n_vocab;
@@ -2108,7 +2111,9 @@ extern "C" int r4d_rad_embed_lookup_q(const RadArgs* a, RadStream stream) {
     long long M = 0;
     const long long x_ld = r4d_rows_pitch(x, n_embd, &M);
     if (x_ld < 0) return R4D_NO(RAD_E_STRIDE);
-    if (M <= 0 || r4d_numel(tok) < M) return R4D_NO(RAD_E_SHAPE);
+    if (M <= 0 || r4d_numel(tok) < M || !r4d_i32_ok(n_embd) || !r4d_i32_ok(n_vocab) ||
+        !r4d_i32_ok(voff))
+        return R4D_NO(RAD_E_SHAPE);
 
     return embed_lookup_q_emit((const int32_t*)r4d_addr(tok), (const void*)r4d_addr(wte), q,
                                sc ? (const void*)r4d_addr(sc) : nullptr,
@@ -2252,17 +2257,24 @@ extern "C" int r4d_rad_cast(const RadArgs* a, RadStream s) {
          * rows instead, the last axis of the strided side, when both sides collapse to one pitch
          * at that width. */
         const RadTensor* t = y_ld < 0 ? y : x;
-        const long long w = r4d_dim(t, (int)t->rank - 1);
+        const long long w = (t->rank >= 1 && t->rank <= RAD_MAX_RANK) ? t->shape[t->rank - 1] : 0;
         if (w <= 0 || n % w) return R4D_NO(RAD_E_STRIDE);
         auto inner = [&](const RadTensor* u, long long* rows) -> long long {
-            const long long nel = rad_tensor_numel(u);
-            if (nel % w) return -1;
+            if (!u || u->rank < 1 || u->rank > RAD_MAX_RANK) return -1;
+            long long nel = 0;
+            if (!r4d_numel_ok(u, &nel) || nel % w) return -1;
             *rows = nel / w;
-            if (rad_tensor_is_contiguous(u)) return w;
+            if (r4d_contig(u)) return w;
             if (u->rank < 2 || u->shape[u->rank - 1] != w || u->stride[u->rank - 1] != 1) return -1;
-            for (int i = (int)u->rank - 2; i >= 1; --i)
-                if (u->stride[i - 1] != u->shape[i] * u->stride[i]) return -1;
-            return u->stride[u->rank - 2];
+            const long long pitch = u->stride[u->rank - 2];
+            if (pitch < w) return -1;
+            long long acc = pitch;
+            for (int i = (int)u->rank - 3; i >= 0; --i) {
+                if (u->shape[i + 1] <= 0 || !r4d_mul_ok(acc, u->shape[i + 1], &acc)) return -1;
+                if (u->stride[i] < 0) return -1;
+                if (u->shape[i] != 1 && u->stride[i] != acc) return -1;
+            }
+            return pitch;
         };
         y_ld = inner(y, &M);
         x_ld = inner(x, &Mx);
@@ -2730,11 +2742,11 @@ static int rope_emit(const RadArgs* a, RadStream s, bool rows_form) {
     const RadTensor* qkv = r4d_opt(a, RP_QKV);
     const RadTensor* pos = r4d_opt(a, RP_POS);
     if (!qkv || !pos) return R4D_NO(RAD_E_INVAL);
-    if (qkv->dtype == RAD_F32) return r4d_rad_encoder_rope(a, s);
     R4D_NEED(dt_bf16(qkv));
     R4D_NEED(dt_i32(pos));
     /* A component list is read at its own pitch: a [C, M] view of a [C, P] buffer (a tower's
      * per-pass rope positions) is row-contiguous with a leading stride wider than M. */
+    if (pos->rank != 1 && pos->rank != 2) return R4D_NO(RAD_E_SHAPE);
     if (pos->rank == 2 ? pos->stride[1] != 1 : pos->stride[0] != 1)
         return R4D_NO(RAD_E_STRIDE);
 
@@ -2775,10 +2787,11 @@ static int rope_emit(const RadArgs* a, RadStream s, bool rows_form) {
     }
     int sec[3] = { 0, 0, 0 }, n_sec = 0;
     for (const char* v = r4d_gets(a, "sections"); v && *v;) {
+        while (*v == ' ' || *v == '\t' || *v == '\n' || *v == '\r' || *v == ',') ++v;
+        if (!*v) break;
         char* e = nullptr;
         const long x = std::strtol(v, &e, 10);
-        if (e == v) break;
-        if (x <= 0 || n_sec >= 3) return R4D_NO(RAD_E_SHAPE);
+        if (e == v || x <= 0 || n_sec >= 3) return R4D_NO(RAD_E_SHAPE);
         sec[n_sec++] = (int)x;
         v = e;
     }
@@ -2798,7 +2811,9 @@ static int rope_emit(const RadArgs* a, RadStream s, bool rows_form) {
         if (mc != 3 && [&] { int t = 0; for (int c = 0; c < n_sec; ++c) t += sec[c];
                              return t != (int)(rot / 2); }())
             return R4D_NO(RAD_E_SHAPE);
-        plane = (int)(pos->stride[0] >= pos->shape[1] ? pos->stride[0] : pos->shape[1]);
+        if (pos->stride[0] < pos->shape[1]) return R4D_NO(RAD_E_STRIDE);
+        if (!r4d_i32_ok(pos->stride[0])) return R4D_NO(RAD_E_SHAPE);
+        plane = (int)pos->stride[0];
     }
 
     const float theta  = (float)r4d_getf(a, "theta", 10000.0);
@@ -2914,6 +2929,7 @@ extern "C" int r4d_rad_mla_row_norm_rope_store(const RadArgs* a, RadStream s) {
     const bool kvi8 = kv->dtype == RAD_I8;
     if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
     if (!r4d_contig(w) || !r4d_contig(sm) || !r4d_contig(kv)) return R4D_NO(RAD_E_STRIDE);
+    if (pos->rank != 1 && pos->rank != 2) return R4D_NO(RAD_E_SHAPE);
     if (pos->rank == 2 ? pos->stride[1] != 1 : pos->stride[0] != 1) return R4D_NO(RAD_E_STRIDE);
 
     const long long L = r4d_geti_or(a, "latent", 0), R = r4d_geti_or(a, "rope_dim", 0),
@@ -2928,10 +2944,11 @@ extern "C" int r4d_rad_mla_row_norm_rope_store(const RadArgs* a, RadStream s) {
     else return R4D_NO(RAD_E_UNSUPPORTED);
     int sec[3] = { 0, 0, 0 }, n_sec = 0;
     for (const char* v = r4d_gets(a, "sections"); v && *v;) {
+        while (*v == ' ' || *v == '\t' || *v == '\n' || *v == '\r' || *v == ',') ++v;
+        if (!*v) break;
         char* e = nullptr;
         const long x = std::strtol(v, &e, 10);
-        if (e == v) break;
-        if (x <= 0 || n_sec >= 3) return R4D_NO(RAD_E_SHAPE);
+        if (e == v || x <= 0 || n_sec >= 3) return R4D_NO(RAD_E_SHAPE);
         sec[n_sec++] = (int)x;
         v = e;
     }
@@ -2946,7 +2963,9 @@ extern "C" int r4d_rad_mla_row_norm_rope_store(const RadArgs* a, RadStream s) {
     int plane = 0;
     if (multi) {
         if (mc != 3 || n_sec != 3 || pos->shape[0] < 3) return R4D_NO(RAD_E_SHAPE);
-        plane = (int)(pos->stride[0] >= pos->shape[1] ? pos->stride[0] : pos->shape[1]);
+        if (pos->stride[0] < pos->shape[1]) return R4D_NO(RAD_E_STRIDE);
+        if (!r4d_i32_ok(pos->stride[0])) return R4D_NO(RAD_E_SHAPE);
+        plane = (int)pos->stride[0];
     }
     if (kv->rank != 4 || kv->shape[1] != 1 || kv->shape[2] != bs) return R4D_NO(RAD_E_SHAPE);
     /* The bf16 row is the row's L + R columns; the int8 row is codes, scales and the rope columns

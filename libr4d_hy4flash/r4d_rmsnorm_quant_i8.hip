@@ -930,13 +930,25 @@ static int rad_rmsnorm_quant_i8(const RadArgs* a, RadStream stream, bool grp) {
     if (wp && (r4d_numel(wp) != n || wp->dtype != w->dtype)) return R4D_NO(RAD_E_SHAPE);
     if (sc && (r4d_numel(sc) != 1 || (sc->dtype != RAD_F32 && sc->dtype != RAD_BF16)))
         return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_contig(w) || (wp && !r4d_contig(wp)) || (sc && !r4d_contig(sc)))
+        return R4D_NO(RAD_E_STRIDE);
     if (grp && n % kGroupI8g) return R4D_NO(RAD_E_SHAPE);   // whole scale groups
-    if (r4d_numel(q) != M * n || !r4d_contig(q)) return R4D_NO(RAD_E_SHAPE);
-    if (r4d_numel(s) != M * (grp ? n / kGroupI8g : 1) || !r4d_contig(s)) return R4D_NO(RAD_E_SHAPE);
-    if (y && r4d_numel(y) != M * n) return R4D_NO(RAD_E_SHAPE);
-    if (rs && r4d_numel(rs) != M * n) return R4D_NO(RAD_E_SHAPE);
-    const long long xp = r4d_row_pitch(x), rp = rs ? r4d_row_pitch(rs) : n, yp = y ? r4d_row_pitch(y) : n;
-    if (xp < 0 || rp < 0 || yp < 0) return R4D_NO(RAD_E_STRIDE);
+    long long mn = 0, ms = 0;
+    if (!r4d_mul_ok(M, n, &mn) || !r4d_mul_ok(M, grp ? n / kGroupI8g : 1LL, &ms))
+        return R4D_NO(RAD_E_SHAPE);
+    if (r4d_numel(q) != mn || !r4d_contig(q)) return R4D_NO(RAD_E_SHAPE);
+    if (r4d_numel(s) != ms || !r4d_contig(s)) return R4D_NO(RAD_E_SHAPE);
+    if (y && r4d_numel(y) != mn) return R4D_NO(RAD_E_SHAPE);
+    if (rs && r4d_numel(rs) != mn) return R4D_NO(RAD_E_SHAPE);
+    long long mx = 0, mrs = 0, my = 0;
+    const long long xp = r4d_rows_pitch(x, n, &mx);
+    const long long rp = rs ? r4d_rows_pitch(rs, n, &mrs) : n;
+    const long long yp = y ? r4d_rows_pitch(y, n, &my) : n;
+    if (xp < 0 || rp < 0 || yp < 0 || mx != M || (rs && mrs != M) || (y && my != M))
+        return R4D_NO(RAD_E_STRIDE);
+    if (!r4d_i32_ok(M) || !r4d_i32_ok(n) || !r4d_u32_ok(xp) || !r4d_u32_ok(rp) ||
+        !r4d_u32_ok(yp))
+        return R4D_NO(RAD_E_SHAPE);
     // The row's norm output is staged in LDS for the cross-thread code store.
     const size_t lds = (size_t)n * sizeof(uint16_t);
     if (lds > 60 * 1024) return R4D_NO(RAD_E_SHAPE);

@@ -1571,6 +1571,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (!rows.n) {
             const auto* kb = kv_batch(batch, l.attn.kv);
             if (!l.j_mid && kb && kb->stream) kv_stage_next(c, l.attn.kv, l.attn.layer);
+            m.calib.after_step(c, T, /*tap_head=*/false);
             return;
         }
         if (!l.sliding) m.df.snap_step(c, (int)i, m.iw, lp.select, rows, direct);

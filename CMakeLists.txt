@@ -46,7 +46,7 @@ option(RAD_HIP_VOPD_REPEATABLE "The HIP compiler's VOPD pairing is repeatable (t
 # enumerate this machine's devices with the ROCm toolchain.
 #
 # A kernel library covering only some architectures narrows the list with rad_plugin_gpu_targets()
-# and skips itself when the intersection is empty (libr4d is RDNA4-only).
+# and skips itself when the intersection is empty (libr4d_hy4flash is RDNA4-only).
 #
 # Without ROCm the host backend is built, a supported configuration that exercises everything
 # except device kernels.
@@ -174,37 +174,24 @@ set(RAD_PLUGIN_OUT ${CMAKE_BINARY_DIR}/radiance_home)
 file(MAKE_DIRECTORY ${RAD_PLUGIN_OUT}/kernels ${RAD_PLUGIN_OUT}/architectures)
 
 # Recorded kernel fixtures, copied into the build's $RADIANCE_HOME (where rad-kbench looks; an
-# installed prefix has no source tree). data/kernels.rkb lets rad-kbench run with no model: it holds
-# geometries, input seeds and libref's answers reduced to a norm and a sample. Re-record with a 27B
-# IQ8R container that carries its DFlash2 drafter:
+# installed prefix has no source tree). data/kernels_hy4.rkb lets rad-kbench run with no model: it holds
+# geometries, input seeds and libref's answers reduced to a norm and a sample. Re-record with a
+# Hy4-flash container:
 #
-#   rad-kbench -m <model.rad> --max-cases 1 --record data/kernels.rkb
+#   rad-kbench -m <model.rad> --max-cases 1 --record data/kernels_hy4.rkb
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/data/kernels_hy4.rkb)
   configure_file(${CMAKE_CURRENT_SOURCE_DIR}/data/kernels_hy4.rkb
                  ${RAD_PLUGIN_OUT}/kernels_hy4.rkb COPYONLY)
   install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/kernels_hy4.rkb
           DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance)
 endif()
-# The published refusal-direction vector for qwen4exp, copied into the built home's vectors/ so a
-# Flash-Next container offers the switch with nothing for an operator to install: core/cvec.cpp looks
-# for <home>/vectors/<arch>-control-vector.gguf after the sidecar paths. The file is Cudecnik's,
-# unchanged (huggingface.co/Cudecnik/Qwen3.8-Flash-Next-refusal-projection; the gguf is sha256
-# ef0724c5b79297e4..., the json d4a3dd842506a6fb..., and that is what the measurements in
-# docs/GUIDE.md 4.10 were made with). Refresh with:
-#
-#   huggingface-cli download Cudecnik/Qwen3.8-Flash-Next-refusal-projection \
-#     Qwen3.8-Flash-Next-refusal-projection.{gguf,json}
-#
-# The directions are derived from Qwen3.8-Flash-Next's weights and stay under the Qwen Community
-# License 1.0 (data/vectors/LICENSE.qwen-community-1.0.txt, NOTICE); radiance's Apache-2.0 grant
-# covers the code that reads them, never the file. It ships loaded only when the deployment asks
-# (--control-vector), and the request default is off, because what it removes is a safety behaviour.
-# The Hy4-flash package is derived here rather than downloaded: the published recipe run on the
-# taps of the quant this host serves, so it is the direction this model actually computes
-# (data/vectors/hyv4flash-control-vector.json records the sample counts, the groups and the
-# measurements). Same rule as the Qwen file -- shipped, never loaded unless the deployment asks,
-# request default off -- and because it is derived from Hy4-flash's weights it stays under that
-# model's licence, not radiance's Apache-2.0.
+# The Hy4-flash control-vector package is copied into the built home's vectors/ so a Hy4-flash
+# container offers the switch with nothing for an operator to install: core/cvec.cpp looks for
+# <home>/vectors/<arch>-control-vector.gguf after the sidecar paths. Derived here from the taps of
+# the quant this host serves (data/vectors/hyv4flash-control-vector.json records the sample counts,
+# the groups and the measurements). It ships loaded only when the deployment asks (--control-vector),
+# and the request default is off, because what it removes is a safety behaviour; because it is
+# derived from Hy4-flash's weights it stays under that model's licence, not radiance's Apache-2.0.
 file(MAKE_DIRECTORY ${RAD_PLUGIN_OUT}/vectors)
 foreach(rrad_vector hyv4flash-control-vector.gguf hyv4flash-control-vector.json)
   configure_file(${CMAKE_CURRENT_SOURCE_DIR}/data/vectors/${rrad_vector}
@@ -230,7 +217,7 @@ if(RAD_HIP_FOUND)
   # the C++ compiler. Do not set CMAKE_CXX_COMPILER to hipcc; after project() it is silently
   # ignored. CMake refuses hipcc as CMAKE_HIP_COMPILER, so this is ROCm's clang++. ROCm 7.2 /
   # LLVM 22 requires a global address space for __builtin_amdgcn_global_load_tr_b128_v8i16, hence
-  # the cast in libr4d/r4d_common.h.
+  # the cast in libr4d_hy4flash/r4d_common.h.
   enable_language(HIP)
   rad_hip_rule_fixes()
 

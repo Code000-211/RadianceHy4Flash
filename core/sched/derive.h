@@ -12,6 +12,14 @@
 
 namespace rad {
 
+/* Per-engine / per-derive-context CAST state (no process-global statics, so independent
+ * engines in a multi-model Fleet never clobber each other). */
+struct CvecCastState {
+    bool                 enabled     = false;
+    int64_t              think_after = 24;
+    std::vector<int32_t> route_slots;
+};
+
 /* Everything a derivation may read. All host memory, already staged for this step, so no
  * derivation adds a device sync to the step path. */
 struct DeriveInput {
@@ -27,6 +35,7 @@ struct DeriveInput {
     int32_t         ckpt_cut = 0;
     int64_t         state_chunk = 1;        /* the resolved linear-state chunk length */
     int32_t         conv_window = 1;        /* conv_width - 1 + max_spec */
+    CvecCastState*  cvec_cast = nullptr;    /* per-engine CAST routing state, or nullptr */
 };
 
 /* Writes at most `cap` int32 elements to `out` and reports how many. Returns RAD_OK or negative;
@@ -56,9 +65,9 @@ struct CvecGate {
     bool    cast_mode         = false;
     int64_t cast_think_after  = 24;
 };
-void                 cvec_set_cast_mode(bool enabled, int64_t think_after = 24);
-std::vector<int32_t> cvec_take_cast_route_slots();
-CvecGate             cvec_gate_from_env();
+void                 cvec_set_cast_mode(CvecCastState* st, bool enabled, int64_t think_after = 24);
+std::vector<int32_t> cvec_take_cast_route_slots(CvecCastState* st);
+CvecGate             cvec_gate_from_env(const CvecCastState* st = nullptr);
 bool     cvec_req_active(const Request* r, const CvecGate& g);
 bool     cvec_token_active(const Request* r, int64_t pos, const CvecGate& g);
 int32_t  cvec_row_flag(const Request* r, int64_t pos, const CvecGate& g);

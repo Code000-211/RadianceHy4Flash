@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -29,6 +30,108 @@ using namespace r4d_iqr;
 enum { IL_B = 2, IL_BSCALE = 3 };
 
 namespace {
+
+inline bool iqr_mul_ok(long long a, long long b, long long* out) {
+    if (a < 0 || b < 0) return false;
+    return !__builtin_mul_overflow(a, b, out);
+}
+inline bool iqr_mul3_ok(long long a, long long b, long long c, long long* out) {
+    long long ab = 0;
+    return iqr_mul_ok(a, b, &ab) && iqr_mul_ok(ab, c, out);
+}
+inline bool iqr_add_ok(long long a, long long b, long long* out) {
+    if (a < 0 || b < 0) return false;
+    return !__builtin_add_overflow(a, b, out);
+}
+inline bool iqr_align256_ok(long long b, long long* out) {
+    long long t = 0;
+    if (!iqr_add_ok(b, 255LL, &t)) return false;
+    *out = t & ~255LL;
+    return true;
+}
+inline bool iqr_weight_bytes_ok(const Form& f, long long N, long long K) {
+    long long cb = 0, cb16 = 0, aoff = 0, ab = 0, ab16 = 0, ab_al = 0, tot = 0;
+    if (!iqr_mul3_ok(N >> 4, K >> 7, unit_bytes(f), &cb) ||
+        !iqr_add_ok(cb, 16LL, &cb16) || !iqr_align256_ok(cb16, &aoff))
+        return false;
+    if (f.kind == kZero) {
+        if (!iqr_mul_ok(N, K / 128, &ab)) return false;
+    } else {
+        ab = aux_bytes(f, N, K);
+    }
+    return iqr_add_ok(ab, 16LL, &ab16) && iqr_align256_ok(ab16, &ab_al) &&
+           iqr_add_ok(aoff, ab_al, &tot);
+}
+inline bool iqr_scale_bytes_ok(const Form& f, long long N, long long K) {
+    long long s1 = 0, s2off = 0, s2b = 0, s2al = 0, boff = 0, tot = 0;
+    if (f.scale == kRowF32) {
+        if (!iqr_mul_ok(N, 4LL, &s1) || !iqr_align256_ok(s1, &s2off)) return false;
+        long long cf_b = 0, cf_al = 0;
+        return iqr_mul_ok(K / 128, 4LL, &cf_b) && iqr_align256_ok(cf_b, &cf_al) &&
+               iqr_add_ok(s2off, cf_al, &tot);
+    }
+    if (!iqr_mul3_ok(N, K >> 7, (f.scale == kBf16 ? 2LL : 1LL), &s1) ||
+        !iqr_align256_ok(s1, &s2off))
+        return false;
+    if (f.scale == kE4m3Row) {
+        if (!iqr_mul_ok(N, 4LL, &s2b)) return false;
+    } else {
+        s2b = s2_bytes(f, N);
+    }
+    if (!iqr_align256_ok(s2b, &s2al) || !iqr_add_ok(s2off, s2al, &boff)) return false;
+    if (f.lrb) {
+        long long blkb = 0, blkal = 0;
+        if (!iqr_mul3_ok(N >> f.lrb, K / 128, 2LL, &blkb) || !iqr_align256_ok(blkb, &blkal) ||
+            !iqr_add_ok(boff, blkal, &tot))
+            return false;
+    }
+    return true;
+}
+inline bool iqr_embed_off_ok(const Form& f, long long rows, long long K) {
+    const long long cols = code_cols(f, K);
+    long long cbits = 0, cbits7 = 0, crow = 0, rc = 0, rc16 = 0, aux = 0;
+    if (!iqr_mul_ok(cols, (long long)f.bits, &cbits) || !iqr_add_ok(cbits, 7LL, &cbits7))
+        return false;
+    crow = cbits7 / 8;
+    if (!iqr_mul_ok(rows, crow, &rc) || !iqr_add_ok(rc, 16LL, &rc16) ||
+        !iqr_align256_ok(rc16, &aux))
+        return false;
+    long long aux_b = 0, aux16 = 0, auxal = 0, sc = 0;
+    if (f.kind == kZero) {
+        if (!iqr_mul_ok(rows, K / 128, &aux_b)) return false;
+    } else {
+        aux_b = aux_bytes(f, rows, K);
+    }
+    if (!iqr_add_ok(aux_b, 16LL, &aux16) || !iqr_align256_ok(aux16, &auxal) ||
+        !iqr_add_ok(aux, auxal, &sc))
+        return false;
+    long long sc_b = 0, sc_al = 0, s2 = 0, s2_b = 0, s2_al = 0, blk = 0;
+    if (!iqr_mul3_ok(rows, K / 128, (f.scale == kBf16 ? 2LL : 1LL), &sc_b) ||
+        !iqr_align256_ok(sc_b, &sc_al) || !iqr_add_ok(sc, sc_al, &s2))
+        return false;
+    if (f.scale == kE4m3Row) {
+        if (!iqr_mul_ok(rows, 4LL, &s2_b)) return false;
+    } else {
+        s2_b = s2_bytes(f, rows);
+    }
+    if (!iqr_align256_ok(s2_b, &s2_al) || !iqr_add_ok(s2, s2_al, &blk)) return false;
+    if (f.lrb) {
+        long long blkb = 0, blkal = 0, tot = 0;
+        if (!iqr_mul3_ok(rows >> f.lrb, K / 128, 2LL, &blkb) || !iqr_align256_ok(blkb, &blkal) ||
+            !iqr_add_ok(blk, blkal, &tot))
+            return false;
+    }
+    return true;
+}
+inline bool iqr_lm_bytes_ok(const Form& f, long long rows, long long dim) {
+    long long cb = 0, sb = 0, u = 0, u15 = 0, lrow = 0, ltot = 0, tab = 0, tot = 0;
+    if (!iqr_mul_ok(dim / 8, (long long)f.bits, &cb) || !iqr_mul_ok(2LL, dim / 128, &sb) ||
+        !iqr_add_ok(cb, sb, &u) || !iqr_add_ok(u, 15LL, &u15))
+        return false;
+    lrow = (u15 / 16) * 16;
+    return iqr_mul_ok(rows, lrow, &ltot) && iqr_align256_ok(ltot, &tab) &&
+           iqr_add_ok(tab, 256LL, &tot);
+}
 
 int log2_exact(int64_t v) {
     if (v <= 0 || (v & (v - 1))) return -1;
@@ -228,6 +331,7 @@ int weight_view(const RadParam* p, int n_p, const RadEncoding* enc, const int* s
     if (!r4d_enc::dims(*v->codes, g->N, kc)) return RAD_E_SHAPE;
     if (is_trellis(f->kind) && g->N % ((long long)1 << f->lrun)) return RAD_E_SHAPE;
     if (f->kind == kZero && !r4d_enc::dims(*v->aux, g->N, g->nkb)) return RAD_E_SHAPE;
+    if (!iqr_weight_bytes_ok(*f, g->N, g->K)) return RAD_E_SHAPE;
     return RAD_OK;
 }
 
@@ -340,7 +444,7 @@ int scalar_value(const Form& f, const Planes& v, int64_t entries, long long r, l
  * read (no entry answers it, or its value is outside -127..127) refuses the weight. */
 int weight_relayout(const Form& f, const Geom& g, int64_t entries, const Planes& v, uint8_t* d,
                     int64_t bytes) {
-    if (bytes != weight_bytes(f, g.N, g.K) || !v.codes->data) return RAD_E_SHAPE;
+    if (!d || bytes != weight_bytes(f, g.N, g.K) || !v.codes->data) return RAD_E_SHAPE;
     /* The segments cover the codes area whole; only what follows it is cleared. */
     const int64_t cb = codes_bytes(f, g.N, g.K);
     std::memset(d + cb, 0, (size_t)(bytes - cb));
@@ -411,7 +515,7 @@ int weight_relayout(const Form& f, const Geom& g, int64_t entries, const Planes&
                           : f.kind == kGrid ? entries << f.lv : entries;
         const int8_t* t = (const int8_t*)v.aux->data;
         for (long long i = 0; i < n; ++i)
-            if (t[i] < -127 && f.kind != kTable) return RAD_E_FORMAT;
+            if (t[i] < -127) return RAD_E_FORMAT;
         if (f.kind == kTrellisMad) {
             /* The kernels compute the values from A and B, which is all the layout keeps: the
              * stored table must be that code. */
@@ -434,7 +538,7 @@ int weight_relayout(const Form& f, const Geom& g, int64_t entries, const Planes&
 
 int weight_unrelayout(const Form& f, const Geom& g, int64_t entries, const Planes& v,
                       const uint8_t* s, int64_t bytes) {
-    if (bytes != weight_bytes(f, g.N, g.K) || !v.codes->data) return RAD_E_SHAPE;
+    if (!s || bytes != weight_bytes(f, g.N, g.K) || !v.codes->data) return RAD_E_SHAPE;
     const int B = (int)f.bits;
     const long long rb = rad_dtype_bytes(v.codes->dtype, v.codes->shape[1]);
     std::memset(v.codes->data, 0, (size_t)(rb * g.N));
@@ -496,6 +600,7 @@ int scale_view(const RadParam* p, int n_p, const RadEncoding* enc, const int* se
         if (v->scale2 || !r4d_enc::dims(*v->scale, g->N, 1)) return RAD_E_SHAPE;
         if (v->colf && !r4d_enc::dims(*v->colf, 1, g->nkb)) return RAD_E_SHAPE;
         if ((rad_enc_plane(enc, "scale.col") != nullptr) != (v->colf != nullptr)) return RAD_E_SHAPE;
+        if (!iqr_scale_bytes_ok(*f, g->N, g->K)) return RAD_E_SHAPE;
         return RAD_OK;
     }
     if ((f->scale != kBf16) != (v->scale2 != nullptr)) return RAD_E_SHAPE;
@@ -503,11 +608,14 @@ int scale_view(const RadParam* p, int n_p, const RadEncoding* enc, const int* se
     if (v->scale2 && (v->scale2->rank != 2 || v->scale2->shape[1] != 1 ||
                       v->scale2->shape[0] != (f->scale == kE4m3Row ? g->N : 1)))
         return RAD_E_SHAPE;
+    if (!iqr_scale_bytes_ok(*f, g->N, g->K)) return RAD_E_SHAPE;
     return RAD_OK;
 }
 
 int scale_relayout(const Form& f, const Geom& g, const Planes& v, uint8_t* d, int64_t bytes) {
-    if (bytes != scale_bytes(f, g.N, g.K) || !v.scale->data) return RAD_E_SHAPE;
+    if (!d || bytes != scale_bytes(f, g.N, g.K) || !v.scale->data || (v.colf && !v.colf->data) ||
+        (v.scale2 && !v.scale2->data))
+        return RAD_E_SHAPE;
     std::memset(d, 0, (size_t)bytes);
     if (f.scale == kRowF32) {
         float* rs = (float*)d;
@@ -544,7 +652,9 @@ int scale_relayout(const Form& f, const Geom& g, const Planes& v, uint8_t* d, in
 
 int scale_unrelayout(const Form& f, const Geom& g, const Planes& v, const uint8_t* s,
                      int64_t bytes) {
-    if (bytes != scale_bytes(f, g.N, g.K) || !v.scale->data) return RAD_E_SHAPE;
+    if (!s || bytes != scale_bytes(f, g.N, g.K) || !v.scale->data || (v.colf && !v.colf->data) ||
+        (v.scale2 && !v.scale2->data))
+        return RAD_E_SHAPE;
     if (f.scale == kRowF32) {
         const float* rs = (const float*)s;
         const float* cf = (const float*)(s + cf_off(f, g.N, g.K));
@@ -677,6 +787,7 @@ int embed_view(const RadParam* p, int n_p, int operand, const RadEncoding* enc, 
         return RAD_E_SHAPE;
     if (f->kind == kTrellis && *rows % (1ll << f->lrun)) return RAD_E_SHAPE;
     if (f->kind == kZero && !r4d_enc::dims(*v->aux, *rows, nkb)) return RAD_E_SHAPE;
+    if (!iqr_embed_off_ok(*f, *rows, *dim)) return RAD_E_SHAPE;
     return RAD_OK;
 }
 }  /* namespace */
@@ -706,8 +817,8 @@ extern "C" int r4d_rad_relayout_iqr_embed(const RadParam* p, int n_p, int operan
     const int rc = embed_view(p, n_p, operand, enc, sel, pl, n, &f, &entries, &v, &rows, &dim);
     if (rc != RAD_OK) return rc;
     const EmbedOff o = embed_off(f, rows, dim);
-    if (dst_bytes != o.bytes || !v.codes->data || !v.scale->data || (v.aux && !v.aux->data) ||
-        (v.scale2 && !v.scale2->data))
+    if (!dst || dst_bytes != o.bytes || !v.codes->data || !v.scale->data ||
+        (v.aux && !v.aux->data) || (v.scale2 && !v.scale2->data))
         return RAD_E_SHAPE;
     uint8_t* d = (uint8_t*)dst;
     const long long nkb = dim / 128, crow = rad_dtype_bytes(v.codes->dtype, v.codes->shape[1]);
@@ -767,6 +878,7 @@ int lm_view(const RadParam* p, int n_p, int operand, const RadEncoding* enc, con
     if (!planes_of(enc, sel, pl, n, v) || !v->codes || !v->scale || !v->aux) return RAD_E_SHAPE;
     if (!r4d_enc::dims(*v->codes, *rows, *dim) || !r4d_enc::dims(*v->scale, *rows, *dim / 128))
         return RAD_E_SHAPE;
+    if (!iqr_lm_bytes_ok(*f, *rows, *dim)) return RAD_E_SHAPE;
     return RAD_OK;
 }
 }  /* namespace */
@@ -795,7 +907,7 @@ extern "C" int r4d_rad_relayout_iqr_logits(const RadParam* p, int n_p, int opera
     long long rows = 0, dim = 0;
     const int rc = lm_view(p, n_p, operand, enc, sel, pl, n, &f, &entries, &v, &rows, &dim);
     if (rc != RAD_OK) return rc;
-    if (dst_bytes != lm_bytes(f, rows, dim) || !v.codes->data || !v.scale->data || !v.aux->data)
+    if (!dst || dst_bytes != lm_bytes(f, rows, dim) || !v.codes->data || !v.scale->data || !v.aux->data)
         return RAD_E_SHAPE;
     uint8_t* d = (uint8_t*)dst;
     const long long stride = lm_row(f, dim), cb = dim / 8 * f.bits, nkb = dim / 128;
@@ -826,7 +938,7 @@ extern "C" int r4d_rad_unrelayout_iqr_logits(const RadParam* p, int n_p, int ope
     long long rows = 0, dim = 0;
     const int rc = lm_view(p, n_p, operand, enc, sel, pl, n, &f, &entries, &v, &rows, &dim);
     if (rc != RAD_OK) return rc;
-    if (src_bytes != lm_bytes(f, rows, dim) || !v.codes->data || !v.scale->data || !v.aux->data)
+    if (!src || src_bytes != lm_bytes(f, rows, dim) || !v.codes->data || !v.scale->data || !v.aux->data)
         return RAD_E_SHAPE;
     const uint8_t* s = (const uint8_t*)src;
     const long long stride = lm_row(f, dim), cb = dim / 8 * f.bits, nkb = dim / 128;

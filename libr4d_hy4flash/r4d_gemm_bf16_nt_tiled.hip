@@ -228,7 +228,10 @@ extern "C" int r4d_rad_gemm_bf16_tiled(const RadArgs* a, RadStream s) {
   Cfg c;
   rc = cfg_for(a, g.K, g.M, 16, BR_FLAT, &c, (g.N + 15) / 16);
   if (rc != RAD_OK) return rc;
-  int tile = (int)r4d_geti_or(a, "tile", 0);
+  const long long tile_ll = r4d_geti_or(a, "tile", 0);
+  if (!r4d_i32_ok(tile_ll) || !r4d_i32_ok(g.M) || !r4d_i32_ok(g.K) || !r4d_i32_ok(g.N))
+      return R4D_NO(RAD_E_SHAPE);
+  int tile = (int)tile_ll;
   if (tile == 0) tile = r4d_gemm_bf16_nt_tiled_arm((int)g.M, (int)g.N);
   const int e = r4d_gemm_bf16_nt_tiled(r4d_addr(g.a), r4d_addr(g.b), r4d_addr(g.y), (int)g.M,
                                        (int)g.K, (int)g.N, c.sk, tile, (long)(uintptr_t)s);

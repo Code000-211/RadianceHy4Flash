@@ -5,9 +5,9 @@
 #   scripts/backlog/lane.sh iks-A 'scripts/backlog/m05-ab.sh'
 set -u
 cd "$(dirname "$0")/../.."
-if [ ! -x build/bin/radiance ] || [ ! -f build/radiance_home/kernels/libr4d.so ] || [ -z "$(ls build/radiance_home/architectures 2>/dev/null)" ]; then
+if [ ! -x build/bin/radiance ] || [ ! -f build/radiance_home/kernels/libr4d_hy4flash.so ] || [ -z "$(ls build/radiance_home/architectures 2>/dev/null)" ]; then
   [ -f build/CMakeCache.txt ] || "${RAD_CONFIGURE:-cmake}" -S . -B build -G Ninja -DRAD_WITH_HIP=ON -DRAD_GPU_TARGETS=gfx1201 >/dev/null
-  cmake --build build -j 48 -- -k 0 2>&1 | tail -3   # -k 0: museglimmer_test does not build with clang 18
+  cmake --build build -j 48 2>&1 | tail -3
 fi
 for i in 1 2 3; do
   scripts/backlog/run.sh m05-new-$i scripts/backlog/nospec8k.yaml c1,c8

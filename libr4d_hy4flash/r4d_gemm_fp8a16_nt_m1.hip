@@ -1001,7 +1001,10 @@ static int rad_logits_gemm_8(const RadArgs* a, RadStream s, bool i8) {
     const long long n_embd  = r4d_geti_or(a, "n_embd", 0);
     if (n_vocab <= 0 || n_embd <= 0) return R4D_NO(RAD_E_SHAPE);
     if (n_embd % 128) return R4D_NO(RAD_E_SHAPE);
-    const long long stride = r4d_fp8::lm_row_bytes(n_embd);
+    long long s_used = 0, s_pad = 0;
+    if (!r4d_add_ok(n_embd, 2LL * (n_embd / 128), &s_used) || !r4d_add_ok(s_used, 15LL, &s_pad))
+        return R4D_NO(RAD_E_SHAPE);
+    const long long stride = s_pad & ~(long long)15;
     /* Check the declared shape: core/runtime/ctx.cpp builds the RadTensor from `decl.shape`, so it
      * arrives as [n_vocab][n_embd] even though the plane is wider. The stored stride is derived
      * above by the layout hook's rule; the engine's layout-tag check guarantees they agree. */
@@ -1012,7 +1015,9 @@ static int rad_logits_gemm_8(const RadArgs* a, RadStream s, bool i8) {
     const long long x_ld = r4d_rows_pitch(x, n_embd, &M);
     const long long y_ld = r4d_rows_pitch(y, n_vocab, &My);
     if (x_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
-    if (M <= 0 || My < M) return R4D_NO(RAD_E_SHAPE);
+    if (M <= 0 || My < M || !r4d_i32_ok(M) || !r4d_i32_ok(n_embd) || !r4d_i32_ok(n_vocab) ||
+        !r4d_i32_ok(x_ld) || !r4d_i32_ok(y_ld) || !r4d_i32_ok(stride))
+        return R4D_NO(RAD_E_SHAPE);
     if (!r4d_aligned(x->data, 16) || !r4d_aligned(w->data, 16)) return R4D_NO(RAD_E_ALIGN);
 
     /* The chained form at decode heights, where the row resolved with `chain`. */
@@ -1044,12 +1049,19 @@ extern "C" int r4d_rad_logits_gemm_iqr(const RadArgs* a, RadStream s) {
     const long long n_embd  = r4d_geti_or(a, "n_embd", 0);
     if (n_vocab <= 0 || n_embd <= 0 || n_embd % 128) return R4D_NO(RAD_E_SHAPE);
     if (w->rank != 2 || w->shape[0] != n_vocab || w->shape[1] != n_embd) return R4D_NO(RAD_E_SHAPE);
-    const long long stride = r4d_iqr::lm_row(f, n_embd);
+    long long cb = 0, sb = 0, u = 0, u15 = 0;
+    if (!r4d_mul_ok(n_embd / 8, (long long)f.bits, &cb) ||
+        !r4d_mul_ok(2LL, n_embd / 128, &sb) || !r4d_add_ok(cb, sb, &u) ||
+        !r4d_add_ok(u, 15LL, &u15))
+        return R4D_NO(RAD_E_SHAPE);
+    const long long stride = (u15 / 16) * 16;
     long long M = 0, My = 0;
     const long long x_ld = r4d_rows_pitch(x, n_embd, &M);
     const long long y_ld = r4d_rows_pitch(y, n_vocab, &My);
     if (x_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
-    if (M <= 0 || My < M) return R4D_NO(RAD_E_SHAPE);
+    if (M <= 0 || My < M || !r4d_i32_ok(M) || !r4d_i32_ok(n_embd) || !r4d_i32_ok(n_vocab) ||
+        !r4d_i32_ok(x_ld) || !r4d_i32_ok(y_ld) || !r4d_i32_ok(stride))
+        return R4D_NO(RAD_E_SHAPE);
     if (!r4d_aligned(x->data, 16) || !r4d_aligned(w->data, 256)) return R4D_NO(RAD_E_ALIGN);
     const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
     int (*go)(long, long, long, int, int, int, int, int, int, long, bool) =

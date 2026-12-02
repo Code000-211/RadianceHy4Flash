@@ -373,7 +373,8 @@ TEST(a_shared_table_is_filled_once_and_pinned_by_the_next_engine) {
     void* outa = nullptr;
     void* outb = nullptr;
     std::string why;
-    const int rc = rad::TableFillTestAccess::copy(engine, src[1], n[1], off[1], true, &outa, &why);
+    const int rc = rad::TableFillTestAccess::copy(engine, src[1], n[1], off[1], true, &outa, &why,
+                                                  dir);
     /* A card whose locked-memory limit is under the table is the machine's setting, not a defect. */
     if (rc == RAD_E_NOMEM && why.find("locking piece") != std::string::npos) SKIP("%s", why.c_str());
     REQUIRE_EQ(rc, RAD_OK);
@@ -385,7 +386,7 @@ TEST(a_shared_table_is_filled_once_and_pinned_by_the_next_engine) {
     CHECK(share_file_exists(dir, ida));
 
     /* Under kTableShareMin: the private pinned copy, and no file in DIR. */
-    REQUIRE_EQ(rad::TableFillTestAccess::copy(engine, src[2], n[2], off[2], true, &outb, &why),
+    REQUIRE_EQ(rad::TableFillTestAccess::copy(engine, src[2], n[2], off[2], true, &outb, &why, dir),
                RAD_OK);
     CHECK_EQ(rad::TableFillTestAccess::pending(engine), size_t(2));
     CHECK(!share_file_exists(dir, idb));
@@ -410,7 +411,7 @@ TEST(a_shared_table_is_filled_once_and_pinned_by_the_next_engine) {
         rad::TableFillTestAccess::hold(engine2, std::move(next.file));
         void* again = nullptr;
         REQUIRE_EQ(rad::TableFillTestAccess::copy(engine2, next.src[1], next.n[1], next.off[1], true,
-                                                 &again, &why),
+                                                 &again, &why, dir),
                    RAD_OK);
         CHECK_EQ(rad::TableFillTestAccess::pending(engine2), size_t(0));
         CHECK_EQ(rad::TableFillTestAccess::pinned(engine2), size_t(1));
@@ -440,7 +441,7 @@ TEST(a_shared_table_is_filled_once_and_pinned_by_the_next_engine) {
         void* stale = nullptr;
         why.clear();
         CHECK_EQ(rad::TableFillTestAccess::copy(engine3, t3.src[1], t3.n[1], t3.off[1], true, &stale,
-                                                &why),
+                                                &why, dir),
                  (int)RAD_E_IO);
         CHECK(why.find("does not match") != std::string::npos);
         CHECK_EQ(rad::TableFillTestAccess::pending(engine3), size_t(0));
@@ -452,7 +453,7 @@ TEST(a_shared_table_is_filled_once_and_pinned_by_the_next_engine) {
     /* A fill that read the wrong bytes releases its mapping and the file: nothing half-filled is
      * left for the engine that comes next, and the load fails. */
     void* bad = nullptr;
-    REQUIRE_EQ(rad::TableFillTestAccess::copy(engine, src[0], n[0], bad_off, true, &bad, &why),
+    REQUIRE_EQ(rad::TableFillTestAccess::copy(engine, src[0], n[0], bad_off, true, &bad, &why, dir),
                RAD_OK);
     CHECK_EQ(rad::TableFillTestAccess::pending(engine), size_t(1));
     CHECK(share_file_exists(dir, idc));

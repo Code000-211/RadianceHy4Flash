@@ -67,18 +67,24 @@ int m2_gemm(const RadArgs* a) {
     if (!as_ || !bs_ || bs_->dtype != RAD_E8M0 || bs_->rank < 2) return RAD_E_DTYPE;
     const int64_t K = p_int(a, "K", 0), N = p_int(a, "N", 0);
     if (K <= 0 || K % 32 || N <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(Y) / N;
+    int64_t Y_nel = 0, A_nel = 0, B_nel = 0, bs_nel = 0, as_nel = 0;
+    if (!numel_ok(Y, &Y_nel) || !numel_ok(A, &A_nel) || !numel_ok(B, &B_nel) ||
+        !numel_ok(bs_, &bs_nel) || !numel_ok(as_, &as_nel))
+        return RAD_E_SHAPE;
+    const int64_t M = Y_nel / N;
     if (M <= 0) return RAD_E_SHAPE;
     const int64_t pb1 = p_int(a, "pb1", 0), pb2 = p_int(a, "pb2", 0);
     const int64_t e1 = pb1 > 0 ? std::min<int64_t>(pb1, N) : N;
     const int64_t e2 = pb2 > 0 ? std::max<int64_t>(e1, std::min<int64_t>(pb2, N)) : N;
     const int64_t parts = e2 < N ? 3 : (e1 < N ? 2 : 1);
-    if (parts > 1 && (e1 % 16 || e2 % 16 || A->rank < 2 || A->shape[A->rank - 1] != parts * K))
-        return RAD_E_SHAPE;
+    int64_t pK = 0, mpK = 0, nK2kb = 0, nkb = 0, pakb = 0, mpakb = 0;
     const int64_t kb = K / 32, akb = (K + 127) / 128;
-    if (numel(A) < M * parts * K || numel(B) != N * (K / 2 + kb) || numel(bs_) < N * kb ||
-        numel(as_) < M * parts * akb)
+    if (!mul2_ok(parts, K, &pK) || !mul2_ok(M, pK, &mpK) || !mul2_ok(N, K / 2 + kb, &nK2kb) ||
+        !mul2_ok(N, kb, &nkb) || !mul2_ok(parts, akb, &pakb) || !mul2_ok(M, pakb, &mpakb))
         return RAD_E_SHAPE;
+    if (parts > 1 && (e1 % 16 || e2 % 16 || A->rank < 2 || A->shape[A->rank - 1] != pK))
+        return RAD_E_SHAPE;
+    if (A_nel < mpK || B_nel != nK2kb || bs_nel < nkb || as_nel < mpakb) return RAD_E_SHAPE;
     const int64_t ars = row_stride(A, parts * K), acs = laststride(A);
     const int64_t srs = row_stride(as_, parts * akb), scs = laststride(as_);
     const int64_t brs = row_stride(bs_, kb);

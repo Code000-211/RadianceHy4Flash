@@ -801,21 +801,25 @@ static int ar_gather_wide_setup(const RadArgs* a, int ws, const ArInst** out_in,
     if (!x || !y) return RAD_E_INVAL;             /* the gather has no in-place form */
     if (y->data == x->data) return RAD_E_INVAL;
 
-    const long n = (long)r4d_numel(x);
+    const long long n = r4d_numel(x);
     if (n <= 0 || n > in->max_numel) return RAD_E_SHAPE;
     /* y is [world_size * numel], rank r's contribution at offset r * numel (docs/OPS.md). */
-    if ((long long)r4d_numel(y) != (long long)n * in->world) return RAD_E_SHAPE;
+    long long y_need = 0;
+    if (!r4d_mul_ok(n, (long long)in->world, &y_need) || r4d_numel(y) != y_need) return RAD_E_SHAPE;
 
     const long long row = r4d_pgeti_or(a->p, a->n_p, "row", 0);
-    if (row < 0 || (row > 0 && (n % row || (row * in->esize) % 16))) return RAD_E_SHAPE;
+    long long row_b = 0;
+    if (row < 0 || (row > 0 && (n % row || !r4d_mul_ok(row, (long long)in->esize, &row_b) || (row_b % 16))))
+        return RAD_E_SHAPE;
     /* A row-interleaved gather's [rows][world * row] may sit in the leading columns of a wider
      * buffer, the pitch in whole 16-byte words: rows land at that pitch, the rest of each row is
      * left alone. */
     long long dpitch = 0;
     if (!r4d_contig(y)) {
         const long long p = r4d_row_pitch(y);
-        if (row <= 0 || y->rank != 2 || p <= 0 || y->shape[1] != (int64_t)row * in->world ||
-            (p * in->esize) % 16)
+        long long rw = 0, pb = 0;
+        if (row <= 0 || y->rank != 2 || p <= 0 || !r4d_mul_ok(row, (long long)in->world, &rw) ||
+            y->shape[1] != rw || !r4d_mul_ok(p, (long long)in->esize, &pb) || (pb % 16))
             return RAD_E_STRIDE;
         dpitch = p;
     }
@@ -824,8 +828,9 @@ static int ar_gather_wide_setup(const RadArgs* a, int ws, const ArInst** out_in,
     long long spitch = 0;
     if (!r4d_contig(x)) {
         const long long p = r4d_row_pitch(x);
-        if (row <= 0 || x->rank != 2 || p <= 0 || x->shape[1] != (int64_t)row ||
-            (p * in->esize) % 16)
+        long long pb = 0;
+        if (row <= 0 || x->rank != 2 || p <= 0 || x->shape[1] != row ||
+            !r4d_mul_ok(p, (long long)in->esize, &pb) || (pb % 16))
             return RAD_E_STRIDE;
         spitch = p;
     }
@@ -1352,12 +1357,18 @@ extern "C" int r4d_rad_ar_ln_had_quant_i8(const RadArgs* a, RadStream s) {
 
     const long long K = x->shape[x->rank - 1];
     long long M = 1;
-    for (uint32_t i = 0; i + 1 < x->rank; ++i) M *= x->shape[i];
+    for (uint32_t i = 0; i + 1 < x->rank; ++i) {
+        if (x->shape[i] < 1 || !r4d_mul_ok(M, x->shape[i], &M)) return RAD_E_SHAPE;
+    }
     if (M < 1 || K < 1) return RAD_E_SHAPE;
-    if (M * K > in->max_numel) return RAD_E_SHAPE;
+    long long mk = 0, mk2 = 0;
+    if (!r4d_mul_ok(M, K, &mk) || mk > in->max_numel || !r4d_mul_ok(mk, 2LL, &mk2))
+        return RAD_E_SHAPE;
 
-    const long long had  = r4d_geti_or(a, "group", 0);
-    const int       wire = (int)r4d_geti_or(a, "wire", 0);
+    const long long had     = r4d_geti_or(a, "group", 0);
+    const long long wire_ll = r4d_geti_or(a, "wire", 0);
+    if (wire_ll != 0 && wire_ll != 6) return RAD_E_INVAL;
+    const int       wire = (int)wire_ll;
     const float     eps  = (float)r4d_getf(a, "eps", 1e-6);
     const float     wadd = (float)r4d_getf(a, "wadd", 0.0);
 
@@ -1366,7 +1377,6 @@ extern "C" int r4d_rad_ar_ln_had_quant_i8(const RadArgs* a, RadStream s) {
     if (had < 2 || (had & (had - 1))) return RAD_E_INVAL;
     if (had != 128 && had != 256 && had != 512) return RAD_E_SHAPE;
     if (K % had) return RAD_E_SHAPE;
-    if (wire != 0 && wire != 6) return RAD_E_INVAL;
     if (wire == 6) {
         int stage_bits = 0, chunk_elems = 0, chunk_bytes = 0, scale_bytes = 0;
         r4d_ar_ln_wire_dims(&stage_bits, &chunk_elems, &chunk_bytes, &scale_bytes);
@@ -1380,7 +1390,7 @@ extern "C" int r4d_rad_ar_ln_had_quant_i8(const RadArgs* a, RadStream s) {
         return RAD_E_INVAL;
     /* The entry point clamps nblocks to M (a block owns whole rows); clamping here too keeps the
      * shim's count equal to the kernel's. */
-    int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(M * K * 2 / 16, in->max_blocks);
+    int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(mk2 / 16, in->max_blocks);
     if (nblocks > (int)M) nblocks = (int)M;
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;   // a tuned count under R4D_AR_MAX_BLOCKS too
     /* LDS floor on the block count. The compressed wire stages every row a block owns, so a count
@@ -1440,15 +1450,15 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
     if (x->rank != 2 || q->rank != 2 || sc->rank != 2) return RAD_E_SHAPE;
     if (ob && ob->rank != 2) return RAD_E_SHAPE;
     const long long M = x->shape[0], K = x->shape[1];
-    if (M < 1 || K < 1) return RAD_E_SHAPE;
-    if (M * K > in->max_numel) return RAD_E_SHAPE;
+    long long mk = 0;
+    if (M < 1 || K < 1 || !r4d_mul_ok(M, K, &mk) || mk > in->max_numel) return RAD_E_SHAPE;
     /* A row must be whole 16B words, since a block pushes its rows as words. */
     if (K % 8) return RAD_E_SHAPE;
 
     const long long g0 = r4d_quant_act_fp8_group();
     const long long grp = r4d_geti_or(a, "group", g0);
     if (grp != g0 && !(hi8 && grp == R4D_I8_GROUP_WIDE)) return RAD_E_SHAPE;
-    const long long nkb = (K + grp - 1) / grp;
+    const long long nkb = 1 + (K - 1) / grp;
     if (hi8 && K % grp) return RAD_E_SHAPE;
     if (r4d_numel(w) != K) return RAD_E_SHAPE;
     if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return RAD_E_DTYPE;
@@ -1467,8 +1477,9 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
     /* Gain dtype comes from the operand, as in rmsnorm_quant_fp8's shim. */
     const int w_f32 = w->dtype == RAD_F32;
 
-    const int wire = (int)r4d_geti_or(a, "wire", 0);
-    if (wire != 0 && wire != 6) return RAD_E_INVAL;
+    const long long wire_ll = r4d_geti_or(a, "wire", 0);
+    if (wire_ll != 0 && wire_ll != 6) return RAD_E_INVAL;
+    const int wire = (int)wire_ll;
     if (wire == 6) {
         const int ce = r4d_ar_rmsnorm_quant_fp8_chunk_elems();
         /* Whole 64-element groups a row; the last 512-element chunk may be partial (padded). */
@@ -1479,9 +1490,13 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
         /* The padded message must fit: payload (3/4 byte an element) in the peer slot's half and
          * in locpack's, the bf16 scales in the slot's other half, the f32 ones in locpack after
          * half the slot (its allocation: a sixteenth of the slot plus a page). */
-        const long long chunks = M * ((K + ce - 1) / ce), groups = chunks * (ce / 64);
-        if (chunks * (ce * 6 / 8) > in->slot_bytes / 2 || groups * 2 > in->slot_bytes / 2 ||
-            groups * 4 > in->slot_bytes / 16 + 4096)
+        const long long cpe = 1 + (K - 1) / ce;
+        long long chunks = 0, groups = 0, pay = 0, g2 = 0, g4 = 0;
+        if (!r4d_mul_ok(M, cpe, &chunks) || !r4d_mul_ok(chunks, (long long)(ce / 64), &groups) ||
+            !r4d_mul_ok(chunks, (long long)(ce * 6 / 8), &pay) || !r4d_mul_ok(groups, 2LL, &g2) ||
+            !r4d_mul_ok(groups, 4LL, &g4) ||
+            pay > in->slot_bytes / 2 || g2 > in->slot_bytes / 2 ||
+            g4 > in->slot_bytes / 16 + 4096)
             return RAD_E_SHAPE;
     }
 
@@ -1568,17 +1583,18 @@ static int ar_q8_args(const RadArgs* a, const ArInst* in, ArQ8Args* o, bool grp 
     if ((wp || sl) && !rs) return RAD_E_INVAL;
     if (!r4d_contig(w) || (wp && !r4d_contig(wp))) return RAD_E_STRIDE;
     if (x->dtype != RAD_BF16 || q->dtype != RAD_I8 || sc->dtype != RAD_F32) return RAD_E_DTYPE;
-    long long M = 0, K = 0;
+    long long M = 0, K = 0, mk = 0, msc = 0;
     if (r4d_rows_of(x, &M, &K) != RAD_OK) return RAD_E_SHAPE;
-    if (M * K > in->max_numel) return RAD_E_SHAPE;
+    if (!r4d_mul_ok(M, K, &mk) || mk > in->max_numel) return RAD_E_SHAPE;
     if (K % 16 || (grp && K % 128)) return RAD_E_SHAPE;
     if (r4d_numel(w) != K || (w->dtype != RAD_F32 && w->dtype != RAD_BF16)) return RAD_E_DTYPE;
     if (wp && (r4d_numel(wp) != K || wp->dtype != w->dtype)) return RAD_E_SHAPE;
     if (sl && (r4d_numel(sl) != 1 || (sl->dtype != RAD_F32 && sl->dtype != RAD_BF16))) return RAD_E_SHAPE;
-    if (r4d_numel(q) != M * K || !r4d_contig(q)) return RAD_E_SHAPE;
-    if (r4d_numel(sc) != M * (grp ? K / 128 : 1) || !r4d_contig(sc)) return RAD_E_SHAPE;
-    if (ob && r4d_numel(ob) != M * K) return RAD_E_SHAPE;
-    if (rs && r4d_numel(rs) != M * K) return RAD_E_SHAPE;
+    if (r4d_numel(q) != mk || !r4d_contig(q)) return RAD_E_SHAPE;
+    if (!r4d_mul_ok(M, grp ? K / 128 : 1LL, &msc) || r4d_numel(sc) != msc || !r4d_contig(sc))
+        return RAD_E_SHAPE;
+    if (ob && r4d_numel(ob) != mk) return RAD_E_SHAPE;
+    if (rs && r4d_numel(rs) != mk) return RAD_E_SHAPE;
     const long long xp = r4d_row_pitch(x), yp = ob ? r4d_row_pitch(ob) : 0, rp = rs ? r4d_row_pitch(rs) : 0;
     if (xp != K || yp < 0 || rp < 0) return RAD_E_STRIDE;   /* x is the message: tight */
     if (r4d_geti_or(a, "wire", 0) != 0) return RAD_E_INVAL;
@@ -1793,11 +1809,15 @@ static int ar_gather_hc_write_args(const RadArgs* a, const ArInst* in, GatherHcW
     const long long M = y->shape[0], n = y->shape[1];
     const long long hc = r4d_geti_or(a, "hc", 0);
     const long long top_k = r4d_geti_or(a, "top_k", 0);
-    if (M < 1 || n < 1 || hc < 1 || hc > 8 || top_k < 1) return RAD_E_SHAPE;
-    if (M * n > in->max_numel) return RAD_E_SHAPE;
+    long long mn = 0, hcn = 0, T = 0, tbytes = 0;
+    if (M < 1 || n < 1 || hc < 1 || hc > 8 || top_k < 1 ||
+        !r4d_mul_ok(M, n, &mn) || mn > in->max_numel ||
+        !r4d_mul_ok(hc, n, &hcn) || !r4d_mul_ok(M, top_k, &T) ||
+        !r4d_mul_ok(T, (long long)sizeof(int), &tbytes))
+        return RAD_E_SHAPE;
     if (n % 8) return RAD_E_SHAPE;
     if (inj->shape[0] < M || inj->shape[1] != hc) return RAD_E_SHAPE;
-    if (h->shape[0] < M || h->shape[1] != hc * n) return RAD_E_SHAPE;
+    if (h->shape[0] < M || h->shape[1] != hcn) return RAD_E_SHAPE;
     if (!r4d_contig(y)) return RAD_E_STRIDE;
     const long long irow = r4d_row_pitch(inj), hrow = r4d_row_pitch(h);
     if (irow < 0 || hrow < 0) return RAD_E_STRIDE;
@@ -1805,7 +1825,6 @@ static int ar_gather_hc_write_args(const RadArgs* a, const ArInst* in, GatherHcW
     if (!r4d_aligned(y->data, 16) || !r4d_aligned(h->data, 16)) return RAD_E_ALIGN;
 
     /* moe_gather's side: its pitches and the shared-arm pair. */
-    const long long T = M * top_k;
     long long Te = 0, Mw = 0;
     const long long ye_ld = r4d_rows_pitch(ye, n, &Te);
     const long long ew_ld = r4d_rows_pitch(ew, top_k, &Mw);
@@ -1825,15 +1844,16 @@ static int ar_gather_hc_write_args(const RadArgs* a, const ArInst* in, GatherHcW
         else if (act && std::strcmp(act, "none")) return RAD_E_UNSUPPORTED;
     }
 
-    const int wire = (int)r4d_geti_or(a, "wire", 0);
-    if (wire != 0 && wire != 6) return RAD_E_INVAL;
+    const long long wire_ll = r4d_geti_or(a, "wire", 0);
+    if (wire_ll != 0 && wire_ll != 6) return RAD_E_INVAL;
+    const int wire = (int)wire_ll;
 
     o->ye = ye; o->ew = ew; o->so = so; o->sh = sh; o->sg = sg;
     o->y = y; o->inj = inj; o->h = h;
     o->M = M; o->n = n; o->hc = hc; o->top_k = top_k; o->irow = irow; o->hrow = hrow;
     o->ye_ld = ye_ld; o->ew_ld = ew_ld; o->sh_ld = sh_ld; o->sg_ld = sg_ld;
     o->sig = sig; o->wire = wire;
-    o->has_inv = a->scratch && a->scratch_bytes >= T * (long long)sizeof(int);
+    o->has_inv = a->scratch && a->scratch_bytes >= tbytes;
     return RAD_OK;
 }
 
@@ -1940,7 +1960,8 @@ extern "C" int r4d_rad_ar_gather_hc_write_4rank(const RadArgs* a, RadStream s) {
 extern "C" int64_t r4d_rad_ar_gather_hc_write_scratch(const RadArgs* a) {
     if (r4d_geti_or(a, "wire", 0) == 6) return 0;
     const long long M = r4d_geti_or(a, "M", 0), k = r4d_geti_or(a, "top_k", 0);
-    return M > 0 && k > 0 ? M * k * (int64_t)sizeof(int) : 0;
+    long long bytes = 0;
+    return (M > 0 && k > 0 && r4d_mul3_ok(M, k, (long long)sizeof(int), &bytes)) ? bytes : 0;
 }
 
 /* ar_hc_write's operand and shape rules at every width. */
@@ -1960,19 +1981,23 @@ static int ar_hc_write_args(const RadArgs* a, const ArInst* in, HcWriteArgs* o) 
     if (y->rank != 2 || inj->rank != 2 || h->rank != 2) return RAD_E_SHAPE;
     const long long M = y->shape[0], n = y->shape[1];
     const long long hc = r4d_geti_or(a, "hc", 0);
-    if (M < 1 || n < 1 || hc < 1 || hc > 8) return RAD_E_SHAPE;
-    if (M * n > in->max_numel) return RAD_E_SHAPE;
+    long long mn = 0, hcn = 0;
+    if (M < 1 || n < 1 || hc < 1 || hc > 8 ||
+        !r4d_mul_ok(M, n, &mn) || mn > in->max_numel ||
+        !r4d_mul_ok(hc, n, &hcn))
+        return RAD_E_SHAPE;
     if (n % 8) return RAD_E_SHAPE;
     if (inj->shape[0] < M || inj->shape[1] != hc) return RAD_E_SHAPE;
-    if (h->shape[0] < M || h->shape[1] != hc * n) return RAD_E_SHAPE;
+    if (h->shape[0] < M || h->shape[1] != hcn) return RAD_E_SHAPE;
     if (!r4d_contig(y)) return RAD_E_STRIDE;
     const long long irow = r4d_row_pitch(inj), hrow = r4d_row_pitch(h);
     if (irow < 0 || hrow < 0) return RAD_E_STRIDE;
     if (hrow % 8) return RAD_E_ALIGN;
     if (!r4d_aligned(y->data, 16) || !r4d_aligned(h->data, 16)) return RAD_E_ALIGN;
 
-    const int wire = (int)r4d_geti_or(a, "wire", 0);
-    if (wire != 0 && wire != 6) return RAD_E_INVAL;
+    const long long wire_ll = r4d_geti_or(a, "wire", 0);
+    if (wire_ll != 0 && wire_ll != 6) return RAD_E_INVAL;
+    const int wire = (int)wire_ll;
 
     o->y = y; o->inj = inj; o->h = h;
     o->M = M; o->n = n; o->hc = hc; o->irow = irow; o->hrow = hrow;

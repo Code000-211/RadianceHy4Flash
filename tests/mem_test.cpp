@@ -5790,11 +5790,11 @@ TEST(a_compaction_copy_moves_every_layer_of_a_block_and_coalesces_runs) {
     REQUIRE(p && p->base && p->n_layers >= 2);
     const int64_t frag = p->layer_bytes_per_block(), stride = p->layer_stride();
     const int64_t span = p->n_layers * stride;
-    unsigned char* base = static_cast<unsigned char*>(p->base);
+    std::vector<unsigned char> was((size_t)span);
     for (int64_t l = 0; l < p->n_layers; ++l)
         for (int64_t b = 0; b < p->pool_blocks(); ++b)
-            std::memset(base + l * stride + b * frag, (int)((b * 7 + l * 13) & 0xff), (size_t)frag);
-    std::vector<unsigned char> was(base, base + span);
+            std::memset(was.data() + l * stride + b * frag, (int)((b * 7 + l * 13) & 0xff),
+                        (size_t)frag);
 
     const std::vector<BlockCopy> copies = {
         { G_FULL, 12, 2 }, { G_FULL, 10, 0 }, { G_FULL, 11, 1 },   /* one run, out of order */
@@ -5802,8 +5802,13 @@ TEST(a_compaction_copy_moves_every_layer_of_a_block_and_coalesces_runs) {
     };
     RadStream st = nullptr;
     REQUIRE_EQ(rad_stream_create(&st, 0), RAD_OK);
+    REQUIRE_EQ(rad_memcpy_async(p->base, was.data(), span, st), RAD_OK);
+    REQUIRE_EQ(rad_stream_sync(st), RAD_OK);
     CHECK_EQ(issue_block_copies(e.kv, copies, st), 2);
     CHECK_OK(rad_stream_sync(st));
+    std::vector<unsigned char> got((size_t)span);
+    REQUIRE_EQ(rad_memcpy_async(got.data(), p->base, span, st), RAD_OK);
+    REQUIRE_EQ(rad_stream_sync(st), RAD_OK);
     rad_stream_destroy(st);
 
     std::map<int64_t, int64_t> moved = { { 0, 10 }, { 1, 11 }, { 2, 12 }, { 5, 30 } };
@@ -5812,7 +5817,7 @@ TEST(a_compaction_copy_moves_every_layer_of_a_block_and_coalesces_runs) {
         for (int64_t b = 0; b < p->pool_blocks(); ++b) {
             auto it = moved.find(b);
             const int64_t from = it == moved.end() ? b : it->second;
-            wrong += std::memcmp(base + l * stride + b * frag,
+            wrong += std::memcmp(got.data() + l * stride + b * frag,
                                  was.data() + l * stride + from * frag, (size_t)frag) != 0;
         }
     CHECK_EQ(wrong, 0);

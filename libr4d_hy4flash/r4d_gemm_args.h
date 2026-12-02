@@ -213,22 +213,31 @@ struct GemmOps {
  * operand's row stride. Anything else is refused. */
 static inline int mx_ascale_grid(const GemmOps& g, int* group, int* rs, int parts = 1) {
     const RadTensor* s = g.ascale;
-    if (!s || g.M <= 0) return R4D_NO(RAD_E_INVAL);
+    if (!s || !s->data || s->rank < 1 || s->rank > RAD_MAX_RANK || g.M <= 0 || parts < 1)
+        return R4D_NO(RAD_E_INVAL);
     long long cols = 1, rstride = 1;
     if (s->rank >= 2) {
-        cols    = s->shape[s->rank - 1];
-        rstride = s->stride[s->rank - 2];
-        if (s->shape[s->rank - 2] < g.M) return R4D_NO(RAD_E_SHAPE);
-    } else if (s->rank == 1) {
-        if (s->shape[0] < g.M) return R4D_NO(RAD_E_SHAPE);
+        cols = s->shape[s->rank - 1];
+        if (cols < 1) return R4D_NO(RAD_E_SHAPE);
+        long long rows = 0;
+        rstride = r4d_rows_pitch(s, cols, &rows);
+        if (rstride < 0 || rows < g.M || s->shape[s->rank - 2] < g.M) return R4D_NO(RAD_E_STRIDE);
+    } else {
+        if (!r4d_contig(s) || s->shape[0] < g.M || s->shape[0] % g.M) return R4D_NO(RAD_E_SHAPE);
         cols = s->shape[0] / g.M;
         rstride = cols;
     }
     const long long kb = (g.K + 127) / 128;
+    long long kb_parts = 0;
+    if (__builtin_mul_overflow(kb, (long long)parts, &kb_parts)) return R4D_NO(RAD_E_SHAPE);
     /* With parts, the activation's copies sit side by side in a row, so its scale row is `parts`
      * times as long; each part reads its own kb entries. */
     if (parts == 1 && cols == 1 && (s->rank < 2 || rstride == 1)) { *group = 0; *rs = 1; return RAD_OK; }
-    if (cols == kb * parts && rstride >= kb * parts) { *group = 128; *rs = (int)rstride; return RAD_OK; }
+    if (cols == kb_parts && rstride >= kb_parts && r4d_i32_ok(rstride)) {
+        *group = 128;
+        *rs = (int)rstride;
+        return RAD_OK;
+    }
     return R4D_NO(RAD_E_SHAPE);
 }
 
@@ -291,12 +300,16 @@ static inline int mx_parts(const RadArgs* a, GemmOps* g, MxParts* p) {
 /* Folds a contiguous rank-3+ operand to rank 2 (rows x the product of the rest), held by value in
  * `flat` because the operand array is the core's; a rank-2 operand is left as it is. */
 static inline int fold_rows(const RadTensor** t, RadTensor* flat) {
-    if ((*t)->rank < 2) return R4D_NO(RAD_E_SHAPE);
+    if (!*t || !(*t)->data || (*t)->rank < 2 || (*t)->rank > RAD_MAX_RANK)
+        return R4D_NO(RAD_E_SHAPE);
     if ((*t)->rank == 2) return RAD_OK;
     if (!r4d_contig(*t)) return R4D_NO(RAD_E_STRIDE);
     *flat = **t;
     int64_t k = 1;
-    for (uint32_t d = 1; d < (*t)->rank; ++d) k *= (*t)->shape[d];
+    for (uint32_t d = 1; d < (*t)->rank; ++d) {
+        if ((*t)->shape[d] < 1 || __builtin_mul_overflow(k, (*t)->shape[d], &k))
+            return R4D_NO(RAD_E_SHAPE);
+    }
     flat->rank = 2;
     flat->shape[1] = k;  flat->stride[1] = 1;
     flat->stride[0] = k;

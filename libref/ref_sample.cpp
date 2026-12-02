@@ -98,16 +98,18 @@ int ref_sample_penalties(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor *lg = &a->t[0], *pr = &a->t[1], *hist = &a->t[2];
     const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
+    int64_t lg_nel = 0, hist_nel = 0, nv_hm = 0, work = 0;
+    if (n_vocab <= 0 || !numel_ok(lg, &lg_nel) || !numel_ok(hist, &hist_nel)) return RAD_E_SHAPE;
+    const int64_t M = lg_nel / n_vocab;
     if (M <= 0) return RAD_E_SHAPE;
     Rows R;
     RAD_REF_TRY(param_rows(pr, M, &R));
-    const int64_t hmax = numel(hist) / M;
-    if (hmax <= 0) return RAD_E_SHAPE;
+    const int64_t hmax = hist_nel / M;
+    if (hmax <= 0 || !add2_ok(n_vocab, hmax, &nv_hm) || !mul2_ok(M, nv_hm, &work))
+        return RAD_E_SHAPE;
     const int64_t voff = p_int(a, "vocab_off", 0);
 
-    REF_PAR_FOR(M * (n_vocab + hmax))
+    REF_PAR_FOR(work)
     for (int64_t m = 0; m < M; ++m) {
         const RadSampleParams& sp = R.p[m];
         if (!(sp.flags & RAD_SP_PENALTY)) continue;
@@ -178,18 +180,21 @@ int ref_sample_dry(const RadArgs* a, RadStream) {
     const RadTensor *lg = &a->t[0], *pr = &a->t[1], *hist = &a->t[2];
     const RadTensor* brk = t_in(a, 3);
     const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
+    int64_t lg_nel = 0, hist_nel = 0, brk_nel = 0, mh = 0, hh = 0, nh2 = 0, work = 0;
+    if (n_vocab <= 0 || !numel_ok(lg, &lg_nel) || !numel_ok(hist, &hist_nel)) return RAD_E_SHAPE;
+    const int64_t M = lg_nel / n_vocab;
     if (M <= 0) return RAD_E_SHAPE;
     Rows R;
     RAD_REF_TRY(param_rows(pr, M, &R));
-    const int64_t hmax = numel(hist) / M;
-    if (hmax <= 0) return RAD_E_SHAPE;
+    const int64_t hmax = hist_nel / M;
+    if (hmax <= 0 || !mul2_ok(M, hmax, &mh) || !mul2_ok(hmax, hmax, &hh) ||
+        !add2_ok(n_vocab, hh, &nh2) || !mul2_ok(M, nh2, &work))
+        return RAD_E_SHAPE;
     /* The breaker plane matches the history position for position. */
-    if (brk && numel(brk) < M * hmax) return RAD_E_SHAPE;
+    if (brk && (!numel_ok(brk, &brk_nel) || brk_nel < mh)) return RAD_E_SHAPE;
     const int64_t voff = p_int(a, "vocab_off", 0);
 
-    REF_PAR_FOR(M * (n_vocab + hmax * hmax))
+    REF_PAR_FOR(work)
     for (int64_t m = 0; m < M; ++m) {
         const RadSampleParams& sp = R.p[m];
         if (!(sp.flags & RAD_SP_DRY) || !(sp.dry_multiplier > 0.0f)) continue;
@@ -269,22 +274,27 @@ int ref_sample_ngram_ban(const RadArgs* a, RadStream) {
     const RadTensor *lg = &a->t[0], *pr = &a->t[1], *hist = &a->t[2], *ng = &a->t[3];
     const RadTensor* wl = a->n_t > 4 && a->t[4].data ? &a->t[4] : nullptr;
     const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
+    int64_t lg_nel = 0, hist_nel = 0, ng_nel = 0, wl_nel = 0, m2 = 0, nv31 = 0, mw = 0, mh = 0;
+    if (n_vocab <= 0 || !numel_ok(lg, &lg_nel) || !numel_ok(hist, &hist_nel) ||
+        !numel_ok(ng, &ng_nel))
+        return RAD_E_SHAPE;
+    const int64_t M = lg_nel / n_vocab;
     if (M <= 0) return RAD_E_SHAPE;
     Rows R;
     RAD_REF_TRY(param_rows(pr, M, &R));
-    const int64_t hmax = numel(hist) / M;
-    if (hmax <= 0) return RAD_E_SHAPE;
+    const int64_t hmax = hist_nel / M;
+    if (hmax <= 0 || !mul2_ok(2, M, &m2) || !mul2_ok(M, hmax, &mh)) return RAD_E_SHAPE;
     /* One {n, window} pair a row. At least M pairs, so a plane shared by sparser row sets is not
      * read past its end. */
-    if (numel(ng) < 2 * M) return RAD_E_SHAPE;
+    if (ng_nel < m2) return RAD_E_SHAPE;
     const int64_t voff = p_int(a, "vocab_off", 0);
-    const int64_t wwords = (n_vocab + 31) / 32;
+    if (!add2_ok(n_vocab, 31, &nv31)) return RAD_E_SHAPE;
+    const int64_t wwords = nv31 / 32;
     if (wl && wl->dtype != RAD_I32 && wl->dtype != RAD_U32) return RAD_E_DTYPE;
-    if (wl && numel(wl) < M * wwords) return RAD_E_SHAPE;
+    if (wl && (!mul2_ok(M, wwords, &mw) || !numel_ok(wl, &wl_nel) || wl_nel < mw))
+        return RAD_E_SHAPE;
 
-    REF_PAR_FOR(M * hmax)
+    REF_PAR_FOR(mh)
     for (int64_t m = 0; m < M; ++m) {
         const RadSampleParams& sp = R.p[m];
         const int64_t nb = rowoff(ng, m, 2), ns = laststride(ng);
@@ -345,13 +355,14 @@ int ref_sample_temp(const RadArgs* a, RadStream) {
     if (!have(a, 2)) return RAD_E_INVAL;
     const RadTensor *lg = &a->t[0], *pr = &a->t[1];
     const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
-    if (M <= 0) return RAD_E_SHAPE;
+    int64_t lg_nel = 0, mnv = 0;
+    if (n_vocab <= 0 || !numel_ok(lg, &lg_nel)) return RAD_E_SHAPE;
+    const int64_t M = lg_nel / n_vocab;
+    if (M <= 0 || !mul2_ok(M, n_vocab, &mnv)) return RAD_E_SHAPE;
     Rows R;
     RAD_REF_TRY(param_rows(pr, M, &R));
 
-    REF_PAR_FOR(M * n_vocab)
+    REF_PAR_FOR(mnv)
     for (int64_t m = 0; m < M; ++m) {
         const float t = R.p[m].temp;
         if (!(t > 0.0f) || t == 1.0f) continue;
@@ -367,23 +378,28 @@ int ref_sample_topk(const RadArgs* a, RadStream) {
     if (!have(a, 4)) return RAD_E_INVAL;
     const RadTensor *lg = &a->t[0], *pr = &a->t[1], *ci = &a->t[2], *cv = &a->t[3];
     const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
+    int64_t lg_nel = 0, ci_nel = 0, cv_nel = 0, pp_nel = 0, mc = 0, nc2 = 0, m2c = 0, work = 0;
+    if (n_vocab <= 0 || !numel_ok(lg, &lg_nel) || !numel_ok(ci, &ci_nel) ||
+        !numel_ok(cv, &cv_nel))
+        return RAD_E_SHAPE;
+    const int64_t M = lg_nel / n_vocab;
     if (M <= 0) return RAD_E_SHAPE;
     Rows R;
     RAD_REF_TRY(param_rows(pr, M, &R));
     /* The candidate width is the buffer's (the declare-time bound), not the request's. */
-    const int64_t n_cand = ci->rank >= 2 ? ci->shape[ci->rank - 1] : numel(ci) / M;
-    if (n_cand <= 0 || numel(cv) < M * n_cand) return RAD_E_SHAPE;
+    const int64_t n_cand = ci->rank >= 2 ? ci->shape[ci->rank - 1] : ci_nel / M;
+    if (n_cand <= 0 || !mul2_ok(M, n_cand, &mc) || cv_nel < mc || !mul2_ok(2, n_cand, &nc2) ||
+        !mul2_ok(M, nc2, &m2c) || !mul3_ok(M, n_vocab, 4, &work))
+        return RAD_E_SHAPE;
 
     /* Optional vocab-parallel pair plane. cand_idx stays local (it indexes this rank's logits
      * row); `pairs` carries the same candidates as (u32 global id, f32 logit) with `vocab_off`
      * added, for the all-gather and sample_merge_topk. */
     const RadTensor* pp = a->n_t > 4 && a->t[4].data ? &a->t[4] : nullptr;
     const int64_t voff = p_int(a, "vocab_off", 0);
-    if (pp && numel(pp) < M * 2 * n_cand) return RAD_E_SHAPE;
+    if (pp && (!numel_ok(pp, &pp_nel) || pp_nel < m2c)) return RAD_E_SHAPE;
 
-    REF_PAR_FOR(M * n_vocab * 4)
+    REF_PAR_FOR(work)
     for (int64_t m = 0; m < M; ++m) {
         /* The row's top_k, clamped to the buffer; <= 0 means the whole width. A greedy row takes
          * none. */
@@ -423,13 +439,15 @@ static int narrow(const RadArgs* a, Narrow which) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor *ci = &a->t[0], *cv = &a->t[1], *pr = &a->t[2];
     const int64_t n_cand = p_int(a, "n_cand", ci->rank >= 2 ? ci->shape[ci->rank - 1] : 0);
-    if (n_cand <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(ci) / n_cand;
-    if (M <= 0 || numel(cv) < M * n_cand) return RAD_E_SHAPE;
+    int64_t ci_nel = 0, cv_nel = 0, mc = 0, work = 0;
+    if (n_cand <= 0 || !numel_ok(ci, &ci_nel) || !numel_ok(cv, &cv_nel)) return RAD_E_SHAPE;
+    const int64_t M = ci_nel / n_cand;
+    if (M <= 0 || !mul2_ok(M, n_cand, &mc) || cv_nel < mc || !mul3_ok(M, n_cand, 4, &work))
+        return RAD_E_SHAPE;
     Rows R;
     RAD_REF_TRY(param_rows(pr, M, &R));
 
-    REF_PAR_FOR(M * n_cand * 4)
+    REF_PAR_FOR(work)
     for (int64_t m = 0; m < M; ++m) {
         const RadSampleParams& sp = R.p[m];
         if (sp.flags & RAD_SP_GREEDY) continue;
@@ -566,16 +584,19 @@ int ref_sample_mask(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor *lg = &a->t[0], *pr = &a->t[1], *bm = &a->t[2];
     const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
-    if (M <= 0) return RAD_E_SHAPE;
+    int64_t lg_nel = 0, bm_nel = 0, nv31 = 0, mnv = 0;
+    if (n_vocab <= 0 || !numel_ok(lg, &lg_nel) || !numel_ok(bm, &bm_nel) ||
+        !add2_ok(n_vocab, 31, &nv31))
+        return RAD_E_SHAPE;
+    const int64_t M = lg_nel / n_vocab;
+    if (M <= 0 || !mul2_ok(M, n_vocab, &mnv)) return RAD_E_SHAPE;
     Rows R;
     RAD_REF_TRY(param_rows(pr, M, &R));
-    const int64_t words = (n_vocab + 31) / 32;
-    const int64_t mask_rows = numel(bm) / (words > 0 ? words : 1);
+    const int64_t words = nv31 / 32;
+    const int64_t mask_rows = bm_nel / (words > 0 ? words : 1);
     if (mask_rows <= 0) return RAD_E_SHAPE;
 
-    REF_PAR_FOR(M * n_vocab)
+    REF_PAR_FOR(mnv)
     for (int64_t m = 0; m < M; ++m) {
         const RadSampleParams& sp = R.p[m];
         if (!(sp.flags & RAD_SP_MASK)) continue;
@@ -596,13 +617,18 @@ int ref_sample_pick(const RadArgs* a, RadStream) {
     if (!have(a, 4)) return RAD_E_INVAL;
     const RadTensor *ci = &a->t[0], *cv = &a->t[1], *pr = &a->t[2], *tok = &a->t[3];
     const int64_t n_cand = p_int(a, "n_cand", ci->rank >= 2 ? ci->shape[ci->rank - 1] : 0);
-    if (n_cand <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(ci) / n_cand;
-    if (M <= 0 || numel(cv) < M * n_cand || numel(tok) < M) return RAD_E_SHAPE;
+    int64_t ci_nel = 0, cv_nel = 0, tok_nel = 0, mc = 0, work = 0;
+    if (n_cand <= 0 || !numel_ok(ci, &ci_nel) || !numel_ok(cv, &cv_nel) ||
+        !numel_ok(tok, &tok_nel))
+        return RAD_E_SHAPE;
+    const int64_t M = ci_nel / n_cand;
+    if (M <= 0 || !mul2_ok(M, n_cand, &mc) || cv_nel < mc || tok_nel < M ||
+        !mul3_ok(M, n_cand, 4, &work))
+        return RAD_E_SHAPE;
     Rows R;
     RAD_REF_TRY(param_rows(pr, M, &R));
 
-    REF_PAR_FOR(M * n_cand * 4)
+    REF_PAR_FOR(work)
     for (int64_t m = 0; m < M; ++m) {
         /* A greedy row's token is the argmax's, already written. */
         if (R.p[m].flags & RAD_SP_GREEDY) continue;
@@ -650,11 +676,12 @@ int ref_sample_argmax(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor *lg = &a->t[0], *tok = &a->t[2];
     const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
-    if (M <= 0 || numel(tok) < M) return RAD_E_SHAPE;
+    int64_t lg_nel = 0, tok_nel = 0, mnv = 0;
+    if (n_vocab <= 0 || !numel_ok(lg, &lg_nel) || !numel_ok(tok, &tok_nel)) return RAD_E_SHAPE;
+    const int64_t M = lg_nel / n_vocab;
+    if (M <= 0 || tok_nel < M || !mul2_ok(M, n_vocab, &mnv)) return RAD_E_SHAPE;
 
-    REF_PAR_FOR(M * n_vocab)
+    REF_PAR_FOR(mnv)
     for (int64_t m = 0; m < M; ++m) {
         const int64_t lb = rowoff(lg, m, n_vocab), ls = laststride(lg);
         float best = -INFINITY;
@@ -681,14 +708,17 @@ int ref_sample_logprobs(const RadArgs* a, RadStream) {
     const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
     const int64_t k = p_int(a, "k", 0);
     const int64_t voff = p_int(a, "vocab_off", 0);
-    if (n_vocab <= 0 || k <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
-    const int64_t w = 2 + 2 * k;
-    if (M <= 0 || numel(st) < M * w) return RAD_E_SHAPE;
+    int64_t lg_nel = 0, st_nel = 0, k2 = 0, w = 0, mw = 0, kp2 = 0, work = 0;
+    if (n_vocab <= 0 || k <= 0 || !numel_ok(lg, &lg_nel) || !numel_ok(st, &st_nel) ||
+        !mul2_ok(2, k, &k2) || !add2_ok(2, k2, &w) || !add2_ok(k, 2, &kp2))
+        return RAD_E_SHAPE;
+    const int64_t M = lg_nel / n_vocab;
+    if (M <= 0 || !mul2_ok(M, w, &mw) || st_nel < mw || !mul3_ok(M, n_vocab, kp2, &work))
+        return RAD_E_SHAPE;
     Rows R;
     if (pr->data) RAD_REF_TRY(param_rows(pr, M, &R));
 
-    REF_PAR_FOR(M * n_vocab * (k + 2))
+    REF_PAR_FOR(work)
     for (int64_t m = 0; m < M; ++m) {
         if (pr->data && !(R.p[m].flags & RAD_SP_LOGPROBS)) continue;
         const int64_t lb = rowoff(lg, m, n_vocab), ls = laststride(lg);
@@ -731,17 +761,20 @@ int ref_sample_merge_topk(const RadArgs* a, RadStream) {
     if (!have(a, 4)) return RAD_E_INVAL;
     const RadTensor *gt = &a->t[0], *pr = &a->t[1], *ci = &a->t[2], *cv = &a->t[3];
     const int64_t n_cand = p_int(a, "n_cand", ci->rank >= 2 ? ci->shape[ci->rank - 1] : 0);
-    if (n_cand <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(ci) / n_cand;
-    if (M <= 0 || numel(cv) < M * n_cand) return RAD_E_SHAPE;
+    int64_t ci_nel = 0, cv_nel = 0, gt_nel = 0, mc = 0, work = 0;
+    if (n_cand <= 0 || !numel_ok(ci, &ci_nel) || !numel_ok(cv, &cv_nel) ||
+        !numel_ok(gt, &gt_nel))
+        return RAD_E_SHAPE;
+    const int64_t M = ci_nel / n_cand;
+    if (M <= 0 || !mul2_ok(M, n_cand, &mc) || cv_nel < mc) return RAD_E_SHAPE;
     Rows R;
     RAD_REF_TRY(param_rows(pr, M, &R));
     /* Each entry packs a u32 id and an f32 logit in a u32 buffer, so the logit is read by bit
      * pattern (`ldt` would convert 0x40800000 to 1.08e9, not 4.0). */
     if (gt->dtype != RAD_U32 && gt->dtype != RAD_I32) return RAD_E_DTYPE;
-    const int64_t per_row = numel(gt) / M;
+    const int64_t per_row = gt_nel / M;
     const int64_t n_in = per_row / 2;
-    if (n_in <= 0) return RAD_E_SHAPE;
+    if (n_in <= 0 || !mul3_ok(M, n_in, 4, &work)) return RAD_E_SHAPE;
     auto bits_to_f32 = [](int64_t w) {
         const uint32_t u = (uint32_t)w;
         float f;
@@ -749,7 +782,7 @@ int ref_sample_merge_topk(const RadArgs* a, RadStream) {
         return f;
     };
 
-    REF_PAR_FOR(M * n_in * 4)
+    REF_PAR_FOR(work)
     for (int64_t m = 0; m < M; ++m) {
         const int64_t gb = rowoff(gt, m, per_row), gs = laststride(gt);
         const int64_t ib = rowoff(ci, m, n_cand), is = laststride(ci);

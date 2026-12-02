@@ -5,7 +5,9 @@
 #include "text/gguf.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 
@@ -26,7 +28,7 @@ uint64_t hash_table(const ControlVector& cv) {
     /* The layout and mode are part of the identity: the same bytes read as one shared direction,
      * as a per-stream table, or as `add` vs `project` are different operators, and blocks computed
      * under one must never be served to a request steered by another. */
-    const int64_t shape[3] = { cv.rank, cv.per_stream, cv.mode };
+    const int64_t shape[4] = { cv.rank, cv.per_stream, cv.mode, cv.hc_streams };
     mix(shape, sizeof(shape));
     if (cv.is_cast()) {
         mix(cv.cast_router.data(), cv.cast_router.size() * sizeof(float));
@@ -150,35 +152,122 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
                 return RAD_E_UNSUPPORTED;
             }
         }
-        if (const auto r = j.find("layer_range"); r != j.end() && r->is_array() && r->size() == 2 &&
-                                                  (*r)[0].is_number_integer() &&
-                                                  (*r)[1].is_number_integer()) {
-            out->first = (*r)[0].get<int>();
-            out->last  = (*r)[1].get<int>();
+        if (const auto r = j.find("layer_range"); r != j.end()) {
+            if (!r->is_array() || r->size() != 2 ||
+                !(*r)[0].is_number_integer() || !(*r)[1].is_number_integer()) {
+                *why = "control vector " + path + ": 'layer_range' must be a 2-element integer array";
+                return RAD_E_FORMAT;
+            }
+            const int64_t r0 = (*r)[0].get<int64_t>();
+            const int64_t r1 = (*r)[1].get<int64_t>();
+            if (r0 < INT_MIN || r0 > INT_MAX || r1 < INT_MIN || r1 > INT_MAX) {
+                *why = "control vector " + path + ": 'layer_range' values out of range";
+                return RAD_E_FORMAT;
+            }
+            out->first = (int) r0;
+            out->last  = (int) r1;
         }
-        if (const auto s = j.find("scale"); s != j.end() && s->is_number())
-            out->scale = (float) s->get<double>();
+        if (const auto s = j.find("scale"); s != j.end()) {
+            if (!s->is_number()) {
+                *why = "control vector " + path + ": 'scale' must be a finite number";
+                return RAD_E_FORMAT;
+            }
+            const double sv = s->get<double>();
+            const float sf = (float) sv;
+            if (!std::isfinite(sv) || !std::isfinite(sf)) {
+                *why = "control vector " + path + ": 'scale' must be a finite number";
+                return RAD_E_FORMAT;
+            }
+            out->scale = sf;
+        }
         if (out->mode == RAD_CVEC_MODE_CAST) {
             const auto cj = j.find("cast");
             if (cj == j.end() || !cj->is_object()) {
                 *why = "control vector " + path + ": mode 'cast' requires a 'cast' object in JSON";
-                return RAD_E_INVAL;
+                return RAD_E_FORMAT;
             }
-            out->cast_router_layer = cj->value("router_layer", (int64_t)0);
-            out->cast_n_routes     = cj->value("n_routes", (int64_t)0);
-            out->cast_n_experts    = cj->value("n_experts", (int64_t)0);
-            out->cast_think_after  = cj->value("think_after", (int64_t)24);
-            out->cast_min_margin   = (float) cj->value("min_margin", 0.0);
-            if (const auto b = cj->find("router_bias"); b != cj->end() && b->is_array()) {
-                for (const auto& v : *b) out->cast_bias.push_back((float) v.get<double>());
+            if (const auto rl = cj->find("router_layer"); rl != cj->end()) {
+                if (!rl->is_number_integer()) {
+                    *why = "control vector " + path + ": cast.router_layer must be an integer";
+                    return RAD_E_FORMAT;
+                }
+                out->cast_router_layer = rl->get<int64_t>();
             }
-            if (const auto rm = cj->find("route_map"); rm != cj->end() && rm->is_array()) {
+            if (const auto nr = cj->find("n_routes"); nr != cj->end()) {
+                if (!nr->is_number_integer()) {
+                    *why = "control vector " + path + ": cast.n_routes must be an integer";
+                    return RAD_E_FORMAT;
+                }
+                out->cast_n_routes = nr->get<int64_t>();
+            }
+            if (const auto ne = cj->find("n_experts"); ne != cj->end()) {
+                if (!ne->is_number_integer()) {
+                    *why = "control vector " + path + ": cast.n_experts must be an integer";
+                    return RAD_E_FORMAT;
+                }
+                out->cast_n_experts = ne->get<int64_t>();
+            }
+            if (const auto ta = cj->find("think_after"); ta != cj->end()) {
+                if (!ta->is_number_integer()) {
+                    *why = "control vector " + path + ": cast.think_after must be an integer";
+                    return RAD_E_FORMAT;
+                }
+                out->cast_think_after = ta->get<int64_t>();
+            }
+            if (const auto mm = cj->find("min_margin"); mm != cj->end()) {
+                if (!mm->is_number()) {
+                    *why = "control vector " + path + ": cast.min_margin must be a finite number";
+                    return RAD_E_FORMAT;
+                }
+                const double mmv = mm->get<double>();
+                const float mmf = (float) mmv;
+                if (!std::isfinite(mmv) || !std::isfinite(mmf)) {
+                    *why = "control vector " + path + ": cast.min_margin must be a finite number";
+                    return RAD_E_FORMAT;
+                }
+                out->cast_min_margin = mmf;
+            }
+            if (const auto b = cj->find("router_bias"); b != cj->end()) {
+                if (!b->is_array()) {
+                    *why = "control vector " + path + ": cast.router_bias must be an array";
+                    return RAD_E_FORMAT;
+                }
+                for (const auto& v : *b) {
+                    if (!v.is_number()) {
+                        *why = "control vector " + path + ": cast.router_bias entries must be finite numbers";
+                        return RAD_E_FORMAT;
+                    }
+                    const double bv = v.get<double>();
+                    const float bf = (float) bv;
+                    if (!std::isfinite(bv) || !std::isfinite(bf)) {
+                        *why = "control vector " + path + ": cast.router_bias entries must be finite numbers";
+                        return RAD_E_FORMAT;
+                    }
+                    out->cast_bias.push_back(bf);
+                }
+            }
+            if (const auto rm = cj->find("route_map"); rm != cj->end()) {
+                if (!rm->is_array()) {
+                    *why = "control vector " + path + ": cast.route_map must be an array";
+                    return RAD_E_FORMAT;
+                }
                 for (const auto& row : *rm) {
                     if (!row.is_array() || row.size() != 3) {
                         *why = "control vector " + path + ": each cast.route_map entry must be [think_early, think_late, output]";
-                        return RAD_E_INVAL;
+                        return RAD_E_FORMAT;
                     }
-                    for (int q = 0; q < 3; ++q) out->cast_rmap.push_back(row[q].get<int32_t>());
+                    for (int q = 0; q < 3; ++q) {
+                        if (!row[q].is_number_integer()) {
+                            *why = "control vector " + path + ": cast.route_map entries must be integers";
+                            return RAD_E_FORMAT;
+                        }
+                        const int64_t ev = row[q].get<int64_t>();
+                        if (ev < INT32_MIN || ev > INT32_MAX) {
+                            *why = "control vector " + path + ": cast.route_map entry out of range";
+                            return RAD_E_FORMAT;
+                        }
+                        out->cast_rmap.push_back((int32_t) ev);
+                    }
                 }
             }
             if (const auto rn = cj->find("route_names"); rn != cj->end() && rn->is_array()) {
@@ -188,7 +277,7 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
         }
     } catch (const std::exception& e) {
         *why = "control vector " + path + ": not readable JSON (" + e.what() + ")";
-        return RAD_E_INVAL;
+        return RAD_E_FORMAT;
     }
     return RAD_OK;
 }
@@ -196,13 +285,16 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
 }  /* namespace */
 
 int control_vector_load(const std::string& path, const std::string& arch, int64_t n_embd,
-                        int64_t n_model_layers, ControlVector* out, std::string* err) {
+                        int64_t n_model_layers, ControlVector* out, std::string* err,
+                        int64_t hc_streams) {
     const auto fail = [err](const std::string& why) {
         if (err) *err = why;
         return RAD_E_INVAL;
     };
     if (!out) return RAD_E_INVAL;
     *out = ControlVector{};
+    if (hc_streams < 1)
+        return fail("control vector " + path + ": hc_streams must be >= 1");
 
     GgufFile f;
     const int rc = f.open(path.c_str());
@@ -283,7 +375,10 @@ int control_vector_load(const std::string& path, const std::string& arch, int64_
      * llama.cpp applies a control vector given no layer range. */
     PackageJson pj;
     std::string pj_why;
-    if (const int prc = read_package_json(path, &pj, &pj_why); prc != RAD_OK) return fail(pj_why);
+    if (const int prc = read_package_json(path, &pj, &pj_why); prc != RAD_OK) {
+        if (err) *err = pj_why;
+        return prc;
+    }
     int first = pj.first, last = pj.last;
     float scale = pj.scale;
     const int64_t mode = pj.mode;
@@ -314,11 +409,12 @@ int control_vector_load(const std::string& path, const std::string& arch, int64_
      * its own vector. Confirmed against the row count so a mislabelled file is refused. */
     int64_t per_stream_kv = 0;
     const bool per_stream = f.get_i64("controlvector.per_stream", &per_stream_kv) && per_stream_kv;
-    if (per_stream && (file_rank % 4) != 0)
+    if (per_stream && (file_rank % hc_streams) != 0)
         return fail("control vector " + path + ": it is marked per_stream but carries " +
-                    std::to_string(file_rank) + " rows per layer, which is not a multiple of 4 "
-                    "hyper-connection streams");
+                    std::to_string(file_rank) + " rows per layer, which is not a multiple of " +
+                    std::to_string(hc_streams) + " hyper-connection streams");
     out->per_stream = per_stream ? 1 : 0;
+    out->hc_streams = hc_streams;
     out->mode = mode;
     out->first = first;
     out->last = last;
@@ -337,27 +433,42 @@ int control_vector_load(const std::string& path, const std::string& arch, int64_
             return fail("control vector " + path + ": cast n_routes and n_experts must be in 1..8");
         if (rlayer < 1 || rlayer >= n_model_layers)
             return fail("control vector " + path + ": cast router_layer out of range");
-        if (file_rank != 4 * n_experts)
-            return fail("control vector " + path + ": cast rank must equal 4 * n_experts");
+        if (file_rank != hc_streams * n_experts)
+            return fail("control vector " + path + ": cast rank must equal " +
+                        std::to_string(hc_streams) + " * n_experts");
+        if (pj.cast_think_after < 0)
+            return fail("control vector " + path + ": cast think_after must be >= 0");
+        if (!std::isfinite(pj.cast_min_margin) || pj.cast_min_margin < 0.0f)
+            return fail("control vector " + path + ": cast min_margin must be finite and >= 0");
         if ((int64_t) pj.cast_bias.size() != n_routes || (int64_t) pj.cast_rmap.size() != n_routes * 3)
             return fail("control vector " + path + ": cast router_bias / route_map size mismatch");
+        for (const float b : pj.cast_bias)
+            if (!std::isfinite(b))
+                return fail("control vector " + path + ": non-finite router_bias");
+        for (const int32_t e : pj.cast_rmap)
+            if (e < -1 || e >= n_experts)
+                return fail("control vector " + path + ": cast route_map expert " +
+                            std::to_string(e) + " out of range [-1, " +
+                            std::to_string(n_experts - 1) + "]");
 
         const GgufTensor* t_mu = f.tensor("router.mu");
         const GgufTensor* t_w  = f.tensor("router.w");
         if (!t_mu || !t_w)
             return fail("control vector " + path + ": cast mode requires 'router.mu' and 'router.w' tensors");
-        if (t_mu->n_dims != 2 || t_mu->ne[0] != n_embd || t_mu->ne[1] != 4 ||
+        if (t_mu->n_dims != 2 || t_mu->ne[0] != n_embd || t_mu->ne[1] != hc_streams ||
             gguf_to_rad_dtype(t_mu->ggml_type) != RAD_F32)
-            return fail("control vector " + path + ": router.mu must be F32 [n_embd, 4]");
-        if (t_w->n_dims != 2 || t_w->ne[0] != n_embd || t_w->ne[1] != 4 * n_routes ||
+            return fail("control vector " + path + ": router.mu must be F32 [n_embd, " +
+                        std::to_string(hc_streams) + "]");
+        if (t_w->n_dims != 2 || t_w->ne[0] != n_embd || t_w->ne[1] != hc_streams * n_routes ||
             gguf_to_rad_dtype(t_w->ggml_type) != RAD_F32)
-            return fail("control vector " + path + ": router.w must be F32 [n_embd, 4*n_routes]");
+            return fail("control vector " + path + ": router.w must be F32 [n_embd, " +
+                        std::to_string(hc_streams) + "*n_routes]");
         const float* mu_p = (const float*) f.tensor_data(*t_mu);
         const float* w_p  = (const float*) f.tensor_data(*t_w);
         if (!mu_p || !w_p)
             return fail("control vector " + path + ": router tensors lie outside the file");
 
-        const int64_t hn = 4 * n_embd;
+        const int64_t hn = hc_streams * n_embd;
         out->cast_router.resize((size_t) ((1 + n_routes) * hn + n_routes));
         for (int64_t i = 0; i < hn; ++i) {
             if (!std::isfinite(mu_p[i])) return fail("control vector " + path + ": non-finite router.mu");
@@ -431,7 +542,7 @@ int control_vector_load(const std::string& path, const std::string& arch, int64_
              * of the stream along v_2 that v_1 left, and removes it whole. */
             /* A per-stream package's rows are groups of one direction per stream, and only the
              * rows of one stream are chained on one stream: row k meets rows k-4, k-8, ... */
-            const int64_t step = per_stream ? 4 : 1;
+            const int64_t step = per_stream ? hc_streams : 1;
             for (int64_t j = k - step; j >= 0; j -= step) {
                 const float* b = &out->dir[(size_t) ((l * file_rank + j) * n_embd)];
                 double dot = 0.0;
@@ -462,7 +573,8 @@ int control_vector_load(const std::string& path, const std::string& arch, int64_
     if (mode == RAD_CVEC_MODE_PROJECT && worst_dot > 1e-2)
         RAD_WARN("control vector: %s: the rows of a layer are not orthogonal (worst |v_i.v_j| = "
                  "%.4f); the chained projections then remove more than the intended %lld-space",
-                 path.c_str(), worst_dot, (long long) (per_stream ? file_rank / 4 : file_rank));
+                 path.c_str(), worst_dot,
+                 (long long) (per_stream ? file_rank / hc_streams : file_rank));
     return RAD_OK;
 }
 

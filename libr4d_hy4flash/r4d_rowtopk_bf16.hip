@@ -365,13 +365,17 @@ __global__ __launch_bounds__(R4D_TOPK_WAVE) void r4dchain_rowtopk_stage2(
 // clamped to N rather than padded (a padded tail would need a mask per element). The caller sizes
 // `partial` from r4d_rowtopk_bf16_chunks, so the rounding lives here only.
 static int rowtopk_chunk_width(int N, int NCH) {
-  const int CH = ((N + NCH - 1) / NCH + 7) & ~7;
-  return CH < 8 ? 8 : CH;
+  if (N <= 0 || NCH <= 0) return 8;
+  const long long ch_raw = ((long long)N + (long long)NCH - 1LL) / (long long)NCH;
+  const long long CH = (ch_raw + 7LL) & ~7LL;
+  if (CH < 8) return 8;
+  return CH > INT32_MAX ? INT32_MAX : (int)CH;
 }
 
 int r4d_rowtopk_bf16_chunks(int N, int NCH) {
-  const int CH = rowtopk_chunk_width(N, NCH);
-  return (N + CH - 1) / CH;
+  if (N <= 0 || NCH <= 0) return 0;
+  const long long CH = rowtopk_chunk_width(N, NCH);
+  return (int)(((long long)N + CH - 1LL) / CH);
 }
 
 // The fused form's arrival counters, one a row (see r4d_rowtopk_stage1_body). A block per (stream,
@@ -403,7 +407,8 @@ static int rowtopk_sharded_emit(long y, long partial, long outv, long outi, long
     return R4D_NO(RAD_E_SHAPE);
   if (PT1 != 2 && PT1 != 4 && PT1 != 8 && PT1 != 16) return R4D_NO(RAD_E_INVAL);
   const int CH  = rowtopk_chunk_width(N, NCH);
-  const int nch = (N + CH - 1) / CH;
+  const int nch = r4d_rowtopk_bf16_chunks(N, NCH);
+  if (nch < 1 || (long long)nch * (long long)RC > INT32_MAX) return R4D_NO(RAD_E_SHAPE);
   const dim3 g1((nch + R4D_TOPK_WPB - 1) / R4D_TOPK_WPB, M), b1(R4D_TOPK_WAVE * R4D_TOPK_WPB);
 
   unsigned* const ctr = (R <= 16 && M <= kTopkMaxCtr) ? rowtopk_ctr(stream, outv) : nullptr;
@@ -711,6 +716,16 @@ static int logit_rerank_emit(long x, long idx_in, long head, long outi, long out
 
 enum { T_X = 0, T_IDX, T_VAL, T_PAIRS };
 
+static inline bool r4d_numel_checked(const RadTensor* t, long long* out) {
+    if (!t || !t->data || t->rank == 0 || t->rank > RAD_MAX_RANK) return false;
+    long long n = 1;
+    for (uint32_t i = 0; i < t->rank; ++i) {
+        if (t->shape[i] <= 0 || __builtin_mul_overflow(n, t->shape[i], &n)) return false;
+    }
+    *out = n;
+    return true;
+}
+
 /* Also the scratch sizer's reader, which runs at declare with no tensors and no constraint check, so
  * it repeats the row's R <= 32. */
 static int topk_params(const RadArgs* a,
@@ -731,7 +746,7 @@ static int topk_params(const RadArgs* a,
         *N = r4d_geti_or(a, "N", 0);
     }
     *R = r4d_geti_or(a, "R", 0);
-    if (*M < 1 || *N < 1) return R4D_NO(RAD_E_SHAPE);
+    if (*M < 1 || *N < 1 || *M > INT32_MAX || *N > 0x3fffffffLL) return R4D_NO(RAD_E_SHAPE);
     if (*N % 8) return R4D_NO(RAD_E_SHAPE);
     if (*R < 1 || *R > 32) return R4D_NO(RAD_E_SHAPE);
 
@@ -743,10 +758,11 @@ static int topk_params(const RadArgs* a,
     *RC  = c->rc > 0 ? c->rc : (int)*R;
     if (*RC < (int)*R) return R4D_NO(RAD_E_INVAL);          /* a chunk must keep at least R */
     if (*RC > *PT1 * 32) return R4D_NO(RAD_E_SHAPE);
-    /* NCH is a requested chunk count. 0 means one chunk per 2048 columns, at least one, the shape
-     * the MoE router this kernel serves runs. */
-    *NCH = c->nch > 0 ? c->nch : (int)((*N + 2047) / 2048);
-    if (*NCH < 1) *NCH = 1;
+    /* c->nch is a requested chunk width in columns (tTopk); 0 means 2048 columns per chunk. */
+    const int cw = c->nch > 0 ? c->nch : 2048;
+    const long long nch_ll = (*N - 1LL) / cw + 1LL;
+    if (nch_ll < 1 || nch_ll > INT32_MAX) return R4D_NO(RAD_E_SHAPE);
+    *NCH = (int)nch_ll;
     return RAD_OK;
 }
 
@@ -758,7 +774,12 @@ extern "C" int64_t r4d_rad_rowtopk_scratch(const RadArgs* a) {
     if (rc != RAD_OK) return rc;
     /* The chunk width is rounded inside libr4d, so the count is asked for, not recomputed. */
     const int nch = r4d_rowtopk_bf16_chunks((int)N, NCH);
-    return (int64_t)M * nch * RC * (int64_t)sizeof(unsigned long long);
+    long long mn = 0, mnrc = 0, need = 0;
+    if (nch < 1 || __builtin_mul_overflow(M, (long long)nch, &mn) ||
+        __builtin_mul_overflow(mn, (long long)RC, &mnrc) ||
+        __builtin_mul_overflow(mnrc, (long long)sizeof(unsigned long long), &need))
+        return R4D_NO(RAD_E_SHAPE);
+    return need;
 }
 
 /* row_topk over a bf16 plane, and cast_row_topk over an f32 one: the same op on the plane `cast`
@@ -771,11 +792,24 @@ static int rad_rowtopk(const RadArgs* a, RadStream stream, bool f32) {
     int rc = topk_params(a, &x, &idx, &val, &M, &N, &R, &RC, &NCH, &PT1);
     if (rc != RAD_OK) return rc;
     if (!x || !idx || !val) return R4D_NO(RAD_E_INVAL);
-    if (f32 && x->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
+    if ((f32 && x->dtype != RAD_F32) || (!f32 && x->dtype != RAD_BF16))
+        return R4D_NO(RAD_E_DTYPE);
+    if (idx->dtype != RAD_I32 || val->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
     if (!r4d_contig(idx) || !r4d_contig(val)) return R4D_NO(RAD_E_STRIDE);
 
+    long long nx = 0, nidx = 0, nval = 0, need_x = 0, need_r = 0;
+    if (!r4d_numel_checked(x, &nx) || !r4d_numel_checked(idx, &nidx) ||
+        !r4d_numel_checked(val, &nval) ||
+        __builtin_mul_overflow(M, N, &need_x) || __builtin_mul_overflow(M, R, &need_r) ||
+        nx < need_x || nidx < need_r || nval < need_r)
+        return R4D_NO(RAD_E_SHAPE);
+
     const int nch = r4d_rowtopk_bf16_chunks((int)N, NCH);
-    const int64_t need = (int64_t)M * nch * RC * (int64_t)sizeof(unsigned long long);
+    long long mn = 0, mnrc = 0, need = 0;
+    if (nch < 1 || __builtin_mul_overflow(M, (long long)nch, &mn) ||
+        __builtin_mul_overflow(mn, (long long)RC, &mnrc) ||
+        __builtin_mul_overflow(mnrc, (long long)sizeof(unsigned long long), &need))
+        return R4D_NO(RAD_E_SHAPE);
     if (!a->scratch || a->scratch_bytes < need) return R4D_NO(RAD_E_SCRATCH);
 
     /* The vocab-parallel form; both halves optional. `vocab_off` shifts the reported columns to
@@ -783,10 +817,14 @@ static int rad_rowtopk(const RadArgs* a, RadStream stream, bool f32) {
      * single-rank launch, bit for bit. */
     const RadTensor* pairs = r4d_opt(a, T_PAIRS);
     const long long off = r4d_geti_or(a, "vocab_off", 0);
-    if (off < 0) return R4D_NO(RAD_E_SHAPE);
+    if (off < 0 || off > INT32_MAX) return R4D_NO(RAD_E_SHAPE);
     if (pairs) {
-        if (pairs->dtype != RAD_F32 || !r4d_contig(pairs)) return R4D_NO(RAD_E_STRIDE);
-        if (r4d_numel(pairs) < M * R * 2) return R4D_NO(RAD_E_SHAPE);
+        if (pairs->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
+        if (!r4d_contig(pairs)) return R4D_NO(RAD_E_STRIDE);
+        long long np = 0, need_p = 0;
+        if (!r4d_numel_checked(pairs, &np) || __builtin_mul_overflow(need_r, 2LL, &need_p) ||
+            np < need_p)
+            return R4D_NO(RAD_E_SHAPE);
     }
 
     /* The chained forms at decode heights, where the row resolved with `chain`. */
@@ -811,8 +849,9 @@ extern "C" int r4d_rad_rowtopk_merge(const RadArgs* a, RadStream s) {
     const RadTensor* idx = r4d_opt(a, 1);
     const RadTensor* val = r4d_opt(a, 2);
     if (!g || !idx || !val) return R4D_NO(RAD_E_INVAL);
-    if (g->dtype != RAD_F32 || !r4d_contig(g)) return R4D_NO(RAD_E_STRIDE);
-    if (!r4d_contig(idx) || !r4d_contig(val)) return R4D_NO(RAD_E_STRIDE);
+    if (g->dtype != RAD_F32 || idx->dtype != RAD_I32 || val->dtype != RAD_F32)
+        return R4D_NO(RAD_E_DTYPE);
+    if (!r4d_contig(g) || !r4d_contig(idx) || !r4d_contig(val)) return R4D_NO(RAD_E_STRIDE);
 
     /* M comes from the operand: the `M` parameter is a band ceiling, and the gathered plane is
      * narrowed to the step's rows, so sizing the checks by the parameter would refuse real calls.
@@ -820,16 +859,26 @@ extern "C" int r4d_rad_rowtopk_merge(const RadArgs* a, RadStream s) {
     const long long M = (g->rank >= 1) ? g->shape[0] : r4d_geti_or(a, "M", 0);
     const long long R = r4d_geti_or(a, "R", 0);
     const long long W = r4d_geti_or(a, "world_size", 0);
-    if (M < 1 || R < 1 || W < 1) return R4D_NO(RAD_E_SHAPE);
-    if (R > 32) return R4D_NO(RAD_E_SHAPE);
-    if (r4d_numel(g) < M * W * R * 2) return R4D_NO(RAD_E_SHAPE);
-    if (r4d_numel(idx) < M * R || r4d_numel(val) < M * R) return R4D_NO(RAD_E_SHAPE);
+    if (M < 1 || M > INT32_MAX || R < 1 || R > 32 || W < 1) return R4D_NO(RAD_E_SHAPE);
+
+    long long wr = 0, wr2 = 0, need_g = 0, need_r = 0;
+    if (__builtin_mul_overflow(W, R, &wr) || wr < 1 || wr > INT32_MAX ||
+        __builtin_mul_overflow(wr, 2LL, &wr2) ||
+        __builtin_mul_overflow(M, wr2, &need_g) ||
+        __builtin_mul_overflow(M, R, &need_r))
+        return R4D_NO(RAD_E_SHAPE);
+
+    long long ng = 0, nidx = 0, nval = 0;
+    if (!r4d_numel_checked(g, &ng) || !r4d_numel_checked(idx, &nidx) ||
+        !r4d_numel_checked(val, &nval))
+        return R4D_NO(RAD_E_SHAPE);
+    if (ng < need_g || nidx < need_r || nval < need_r) return R4D_NO(RAD_E_SHAPE);
 
     /* R <= PT2 makes the merge exact for any candidates (one lane can hold the whole answer). */
     const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
     return R4D_EMIT(s, (ch ? r4dchain_rowtopk_merge : r4d_rowtopk_merge_kernel), dim3((unsigned)M),
                     dim3(R4D_TOPK_WAVE), 0, (const float*)g->data, (float*)val->data,
-                    (int*)idx->data, (int)R, (int)(W * R));
+                    (int*)idx->data, (int)R, (int)wr);
 }
 
 /* `M` and the candidate count come from the operands, as in rowtopk_merge: `M` is a band ceiling.
@@ -866,14 +915,22 @@ static int rad_logit_rerank(const RadArgs* a, RadStream stream, bool i8, bool iq
     const long long NV   = r4d_geti_or(a, "n_vocab", 0);
     const long long R    = r4d_geti_or(a, "R", 0);
     const long long voff = r4d_geti_or(a, "vocab_off", 0);
-    if (K < 1 || NV < 1 || R < 1) return R4D_NO(RAD_E_SHAPE);
-    if (R > 32) return R4D_NO(RAD_E_SHAPE);
+    if (K < 1 || NV < 1 || R < 1 || R > 32) return R4D_NO(RAD_E_SHAPE);
     const long long M = (x->rank >= 1) ? x->shape[0] : r4d_geti_or(a, "M", 0);
-    if (M < 1) return R4D_NO(RAD_E_SHAPE);
-    if (r4d_numel(x) < M * K || r4d_numel(in) < M * R) return R4D_NO(RAD_E_SHAPE);
-    if (r4d_numel(idx) < M * R || r4d_numel(val) < M * R) return R4D_NO(RAD_E_SHAPE);
-    if (pr && r4d_numel(pr) < M * R * 2) return R4D_NO(RAD_E_SHAPE);
-    if (K % 128) return R4D_NO(RAD_E_SHAPE);   /* the scale block; lm_row_bytes assumes it */
+    if (M < 1 || M > INT32_MAX || (K % 128) != 0) return R4D_NO(RAD_E_SHAPE);
+
+    long long need_x = 0, need_r = 0, need_pr = 0;
+    if (__builtin_mul_overflow(M, K, &need_x) || __builtin_mul_overflow(M, R, &need_r) ||
+        __builtin_mul_overflow(need_r, 2LL, &need_pr))
+        return R4D_NO(RAD_E_SHAPE);
+
+    long long nx = 0, nw = 0, nin = 0, nidx = 0, nval = 0, npr = 0;
+    if (!r4d_numel_checked(x, &nx) || !r4d_numel_checked(w, &nw) ||
+        !r4d_numel_checked(in, &nin) || !r4d_numel_checked(idx, &nidx) ||
+        !r4d_numel_checked(val, &nval))
+        return R4D_NO(RAD_E_SHAPE);
+    if (nx < need_x || nin < need_r || nidx < need_r || nval < need_r) return R4D_NO(RAD_E_SHAPE);
+    if (pr && (!r4d_numel_checked(pr, &npr) || npr < need_pr)) return R4D_NO(RAD_E_SHAPE);
 
     return logit_rerank_emit(r4d_addr(x), r4d_addr(in), r4d_addr(w), r4d_addr(idx), r4d_addr(val),
                              pr ? r4d_addr(pr) : 0, (int)M, (int)R, (long)K, (long)voff, (long)NV,

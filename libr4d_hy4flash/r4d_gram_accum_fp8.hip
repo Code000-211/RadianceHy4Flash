@@ -237,7 +237,7 @@ int gram_accum_codes(bool i8, long q, long s, long h, int M, int K, int grp, int
     if (K % 4) return -3;                       // a staging slot is one dword of four codes
     if (grp <= 0 || (grp % kTile)) return -5;   // a tile must lie inside one scale group
     if (!q_ld) q_ld = K;
-    if (q_ld % 4) return -6;                    // ...and each row's dwords must stay aligned
+    if ((q_ld % 4) || (q & 3) || (s & 3) || (h & 3)) return -6;  // ...and aligned pointers/rows
     if (!s_ld) s_ld = (K + grp - 1) / grp;
     if (!h_ld) h_ld = K;
     const uint32_t nt = (uint32_t)((K + kTile - 1) / kTile);
@@ -274,7 +274,7 @@ extern "C" int r4d_gram_accum_bf16(long a, long h, int M, int K, int a_ld, int h
     if (M <= 0 || K <= 0) return -2;
     if (K % 4) return -3;                       // a staging slot is four elements of one row
     if (!a_ld) a_ld = K;
-    if (a_ld % 4 || (a % 8)) return -6;         // ...loaded as two aligned dwords
+    if (a_ld % 4 || (a % 8) || (h & 3)) return -6;  // ...loaded as two aligned dwords
     if (!h_ld) h_ld = K;
     const uint32_t nt = (uint32_t)((K + kWT - 1) / kWT);
     hipLaunchKernelGGL(gram_accum_bf16_wmma, dim3(nt, nt), dim3(kThreads), 0, (hipStream_t)stream,
@@ -299,18 +299,28 @@ extern "C" int r4d_rad_gram_accum(const RadArgs* a, RadStream s) {
      * are rank 2 by definition. */
     if (q->rank < 2 || sc->rank != 2 || h->rank != 2) return R4D_NO(RAD_E_SHAPE);
     const long long M = q->shape[0];
-    if (M < 1 || r4d_numel(q) % M) return R4D_NO(RAD_E_SHAPE);
-    const long long K = r4d_numel(q) / M;
+    const long long q_nel = r4d_numel(q);
+    if (M < 1 || q_nel < 1 || q_nel % M) return R4D_NO(RAD_E_SHAPE);
+    const long long K = q_nel / M;
     const long long grp = r4d_geti_or(a, "group", R4D_FP8_BLOCK);
-    const long long nkb = (K + grp - 1) / grp;
+    if (grp <= 0) return R4D_NO(RAD_E_SHAPE);
+    const long long nkb = 1 + (K - 1) / grp;
     if (sc->shape[0] != M || sc->shape[1] != nkb) return R4D_NO(RAD_E_SHAPE);
     if (h->shape[0] != K || h->shape[1] != K) return R4D_NO(RAD_E_SHAPE);
     const long long qp = r4d_row_pitch(q), sp = r4d_row_pitch(sc), hp = r4d_row_pitch(h);
     if (qp < 0 || sp < 0 || hp < 0) return R4D_NO(RAD_E_STRIDE);
+    const long long upper_ll = r4d_geti_or(a, "upper", 0);
+    if (!r4d_i32_ok(M) || !r4d_i32_ok(K) || !r4d_i32_ok(grp) || !r4d_i32_ok(qp) ||
+        !r4d_i32_ok(sp) || !r4d_i32_ok(hp) || !r4d_i32_ok(upper_ll))
+        return R4D_NO(RAD_E_SHAPE);
     const int e = gram_accum_codes(q->dtype == RAD_I8, r4d_addr(q), r4d_addr(sc), r4d_addr(h),
                                    (int)M, (int)K, (int)grp, (int)qp, (int)sp, (int)hp,
-                                   (int)r4d_geti_or(a, "upper", 0), (long)(uintptr_t)s);
-    return e == 0 ? RAD_OK : RAD_E_SHAPE;
+                                   (int)upper_ll, (long)(uintptr_t)s);
+    if (e == 0) return RAD_OK;
+    if (e == -1) return R4D_NO(RAD_E_INVAL);
+    if (e == -4) return R4D_NO(RAD_E_DEVICE);
+    if (e == -6) return R4D_NO(RAD_E_ALIGN);
+    return R4D_NO(RAD_E_SHAPE);
 }
 
 extern "C" int r4d_rad_gram_accum_bf16(const RadArgs* a, RadStream s) {
@@ -322,12 +332,21 @@ extern "C" int r4d_rad_gram_accum_bf16(const RadArgs* a, RadStream s) {
     if (x->dtype != RAD_BF16 || h->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
     if (x->rank < 2 || h->rank != 2) return R4D_NO(RAD_E_SHAPE);
     const long long M = x->shape[0];
-    if (M < 1 || r4d_numel(x) % M) return R4D_NO(RAD_E_SHAPE);
-    const long long K = r4d_numel(x) / M;
+    const long long x_nel = r4d_numel(x);
+    if (M < 1 || x_nel < 1 || x_nel % M) return R4D_NO(RAD_E_SHAPE);
+    const long long K = x_nel / M;
     if (h->shape[0] != K || h->shape[1] != K) return R4D_NO(RAD_E_SHAPE);
     const long long xp = r4d_row_pitch(x), hp = r4d_row_pitch(h);
     if (xp < 0 || hp < 0) return R4D_NO(RAD_E_STRIDE);
+    const long long upper_ll = r4d_geti_or(a, "upper", 0);
+    if (!r4d_i32_ok(M) || !r4d_i32_ok(K) || !r4d_i32_ok(xp) || !r4d_i32_ok(hp) ||
+        !r4d_i32_ok(upper_ll))
+        return R4D_NO(RAD_E_SHAPE);
     const int e = r4d_gram_accum_bf16(r4d_addr(x), r4d_addr(h), (int)M, (int)K, (int)xp, (int)hp,
-                                      (int)r4d_geti_or(a, "upper", 0), (long)(uintptr_t)s);
-    return e == 0 ? RAD_OK : R4D_NO(RAD_E_SHAPE);
+                                      (int)upper_ll, (long)(uintptr_t)s);
+    if (e == 0) return RAD_OK;
+    if (e == -1) return R4D_NO(RAD_E_INVAL);
+    if (e == -4) return R4D_NO(RAD_E_DEVICE);
+    if (e == -6) return R4D_NO(RAD_E_ALIGN);
+    return R4D_NO(RAD_E_SHAPE);
 }

@@ -68,12 +68,13 @@ set(R4D_UNITS
   "r4d_ar_twoshot_Nrank_exact|"
   "r4d_ar_twoshot_Nrank_ti8|"
   "r4d_ar_ln_had_quant_i8|"
-  # Model primitives, prefetch, sampler
+  # Model primitives, prefetch, sampler, LoRA
   "r4d_model_bf16|"
   "r4d_prefetch|"
   "r4d_sample_chain_f32|"
   "r4d_sample_stages_f32|"
   "r4d_sample_ngram_f32|"
+  "r4d_lora_bf16|"
   # Vision tower & Control Vectors
   "r4d_attn_dense_bf16|"
   "r4d_attn_vit_h72_bf16|"
@@ -113,6 +114,7 @@ rad_add_plugin(libr4d_hy4flash kernels
   HIP_SOURCES ${R4D_SRC}
   GPU_TARGETS ${R4D_GPU_TARGETS}
   INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(libr4d_hy4flash PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>)
 
 add_executable(r4d_hy4flash_selftest ${CMAKE_CURRENT_SOURCE_DIR}/r4d_selftest.cpp)
 target_link_libraries(r4d_hy4flash_selftest PRIVATE radiance::abi ${CMAKE_DL_LIBS} ${RAD_HIP_RUNTIME})

@@ -53,6 +53,7 @@ struct ControlVector {
     int64_t n_dirs = 0;               /* direction tensors the file carried (one per layer) */
     int64_t rank = 1;                 /* direction rows per layer */
     int64_t per_stream = 0;           /* 1: each group holds one direction per hc stream */
+    int64_t hc_streams = 4;           /* hyper-connection streams per group (default 4 for Hy4Flash) */
     int64_t mode = RAD_CVEC_MODE_PROJECT; /* PROJECT (0), ADD (1), or CAST (2) */
     int     first = -1, last = -1;    /* inclusive layer range */
     float   user_scale = 1.0f;
@@ -83,7 +84,8 @@ struct ControlVector {
  * JSON or names an unknown mode is refused. Without it, every layer the file carries steers in
  * `project` mode at scale 1. */
 int control_vector_load(const std::string& path, const std::string& arch, int64_t n_embd,
-                        int64_t n_model_layers, ControlVector* out, std::string* err);
+                        int64_t n_model_layers, ControlVector* out, std::string* err,
+                        int64_t hc_streams = 4);
 
 /* Where a vector for `model_path` is looked for:
  * the container's sidecar, then one generic name in the container's directory, then each

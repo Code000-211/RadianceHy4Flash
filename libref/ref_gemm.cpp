@@ -248,14 +248,17 @@ static int gemm_nt_impl(const RadArgs* a, bool bias_operand, const char* nkey, c
     const int64_t K = p_int(a, kkey, B->rank >= 2 ? B->shape[B->rank - 1] : 0);
     const int64_t N = p_int(a, nkey, B->rank >= 2 ? B->shape[B->rank - 2] : 0);
     if (K <= 0 || N <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(Y) / N;
-    if (M <= 0) return RAD_E_SHAPE;
+    int64_t y_nel = 0, mk = 0, nk = 0, mn = 0;
+    if (!numel_ok(Y, &y_nel)) return RAD_E_SHAPE;
+    const int64_t M = y_nel / N;
+    if (M <= 0 || !mul2_ok(M, K, &mk) || !mul2_ok(N, K, &nk) || !mul2_ok(M, N, &mn))
+        return RAD_E_SHAPE;
     /* A head of codes and scale, joined (ref_planes.h); its extents are its planes'. */
     const bool joined = is_joined(B);
-    if (numel(A) < M * K || (!joined && numel(B) < N * K)) return RAD_E_SHAPE;
+    if (numel(A) < mk || (!joined && numel(B) < nk)) return RAD_E_SHAPE;
     if (bias && numel(bias) < N) return RAD_E_SHAPE;
 
-    if (res && numel(res) < M * N) return RAD_E_SHAPE;
+    if (res && numel(res) < mn) return RAD_E_SHAPE;
     std::vector<float> res_buf;
     RadTensor res_copy{};
     if (res && spans_overlap(res, Y)) {
@@ -315,9 +318,10 @@ static int gemm_zp(const ZpGrid& zg, const RadTensor* A, const RadTensor* as_,
     const int64_t e1 = pb1 > 0 ? std::min<int64_t>(pb1, N) : N;
     const int64_t e2 = pb2 > 0 ? std::max<int64_t>(e1, std::min<int64_t>(pb2, N)) : N;
     const int64_t parts = e2 < N ? 3 : (e1 < N ? 2 : 1);
+    int64_t acols = 0, mac = 0;
     if (parted && ((e1 % 16) || (e2 % 16))) return RAD_E_SHAPE;
-    const int64_t acols = parts * K;
-    if (numel(A) < M * acols) return RAD_E_SHAPE;
+    if (!mul2_ok(parts, K, &acols) || !mul2_ok(M, acols, &mac) || numel(A) < mac)
+        return RAD_E_SHAPE;
     if (A->rank >= 2 && A->shape[A->rank - 1] != acols) return RAD_E_SHAPE;
     int64_t ars = row_stride(A, acols), acs = laststride(A);
 
@@ -346,18 +350,24 @@ static int gemm_zp(const ZpGrid& zg, const RadTensor* A, const RadTensor* as_,
     const bool i8 = zg.act != ZP_F16;
     if (i8 && A->dtype != RAD_I8) return RAD_E_DTYPE;
     if (!i8 && !float_scale_dt(A->dtype)) return RAD_E_DTYPE;
-    const int64_t mpad = (M + 15) / 16 * 16;
+    int64_t m15 = 0, mpad = 0, gmp = 0, mpg = 0, par_zp = 0;
+    if (!add2_ok(M, 15, &m15) || !mul2_ok(m15 / 16, 16, &mpad)) return RAD_E_SHAPE;
     if (zg.act == ZP_I8_ROW) {
         if (!as_ || numel(as_) < M) return RAD_E_INVAL;
-        if (!asum || numel(asum) < G * mpad) return RAD_E_INVAL;
+        if (!asum || !mul2_ok(G, mpad, &gmp) || numel(asum) < gmp) return RAD_E_INVAL;
     }
-    if (zg.act == ZP_I8_GROUP && (!as_ || numel(as_) < M * parts * G)) return RAD_E_INVAL;
-    const int64_t sa_rs = as_ ? row_stride(as_, zg.act == ZP_I8_GROUP ? parts * G : 1) : 0;
+    if (zg.act == ZP_I8_GROUP && (!as_ || !mul3_ok(M, parts, G, &mpg) || numel(as_) < mpg))
+        return RAD_E_INVAL;
+    const int64_t sa_rs = as_ ? (zg.act == ZP_I8_ROW && as_->rank == 1
+                                     ? as_->stride[0]
+                                     : row_stride(as_, zg.act == ZP_I8_GROUP ? parts * G : 1))
+                              : 0;
     const int64_t sa_cs = as_ ? laststride(as_) : 0;
     const int64_t ys_r = row_stride(Y, N), ys_c = laststride(Y);
     const int64_t asum_s = asum ? laststride(asum) : 0;
 
-    REF_PAR_FOR(N * M * K)
+    if (!mul3_ok(N, M, K, &par_zp)) par_zp = INT64_MAX;
+    REF_PAR_FOR(par_zp)
     for (int64_t n = 0; n < N; ++n) {
         const int64_t part = n < e1 ? 0 : (n < e2 ? 1 : 2);
         const uint8_t* crow = (const uint8_t*)B->data + n * brow;
@@ -421,9 +431,12 @@ static int gemm_ntq_impl(const RadArgs* a, bool bias_operand) {
     const int64_t K = p_int(a, "K", B->rank >= 2 ? B->shape[B->rank - 1] : 0);
     const int64_t N = p_int(a, "N", B->rank >= 2 ? B->shape[B->rank - 2] : 0);
     if (K <= 0 || N <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(Y) / N;
-    if (M <= 0) return RAD_E_SHAPE;
-    if (numel(A) < M * K || numel(B) < N * K) return RAD_E_SHAPE;
+    int64_t y_nel = 0, mk = 0, nk = 0;
+    if (!numel_ok(Y, &y_nel)) return RAD_E_SHAPE;
+    const int64_t M = y_nel / N;
+    if (M <= 0 || !mul2_ok(M, K, &mk) || !mul2_ok(N, K, &nk) ||
+        numel(A) < mk || numel(B) < nk)
+        return RAD_E_SHAPE;
     if (bias && numel(bias) < N) return RAD_E_SHAPE;
 
     /* quant_act_i8's codes arrive in the step order (ref_common.h); read them back into column
@@ -433,7 +446,7 @@ static int gemm_ntq_impl(const RadArgs* a, bool bias_operand) {
     if (A->dtype == RAD_I8 && i8_steps_dtype(p_str(a, "dtype", nullptr))) {
         if (K % 16) return RAD_E_SHAPE;
         if (laststride(A) != 1) return RAD_E_STRIDE;
-        a_cols.resize((size_t)(M * K));
+        a_cols.resize((size_t)mk);
         for (int64_t m = 0; m < M; ++m) {
             const int8_t* row = (const int8_t*)A->data + rowoff(A, m, K);
             for (int64_t c = 0; c < K; ++c) a_cols[(size_t)(m * K + c)] = row[i8_step_pos(c)];
@@ -564,9 +577,13 @@ static int embed_gather(const RadArgs* a, const RadTensor* tok, const RadTensor*
     const int64_t n_embd = p_int(a, "n_embd", wte->rank >= 2 ? wte->shape[wte->rank - 1] : 0);
     const int64_t n_vocab = p_int(a, "n_vocab", wte->rank >= 2 ? wte->shape[wte->rank - 2] : 0);
     const int64_t voff = p_int(a, "vocab_offset", 0);
-    if (n_embd <= 0 || n_vocab <= 0 || voff < 0) return RAD_E_SHAPE;
-    const int64_t M = numel(x) / n_embd;
-    if (M <= 0 || numel(tok) < M || numel(wte) < n_vocab * n_embd) return RAD_E_SHAPE;
+    int64_t x_nel = 0, nve = 0, mne = 0;
+    if (n_embd <= 0 || n_vocab <= 0 || voff < 0 || !numel_ok(x, &x_nel) ||
+        !mul2_ok(n_vocab, n_embd, &nve))
+        return RAD_E_SHAPE;
+    const int64_t M = x_nel / n_embd;
+    if (M <= 0 || !mul2_ok(M, n_embd, &mne) || numel(tok) < M || numel(wte) < nve)
+        return RAD_E_SHAPE;
 
     /* Validated before the loop, since an OpenMP body cannot return. The guard keys on holding the
      * whole vocabulary, not on a zero offset: rank 0 of a vocab-parallel split has offset 0, and

@@ -826,20 +826,29 @@ extern "C" int r4d_rad_mla_kv_split(const RadArgs* a, RadStream s) {
         return R4D_NO(RAD_E_DTYPE);
     const long long H = r4d_geti_or(a, "heads", 0), kd = r4d_geti_or(a, "k_dim", 0),
                     vd = r4d_geti_or(a, "v_dim", 0), rd = r4d_geti_or(a, "rope_dim", 0);
-    if (H < 1 || kd < 1 || vd < 1 || rd < 1) return R4D_NO(RAD_E_SHAPE);
+    long long kd_vd = 0, kd_rd = 0, h_kdvd = 0, h_kdrd = 0, h_vd = 0, kdrdvd = 0;
+    if (H < 1 || kd < 1 || vd < 1 || rd < 1 ||
+        !r4d_add_ok(kd, vd, &kd_vd) || !r4d_add_ok(kd, rd, &kd_rd) ||
+        !r4d_add_ok(kd_vd, rd, &kdrdvd) ||
+        !r4d_mul_ok(H, kd_vd, &h_kdvd) || !r4d_mul_ok(H, kd_rd, &h_kdrd) ||
+        !r4d_mul_ok(H, vd, &h_vd))
+        return R4D_NO(RAD_E_SHAPE);
     long long N = 0, Nr = 0, Nk = 0, Nv = 0;
-    const long long bp = r4d_rows_pitch(kvb, H * (kd + vd), &N), rp = r4d_rows_pitch(kr, rd, &Nr),
-                    kp = r4d_rows_pitch(k, H * (kd + rd), &Nk),
-                    vp = r4d_rows_pitch(v, H * vd, &Nv);
+    const long long bp = r4d_rows_pitch(kvb, h_kdvd, &N), rp = r4d_rows_pitch(kr, rd, &Nr),
+                    kp = r4d_rows_pitch(k, h_kdrd, &Nk),
+                    vp = r4d_rows_pitch(v, h_vd, &Nv);
     if (bp < 0 || rp < 0 || kp < 0 || vp < 0) return R4D_NO(RAD_E_STRIDE);
-    if (N < 1 || Nr != N || Nk != N || Nv != N) return R4D_NO(RAD_E_SHAPE);
+    if (N < 1 || Nr != N || Nk != N || Nv != N ||
+        !r4d_u32_ok(N) || !r4d_u32_ok(H) || !r4d_u32_ok(kd) || !r4d_u32_ok(vd) || !r4d_u32_ok(rd))
+        return R4D_NO(RAD_E_SHAPE);
     const bool vec = kd % 8 == 0 && vd % 8 == 0 && rd % 8 == 0 && bp % 8 == 0 && rp % 8 == 0 &&
                      kp % 8 == 0 && vp % 8 == 0 && r4d_aligned(kvb->data, 16) &&
                      r4d_aligned(kr->data, 16) && r4d_aligned(k->data, 16) &&
                      r4d_aligned(v->data, 16);
-    const long long per = (kd + rd + vd) / (vec ? 8 : 1);
-    const unsigned long long total = (unsigned long long)N * H * per;
-    const unsigned long long blocks = (total + 255) / 256;
+    const long long per = kdrdvd / (vec ? 8 : 1);
+    long long total_ll = 0;
+    if (!r4d_mul3_ok(N, H, per, &total_ll)) return R4D_NO(RAD_E_SHAPE);
+    const unsigned long long blocks = (unsigned long long)(1 + (total_ll - 1) / 256);
     if (blocks > 0x7fffffffull) return R4D_NO(RAD_E_SHAPE);
 #define R4D_KVS(C)                                                                               \
     R4D_EMIT(s, (kv_split_kernel<C>), dim3((uint32_t)blocks), dim3(256), 0,                      \

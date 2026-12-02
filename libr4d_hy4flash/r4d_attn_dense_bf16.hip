@@ -400,6 +400,9 @@ extern "C" int r4d_rad_attn_dense(const RadArgs* a, RadStream s) {
     const RadTensor* cu = r4d_opt(a, DN_CU);
     const RadTensor* o  = r4d_opt(a, DN_OUT);
     if (!q || !k || !v || !cu || !o) return R4D_NO(RAD_E_INVAL);
+    if (q->dtype != RAD_BF16 || k->dtype != RAD_BF16 || v->dtype != RAD_BF16 ||
+        o->dtype != RAD_BF16 || cu->dtype != RAD_I32)
+        return R4D_NO(RAD_E_DTYPE);
     if (!r4d_contig(cu)) return R4D_NO(RAD_E_STRIDE);
     const long long causal = r4d_geti_or(a, "causal", 0);
     if (causal < 0 || causal > 1) return R4D_NO(RAD_E_SHAPE);
@@ -417,7 +420,8 @@ extern "C" int r4d_rad_attn_dense(const RadArgs* a, RadStream s) {
         return R4D_NO(RAD_E_STRIDE);
     if (hk != hv || ho != nh || hk * gqa != nh) return R4D_NO(RAD_E_SHAPE);
     if (tk < total || tv < total || to < total) return R4D_NO(RAD_E_SHAPE);
-    if (cu->rank != 1 || cu->shape[0] < 2) return R4D_NO(RAD_E_SHAPE);
+    if (cu->rank != 1 || cu->shape[0] < 2 || cu->shape[0] - 1 > INT32_MAX)
+        return R4D_NO(RAD_E_SHAPE);
     const int num_seqs = (int)(cu->shape[0] - 1);
 
     /* max_seqlen is a grid-sizing bound (the kernel reads device-side cu_seqlens); defaults to
@@ -431,6 +435,15 @@ extern "C" int r4d_rad_attn_dense(const RadArgs* a, RadStream s) {
     const long long cdiv   = r4d_geti_or(a, "cu_div", 1);
     /* A right side needs a non-causal window to be the right side of (libref refuses it alike). */
     if (wright < 0 || (wright > 0 && (window == 0 || causal))) return R4D_NO(RAD_E_SHAPE);
+    if (msl > INT32_MAX || nh > INT32_MAX || hk > INT32_MAX || head_dim > INT32_MAX ||
+        window < 0 || window > INT32_MAX || block < 0 || block > INT32_MAX ||
+        cdiv <= 0 || cdiv > INT32_MAX || wright > INT32_MAX ||
+        q_ld > INT32_MAX || k_ld > INT32_MAX || v_ld > INT32_MAX || o_ld > INT32_MAX)
+        return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_aligned(q->data, 16) || !r4d_aligned(k->data, 16) ||
+        !r4d_aligned(v->data, 16) || !r4d_aligned(o->data, 16))
+        return R4D_NO(RAD_E_ALIGN);
+    if ((q_ld | k_ld | v_ld | o_ld) & 7) return R4D_NO(RAD_E_STRIDE);
 
     const int e = r4d_attn_dense_bf16(q->data, k->data, v->data, o->data, cu->data, num_seqs,
                                       (int)msl, (int)nh, (int)hk, (int)head_dim, scale,

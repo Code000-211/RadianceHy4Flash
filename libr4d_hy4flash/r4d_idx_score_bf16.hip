@@ -274,41 +274,48 @@ extern "C" int r4d_rad_idx_score(const RadArgs* a, RadStream stream) {
     /* q: [M, heads, n] with heads and n dense, or [M, heads * n]. */
     long long M = 0;
     if (q->rank == 3) {
-        if (q->shape[1] != H || q->shape[2] != n || q->stride[2] != 1 || q->stride[1] != n)
+        if (q->shape[1] != H || q->shape[2] != n || q->stride[2] != 1 || q->stride[1] != n ||
+            q->stride[0] < H * n)
             return R4D_NO(RAD_E_SHAPE);
         M = q->shape[0];
     } else if (q->rank == 2) {
-        if (q->shape[1] != H * n || q->stride[1] != 1) return R4D_NO(RAD_E_SHAPE);
+        if (q->shape[1] != H * n || q->stride[1] != 1 || q->stride[0] < H * n)
+            return R4D_NO(RAD_E_SHAPE);
         M = q->shape[0];
     } else {
         return R4D_NO(RAD_E_SHAPE);
     }
     if (M < 1 || M > (1ll << 30)) return R4D_NO(RAD_E_SHAPE);
-    if (g->rank != 2 || g->shape[0] != M || g->shape[1] < H || g->stride[1] != 1)
+    if (g->rank != 2 || g->shape[0] != M || g->shape[1] < H || g->stride[1] != 1 ||
+        g->stride[0] < g->shape[1])
         return R4D_NO(RAD_E_SHAPE);
     /* The keys: the cache [pages, 1, 4, n/4] (a page `stride[0]` apart) or flat [G, n]. */
     long long pages = 0, key_ld = 0;
     if (k->rank == 4) {
-        if (k->shape[1] != 1 || k->shape[2] * k->shape[3] != n || k->stride[3] != 1 ||
+        if (k->shape[1] != 1 || k->shape[2] < 1 || k->shape[3] < 1 ||
+            k->shape[2] * k->shape[3] != n || k->stride[3] != 1 ||
             k->stride[2] != k->shape[3] || k->stride[0] < n)
             return R4D_NO(RAD_E_SHAPE);
         pages = k->shape[0]; key_ld = k->stride[0];
     } else if (k->rank == 2) {
-        if (k->shape[1] != n || k->stride[1] != 1) return R4D_NO(RAD_E_SHAPE);
+        if (k->shape[1] != n || k->stride[1] != 1 || k->stride[0] < n) return R4D_NO(RAD_E_SHAPE);
         pages = k->shape[0]; key_ld = k->stride[0];
     } else {
         return R4D_NO(RAD_E_SHAPE);
     }
-    if (pages < 1) return R4D_NO(RAD_E_SHAPE);
+    if (pages < 1 || !r4d_i32_ok(pages)) return R4D_NO(RAD_E_SHAPE);
     if (bt->rank != 2 || o->rank != 2 || cu->rank != 1 || cu->shape[0] < 2)
         return R4D_NO(RAD_E_SHAPE);
-    if (bt->stride[1] != 1 || o->stride[1] != 1) return R4D_NO(RAD_E_STRIDE);
+    if (bt->stride[1] != 1 || o->stride[1] != 1 || bt->stride[0] < bt->shape[1] ||
+        o->stride[0] < o->shape[1] || !r4d_contig(cu) || !r4d_contig(nc))
+        return R4D_NO(RAD_E_STRIDE);
     const long long nseq = cu->shape[0] - 1;
-    if (bt->shape[0] < nseq || r4d_numel(nc) < nseq || o->shape[0] != M || o->shape[1] < 1)
+    if (!r4d_i32_ok(nseq) || bt->shape[0] < nseq || bt->shape[1] < 1 || r4d_numel(nc) < nseq ||
+        o->shape[0] != M || o->shape[1] < 1)
         return R4D_NO(RAD_E_SHAPE);
     const long long cols = bt->shape[1] < o->shape[1] ? bt->shape[1] : o->shape[1];
     const long long out_cols = o->shape[1];
-    if (out_cols > (1ll << 20)) return R4D_NO(RAD_E_SHAPE);
+    if (out_cols > (1ll << 20) || !r4d_i32_ok(cols)) return R4D_NO(RAD_E_SHAPE);
     const float wscale = (float)(std::pow((double)H, -0.5) * std::pow((double)n, -0.5));
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     const bool tiled = g_idx_score_form == 2 || (g_idx_score_form == 0 && M >= kTileRows);

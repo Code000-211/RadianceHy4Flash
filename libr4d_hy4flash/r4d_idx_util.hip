@@ -36,12 +36,14 @@ extern "C" int r4d_rad_iota(const RadArgs* a, RadStream s) {
     if (!is_i32(y)) return R4D_NO(RAD_E_DTYPE);
     if (!r4d_contig(y)) return R4D_NO(RAD_E_STRIDE);
     const long long n = r4d_numel(y), period = r4d_geti_or(a, "period", 0);
-    if (n <= 0 || period < 0) return R4D_NO(RAD_E_SHAPE);
+    const long long start = r4d_geti_or(a, "start", 0), step = r4d_geti_or(a, "step", 1);
+    if (n <= 0 || period < 0 || !r4d_i32_ok(n) || !r4d_i32_ok(start) ||
+        !r4d_i32_ok(step) || !r4d_i32_ok(period))
+        return R4D_NO(RAD_E_SHAPE);
     const bool ch = r4d_geti_or(a, "chain", 0) != 0 && n <= 4096;   /* decode heights */
     hipLaunchKernelGGL(ch ? iota_kernel<r4dchain> : iota_kernel<R4dUnchained>, dim3(blocks_for(n)),
                        dim3(kT), 0, (hipStream_t)s, (int*)y->data,
-                       (int)n, (int)r4d_geti_or(a, "start", 0), (int)r4d_geti_or(a, "step", 1),
-                       (int)period);
+                       (int)n, (int)start, (int)step, (int)period);
     return st_of(hipGetLastError());
 }
 
@@ -51,7 +53,8 @@ extern "C" int r4d_rad_sub_i32(const RadArgs* a, RadStream s) {
     if (!is_i32(x) || !is_i32(sc) || !is_i32(y)) return R4D_NO(RAD_E_DTYPE);
     if (!r4d_contig(x) || !r4d_contig(y)) return R4D_NO(RAD_E_STRIDE);
     const long long n = r4d_numel(y);
-    if (n <= 0 || r4d_numel(x) < n || r4d_numel(sc) < 1) return R4D_NO(RAD_E_SHAPE);
+    if (n <= 0 || r4d_numel(x) < n || r4d_numel(sc) < 1 || !r4d_i32_ok(n))
+        return R4D_NO(RAD_E_SHAPE);
     hipLaunchKernelGGL(sub_i32_kernel, dim3(blocks_for(n)), dim3(kT), 0, (hipStream_t)s,
                        (const int*)x->data, (const int*)sc->data, (int*)y->data, (int)n);
     return st_of(hipGetLastError());

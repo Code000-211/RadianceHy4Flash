@@ -201,37 +201,59 @@ void GlobalSuffix::apply_credits() {
 void GlobalSuffix::worker() {
     for (;;) {
         Seq s;
+        bool do_credits = false;
         {
             std::unique_lock lk(qmu_);
             qcv_.wait(lk, [this] { return stopping_ || !queue_.empty() || !credit_q_.empty(); });
             if (queue_.empty() && !credit_q_.empty()) {
-                lk.unlock();
-                std::lock_guard ik(imu_);
-                apply_credits();
-                continue;
+                worker_busy_ = true;
+                do_credits = true;
+            } else if (queue_.empty()) {
+                return;            /* stopping, nothing left */
+            } else {
+                worker_busy_ = true;
+                s = std::move(queue_.front());
+                queue_.pop_front();
             }
-            if (queue_.empty()) return;            /* stopping, nothing left */
-            s = std::move(queue_.front());
-            queue_.pop_front();
         }
-        insert_locked_steps(std::move(s));
+        if (do_credits) {
+            std::lock_guard ik(imu_);
+            apply_credits();
+        } else {
+            insert_locked_steps(std::move(s));
+        }
+        {
+            std::lock_guard lk(qmu_);
+            worker_busy_ = false;
+        }
+        drain_cv_.notify_all();
     }
 }
 
 void GlobalSuffix::drain() {
-    {
-        std::lock_guard ik(imu_);
-        apply_credits();
-    }
     for (;;) {
         Seq s;
+        bool do_credits = false;
         {
-            std::lock_guard lk(qmu_);
-            if (queue_.empty()) return;
-            s = std::move(queue_.front());
-            queue_.pop_front();
+            std::unique_lock lk(qmu_);
+            if (!queue_.empty()) {
+                s = std::move(queue_.front());
+                queue_.pop_front();
+            } else if (worker_busy_) {
+                drain_cv_.wait(lk, [this] { return !worker_busy_ || !queue_.empty(); });
+                continue;
+            } else if (!credit_q_.empty()) {
+                do_credits = true;
+            } else {
+                return;
+            }
         }
-        insert_locked_steps(std::move(s));
+        if (do_credits) {
+            std::lock_guard ik(imu_);
+            apply_credits();
+        } else {
+            insert_locked_steps(std::move(s));
+        }
     }
 }
 

@@ -128,11 +128,32 @@ void*    scratch_raw(size_t bytes);
  *
  * `numel` returns 0 for a null-data tensor; libref's shape checks rely on that to refuse an absent
  * required operand. */
-static inline int64_t numel(const RadTensor* t) {
-    if (!t || !t->data || t->rank == 0) return 0;
+static inline bool mul2_ok(int64_t a, int64_t b, int64_t* out) {
+    return a > 0 && b > 0 && !__builtin_mul_overflow(a, b, out);
+}
+static inline bool mul3_ok(int64_t a, int64_t b, int64_t c, int64_t* out) {
+    int64_t ab = 0;
+    return mul2_ok(a, b, &ab) && c > 0 && !__builtin_mul_overflow(ab, c, out);
+}
+static inline bool mul4_ok(int64_t a, int64_t b, int64_t c, int64_t d, int64_t* out) {
+    int64_t abc = 0;
+    return mul3_ok(a, b, c, &abc) && d > 0 && !__builtin_mul_overflow(abc, d, out);
+}
+static inline bool add2_ok(int64_t a, int64_t b, int64_t* out) {
+    return a >= 0 && b >= 0 && !__builtin_add_overflow(a, b, out);
+}
+static inline bool numel_ok(const RadTensor* t, int64_t* out) {
+    if (!t || !t->data || t->rank == 0 || t->rank > RAD_MAX_RANK) return false;
     int64_t n = 1;
-    for (uint32_t i = 0; i < t->rank; ++i) n *= t->shape[i];
-    return n;
+    for (uint32_t i = 0; i < t->rank; ++i) {
+        if (t->shape[i] <= 0 || __builtin_mul_overflow(n, t->shape[i], &n)) return false;
+    }
+    *out = n;
+    return true;
+}
+static inline int64_t numel(const RadTensor* t) {
+    int64_t n = 0;
+    return numel_ok(t, &n) ? n : 0;
 }
 
 static inline int64_t laststride(const RadTensor* t) { return t->rank ? t->stride[t->rank - 1] : 1; }

@@ -85,7 +85,7 @@ struct Base {
 };
 
 /* This thread is reading the base's rows (build(), below). The base came in as this file's
- * dependency, so a call one of its exports makes to another -- libr4d's rad_kernel_at asks
+ * dependency, so a call one of its exports makes to another -- libr4d_hy4flash's rad_kernel_at asks
  * rad_kernel_count -- may be bound to this file's export of that name. While the rows are being
  * read there is nothing here to answer from, and the base is asking itself: it gets its own
  * answer. */

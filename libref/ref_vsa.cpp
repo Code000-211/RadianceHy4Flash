@@ -76,10 +76,11 @@ int tiles_of(const RadArgs* a, const RadTensor* segs, const RadTensor* geom, int
     g->Wp = ld_int(geom->dtype, geom->data, offlin(geom, RAD_VGEOM_LAT_W)) / patch;
     /* Each extent at most the rows first, so the product cannot overflow. */
     const int64_t vr = g->R - g->v0;
+    int64_t fhw = 0, TT = 0, nt = 0;
     if (g->F <= 0 || g->Hp <= 0 || g->Wp <= 0 || g->F > vr || g->Hp > vr || g->Wp > vr ||
-        g->F * g->Hp * g->Wp != vr)
+        !mul3_ok(g->F, g->Hp, g->Wp, &fhw) || fhw != vr)
         return RAD_E_SHAPE;
-    const int64_t TT = g->tt * g->th * g->tw;
+    if (!mul3_ok(g->tt, g->th, g->tw, &TT)) return RAD_E_SHAPE;
     g->start.clear();
     g->len.clear();
     for (int64_t s = 0; s + 1 < n_seg; ++s)
@@ -87,11 +88,11 @@ int tiles_of(const RadArgs* a, const RadTensor* segs, const RadTensor* geom, int
             g->start.push_back(r);
             g->len.push_back(std::min(TT, e - r));
         }
-    g->nb = (g->Hp + g->th - 1) / g->th;
-    g->nc = (g->Wp + g->tw - 1) / g->tw;
+    g->nb = (g->Hp - 1) / g->th + 1;
+    g->nc = (g->Wp - 1) / g->tw + 1;
     g->P = (int64_t)g->start.size();
-    g->V = (g->F + g->tt - 1) / g->tt * g->nb * g->nc;
-    g->N = g->P + g->V;
+    nt = (g->F - 1) / g->tt + 1;
+    if (!mul3_ok(nt, g->nb, g->nc, &g->V) || !add2_ok(g->P, g->V, &g->N)) return RAD_E_SHAPE;
     const double keep = (1.0 - sparsity) * (double)g->V;
     g->k = std::max<int64_t>(1, std::min<int64_t>((int64_t)std::ceil(keep), g->V));
     return RAD_OK;
@@ -187,10 +188,12 @@ int ref_vsa_select(const RadArgs* a, RadStream) {
     const int64_t hd = p_int(a, "head_dim", 0);
     if (hd <= 0) return RAD_E_SHAPE;
     const int64_t nh = heads_in(q, hd);
-    if (nh <= 0) return RAD_E_SHAPE;
+    int64_t nhhd = 0, q_nel = 0, need = 0, nnhd = 0, nhn = 0;
+    if (nh <= 0 || !mul2_ok(nh, hd, &nhhd) || !numel_ok(q, &q_nel)) return RAD_E_SHAPE;
     Tiles g;
-    RAD_REF_TRY(tiles_of(a, segs, geom, numel(q) / (nh * hd), &g));
-    const int64_t need = g.R * nh * hd;
+    RAD_REF_TRY(tiles_of(a, segs, geom, q_nel / nhhd, &g));
+    if (!mul3_ok(g.R, nh, hd, &need) || !mul3_ok(nh, g.N, hd, &nnhd) || !mul2_ok(nh, g.N, &nhn))
+        return RAD_E_SHAPE;
     if (numel(k) < need || (v && numel(v) < need)) return RAD_E_SHAPE;
     const int64_t kc = sel->rank ? sel->shape[sel->rank - 1] : 0;
     const int64_t scap = tiles_cap(sel, kc, nh);
@@ -203,8 +206,10 @@ int ref_vsa_select(const RadArgs* a, RadStream) {
     const int64_t N = g.N, P = g.P;
 
     /* The pooled means, [n_head][N][head_dim] each. */
-    std::vector<float> qp((size_t)(nh * N * hd)), kp(qp.size()), vp(co ? qp.size() : 0);
-    REF_PAR_FOR(nh * g.R * hd * (co ? 3 : 2))
+    std::vector<float> qp((size_t)nnhd), kp(qp.size()), vp(co ? qp.size() : 0);
+    int64_t par_work = 0;
+    if (!mul2_ok(need, co ? 3 : 2, &par_work)) par_work = INT64_MAX;
+    REF_PAR_FOR(par_work)
     for (int64_t u = 0; u < nh * N; ++u) {
         const int64_t h = u / N, j = u % N;
         float* qs = &qp[(size_t)(u * hd)];
@@ -320,10 +325,13 @@ int ref_attn_vsa(const RadArgs* a, RadStream) {
     const int64_t hd = p_int(a, "head_dim", 0);
     if (hd <= 0) return RAD_E_SHAPE;
     const int64_t nh = heads_in(q, hd);
-    if (nh <= 0) return RAD_E_SHAPE;
+    int64_t nhhd = 0, q_nel = 0, need = 0, need_ks = 0, nhn = 0, hd2 = 0, ws_sz = 0;
+    if (nh <= 0 || !mul2_ok(nh, hd, &nhhd) || !numel_ok(q, &q_nel)) return RAD_E_SHAPE;
     Tiles g;
-    RAD_REF_TRY(tiles_of(a, segs, geom, numel(q) / (nh * hd), &g));
-    const int64_t need = g.R * nh * hd;
+    RAD_REF_TRY(tiles_of(a, segs, geom, q_nel / nhhd, &g));
+    if (!mul3_ok(g.R, nh, hd, &need) || !mul2_ok(g.R, nh, &need_ks) || !mul2_ok(nh, g.N, &nhn) ||
+        !mul2_ok(2, hd, &hd2) || !add2_ok(g.R, hd2, &ws_sz))
+        return RAD_E_SHAPE;
     if (numel(k) < need || numel(v) < need || numel(o) < need || (gt && numel(gt) < need))
         return RAD_E_SHAPE;
     const int64_t kc = sel->rank ? sel->shape[sel->rank - 1] : 0;
@@ -348,9 +356,12 @@ int ref_attn_vsa(const RadArgs* a, RadStream) {
     const Heads G = gt ? heads_of(gt, nh, hd) : Heads{ nullptr, 0, 0, 0 };
     const Heads K8 = i8 ? heads_of(k8, nh, hd) : Heads{ nullptr, 0, 0, 0 };
     const int64_t ks_rs = i8 ? row_stride(ks, nh) : 0;
-    if (i8 && (numel(k8) < need || numel(ks) < g.R * nh)) return RAD_E_SHAPE;
+    if (i8 && (numel(k8) < need || numel(ks) < need_ks)) return RAD_E_SHAPE;
+    if (pv8 && numel(vsc) < nhhd) return RAD_E_SHAPE;
 
-    REF_PAR_REGION(nh * g.R * hd * 64)
+    int64_t par_work = 0;
+    if (!mul2_ok(need, 64, &par_work)) par_work = INT64_MAX;
+    REF_PAR_REGION(par_work)
     {
         float* const ws = ws_get((size_t)(g.R + 2 * hd));
         float* const sc = ws;

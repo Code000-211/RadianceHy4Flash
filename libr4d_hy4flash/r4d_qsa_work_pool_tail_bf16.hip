@@ -88,7 +88,9 @@ __device__ __forceinline__ void qsa_work_pool_tail_body(QSA_FRONT_PARAMS) {
         const int sl = sidx[(size_t)s * sidx_ld];
         if (sl < 0 || sl >= slots) continue;
         const size_t src = (size_t)t * k_ld;
-        const size_t dst = (size_t)sl * s_slot + (size_t)(pos[t] % ring) * s_row;
+        const int p = pos[t];
+        if (p < 0) continue;
+        const size_t dst = (size_t)sl * s_slot + (size_t)(p % ring) * s_row;
         for (int d = c; d < n; d += kThreads) state[dst + d] = k[src + d];
     }
 
@@ -103,8 +105,10 @@ __device__ __forceinline__ void qsa_work_pool_tail_body(QSA_FRONT_PARAMS) {
             page[w] = -1;
             for (int j = 0; j < (IMROPE ? 3 : 1); ++j) bpos[(size_t)w * bstep + j] = 0;
         }
-        for (int i = g0; i < seqs && i < kMaxSeq && i < wend; ++i)
-            nc[i] = cu[i + 1] > cu[i] ? (pos[cu[i + 1] - 1] + 1) / ratio : 0;
+        for (int i = g0; i < seqs && i < kMaxSeq && i < wend; ++i) {
+            const int p = cu[i + 1] > cu[i] ? pos[cu[i + 1] - 1] : -1;
+            nc[i] = p >= 0 ? (p + 1) / ratio : 0;
+        }
 #pragma unroll
         for (int g = 0; g < GPW; ++g) {
             pw[g] = -1;
@@ -121,6 +125,7 @@ __device__ __forceinline__ void qsa_work_pool_tail_body(QSA_FRONT_PARAMS) {
             const int t0 = cu[i], t1 = cu[i + 1];
             if (t1 <= t0) continue;
             const int p0 = pos[t0], p1 = pos[t1 - 1];
+            if (p0 < 0 || p1 < p0) continue;
             const int lo = p0 / ratio;               /* ceil((p0 - ratio + 1) / ratio) */
             const int hi = (p1 + 1) / ratio - 1;     /* floor((p1 - ratio + 1) / ratio) */
             for (int b = lo; b <= hi; ++b) {
@@ -254,8 +259,19 @@ extern "C" int r4d_rad_qsa_work_pool_tail(const RadArgs* a, RadStream stream) {
     if (imrope) {
         const char* s = r4d_gets(a, "sections");
         long t = 0, h = 0, w = 0;
-        if (!s || std::sscanf(s, "%ld %ld %ld", &t, &h, &w) != 3 || t < 0 || h < 0 || w < 0 ||
-            t + h + w != rd / 2)
+        int n_sec = 0;
+        long vals[3] = { 0, 0, 0 };
+        for (const char* p = s; p && *p;) {
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',') ++p;
+            if (!*p) break;
+            char* e = nullptr;
+            const long x = std::strtol(p, &e, 10);
+            if (e == p || x < 0 || n_sec >= 3) return R4D_NO(RAD_E_SHAPE);
+            vals[n_sec++] = x;
+            p = e;
+        }
+        t = vals[0]; h = vals[1]; w = vals[2];
+        if (!s || n_sec != 3 || t < 0 || h < 0 || w < 0 || t + h + w != rd / 2)
             return R4D_NO(RAD_E_SHAPE);
         sec_h = h;
         sec_w = w;
@@ -263,15 +279,33 @@ extern "C" int r4d_rad_qsa_work_pool_tail(const RadArgs* a, RadStream stream) {
     if (k->dtype != RAD_BF16 || tl->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
     if (wv->dtype != RAD_F32 || wg->dtype != RAD_F32 || ap->dtype != RAD_F32 ||
         (gn->dtype != RAD_F32 && gn->dtype != RAD_BF16) || po->dtype != RAD_I32 ||
-        bt->dtype != RAD_I32 || pg->dtype != RAD_I32)
+        cu->dtype != RAD_I32 || sx->dtype != RAD_I32 || bt->dtype != RAD_I32 ||
+        pg->dtype != RAD_I32)
         return R4D_NO(RAD_E_DTYPE);
+    if (cu->rank != 1 || cu->shape[0] < 2 || !r4d_contig(cu) || !r4d_contig(po) ||
+        !r4d_contig(nc))
+        return R4D_NO(RAD_E_SHAPE);
     const long long T    = k->shape[0];
     const long long seqs = r4d_numel(cu) - 1;
     if (seqs < 1 || seqs > kMaxSeq || T < 1 || r4d_numel(po) < T) return R4D_NO(RAD_E_SHAPE);
-    if (k->shape[1] != n || tl->shape[2] < ring || tl->shape[3] != n) return R4D_NO(RAD_E_SHAPE);
-    if (bt->shape[0] < seqs) return R4D_NO(RAD_E_SHAPE);
-    const long long sxp = sx->rank >= 2 ? r4d_row_pitch(sx) : 1;
-    if (sxp < 1 || r4d_dim(sx, 0) < seqs) return R4D_NO(RAD_E_SHAPE);
+    if (k->shape[1] != n || tl->shape[0] < 1 || tl->shape[2] < ring || tl->shape[3] != n)
+        return R4D_NO(RAD_E_SHAPE);
+    long long tl_s0_min = 0;
+    if (tl->stride[2] < n || !r4d_mul_ok(tl->shape[2], tl->stride[2], &tl_s0_min) ||
+        tl->stride[0] < tl_s0_min)
+        return R4D_NO(RAD_E_STRIDE);
+    if (bt->shape[0] < seqs || bt->shape[1] < 1) return R4D_NO(RAD_E_SHAPE);
+    long long sxp = 1;
+    if (sx->rank >= 2) {
+        if (sx->shape[0] < seqs) return R4D_NO(RAD_E_SHAPE);
+        sxp = r4d_row_pitch(sx);
+        if (sxp < sx->shape[1]) return R4D_NO(RAD_E_STRIDE);
+    } else if (sx->rank == 1) {
+        if (sx->shape[0] < seqs) return R4D_NO(RAD_E_SHAPE);
+        if (!r4d_contig(sx)) return R4D_NO(RAD_E_STRIDE);
+    } else {
+        return R4D_NO(RAD_E_SHAPE);
+    }
     /* The work count comes from `page`, as qsa_work's does. */
     const long long W = r4d_numel(pg);
     if (W < 1 || W > (1ll << 30) || pg->rank != 1 || pg->stride[0] != 1) return R4D_NO(RAD_E_SHAPE);
@@ -279,11 +313,11 @@ extern "C" int r4d_rad_qsa_work_pool_tail(const RadArgs* a, RadStream stream) {
     if (W < seqs) return R4D_NO(RAD_E_SHAPE);
     long long bstep = 1;
     if (bp->rank == 2) {
-        if (bp->shape[0] < W || bp->stride[1] != 1 || bp->stride[0] < bp->shape[1] ||
-            (imrope && bp->shape[1] < 3))
+        if (bp->shape[0] < W || bp->shape[1] < 1 || bp->stride[1] != 1 ||
+            bp->stride[0] < bp->shape[1] || (imrope && bp->shape[1] < 3))
             return R4D_NO(RAD_E_SHAPE);
         bstep = bp->stride[0];
-    } else if (imrope || r4d_numel(bp) < W) {
+    } else if (imrope || !r4d_contig(bp) || r4d_numel(bp) < W) {
         return R4D_NO(RAD_E_SHAPE);
     }
     if (bp->dtype != RAD_I32 || nc->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
@@ -301,15 +335,20 @@ extern "C" int r4d_rad_qsa_work_pool_tail(const RadArgs* a, RadStream stream) {
     long long cache_pitch = 0, pages = 0;
     if (ca) {
         if (ca->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
-        if (ca->rank != 4 || ca->shape[0] < 1 || ca->shape[1] != 1 ||
-            ca->shape[2] * ca->shape[3] != n || ca->stride[3] != 1 ||
+        if (ca->rank != 4 || ca->shape[0] < 1 || ca->shape[1] != 1 || ca->shape[2] < 1 ||
+            ca->shape[3] < 1 || ca->shape[2] * ca->shape[3] != n || ca->stride[3] != 1 ||
             ca->stride[2] != ca->shape[3] || ca->stride[0] < n)
             return R4D_NO(RAD_E_SHAPE);
         cache_pitch = ca->stride[0];
         pages = ca->shape[0];
     }
     const long long kp = r4d_row_pitch(k), btp = r4d_row_pitch(bt);
-    if (kp < 0 || btp < 0) return R4D_NO(RAD_E_STRIDE);
+    if (kp < n || btp < bt->shape[1]) return R4D_NO(RAD_E_STRIDE);
+    if (!r4d_i32_ok(T) || !r4d_i32_ok(tl->shape[0]) || !r4d_i32_ok(W) || !r4d_i32_ok(kp) ||
+        !r4d_i32_ok(tl->stride[0]) || !r4d_i32_ok(tl->stride[2]) || !r4d_i32_ok(sxp) ||
+        !r4d_i32_ok(btp) || !r4d_i32_ok(bstep) || (rp && !r4d_i32_ok(rp->shape[1])) ||
+        (ca && !r4d_i32_ok(pages)))
+        return R4D_NO(RAD_E_SHAPE);
 
     const int gain_bf16 = gn->dtype == RAD_BF16;
     const bool wide = W >= kWideMinW;

@@ -287,24 +287,36 @@ static int rms_mod_run(const RadArgs* a, bool quant) {
      * sequences; the map's bound is the issuer's. */
     const RadTensor* cm = rad_arg_in(a, quant ? 9 : 7);
     if ((!layer && !none && std::strcmp(nk, "rms") != 0) || (none && W)) return RAD_E_INVAL;
-    if (n <= 0 || grp <= 0 || n % grp || (gated && (!Yv || !G))) return RAD_E_SHAPE;
+    int64_t n2 = 0, tw = 0, ntw = 0, ntwn = 0, tab_tot = 0, rng = 0;
+    if (n <= 0 || grp <= 0 || n % grp || !mul2_ok(2, n, &n2) || (gated && (!Yv || !G)))
+        return RAD_E_SHAPE;
     const int64_t rows = rows_of(quant ? Q : Z, n), n_seq = numel(cu) - 1, ngrp = n / grp;
     if (cm && (cm->dtype != RAD_I32 || numel(cm) < n_seq)) return RAD_E_SHAPE;
+    const int64_t s_rows = rows_of(S, n2), g_rows = gated ? rows_of(G, n) : 0;
     if (rows <= 0 || n_seq <= 0 || rows_of(X, n) < rows || (W && numel(W) < n) ||
-        (!cm && numel(S) < n_seq * 2 * n))
+        s_rows < (cm ? 1 : n_seq))
         return RAD_E_SHAPE;
-    if (gated && (rows_of(Yv, n) < rows || (!cm && numel(G) < n_seq * n))) return RAD_E_SHAPE;
-    if (quant && (numel(SC) < rows * ngrp || (Z && rows_of(Z, n) < rows))) return RAD_E_SHAPE;
+    if (gated && (rows_of(Yv, n) < rows || g_rows < (cm ? 1 : n_seq))) return RAD_E_SHAPE;
+    if (quant && (!mul2_ok(rows, ngrp, &rng) || numel(SC) < rng || (Z && rows_of(Z, n) < rows)))
+        return RAD_E_SHAPE;
+    if (!mul2_ok(gated ? 3 : 2, n, &tw) || !mul2_ok(n_seq, tw, &ntw) ||
+        !add2_ok(ntw, n, &ntwn) || !add2_ok(ntwn, 32, &tab_tot))
+        return RAD_E_SHAPE;
+    if (cm) {
+        for (int64_t e = 0; e < n_seq; ++e) {
+            const int64_t col = ldi(cm, offlin(cm, e));
+            if (col < 0 || col >= s_rows || (gated && col >= g_rows)) return RAD_E_SHAPE;
+        }
+    }
     const uint32_t dt = quant ? (uint32_t)RAD_BF16 : Z->dtype;
     /* The tables from one scratch_raw call, [gain | shift | gate] a sequence and the weight row:
      * a second call may reallocate the first. */
-    const int64_t tw = gated ? 3 * n : 2 * n;
-    float* tabs = (float*)scratch_raw((size_t)(n_seq * tw + n + 32) * sizeof(float));
+    float* tabs = (float*)scratch_raw((size_t)tab_tot * sizeof(float));
     {
         const int64_t s_rs = row_stride(S, 2 * n), s_cs = laststride(S);
         const int64_t g_rs = gated ? row_stride(G, n) : 0, g_cs = gated ? laststride(G) : 0;
         for (int64_t e = 0; e < n_seq; ++e) {
-            const int64_t col = cm ? (int64_t)ldt(cm, e) : e;  /* the sequence's table row */
+            const int64_t col = cm ? ldi(cm, offlin(cm, e)) : e;  /* the sequence's table row */
             for (int64_t i = 0; i < n; ++i) {
                 float* row = tabs + e * tw;
                 row[i] = narrow1(dt, 1.0f + ldt(S, col * s_rs + (n + i) * s_cs));
@@ -387,7 +399,9 @@ AVX_KERNEL(timestep_embed) {
     if (grid > 0) {
         const RadTensor* tab = rad_arg_in(a, 2);
         if (!tab) return RAD_E_INVAL;
-        if (tab->dtype != (uint32_t)RAD_F32 || numel(tab) < grid * n) return RAD_E_SHAPE;
+        int64_t gn = 0;
+        if (tab->dtype != (uint32_t)RAD_F32 || !mul2_ok(grid, n, &gn) || numel(tab) < gn)
+            return RAD_E_SHAPE;
         float* buf = scratch_f32((size_t)n + 16);
         for (int64_t m = 0; m < rows; ++m) {
             const float tv = std::fmax(ldt(T, offlin(T, m)), clamp);
@@ -513,13 +527,18 @@ AVX_KERNEL(randn_lanes) {
     const int64_t n = p_int(a, "n", 0), stride = p_int(a, "stride", 0);
     if (n <= 0 || stride <= 0) return RAD_E_SHAPE;
     const int64_t n_seq = numel(cu) - 1, dst_rows = rows_of(dst, n);
-    if (n_seq <= 0 || numel(fl) < n_seq || numel(lane) < n_seq || numel(seed) < 2 * n_seq)
+    int64_t n2 = 0;
+    if (n_seq <= 0 || !mul2_ok(2, n_seq, &n2) || numel(fl) < n_seq || numel(lane) < n_seq ||
+        numel(seed) < n2)
         return RAD_E_SHAPE;
     if (cu_at(cu, n_seq) <= cu_at(cu, 0)) return RAD_E_SHAPE;
     for (int64_t e = 0; e < n_seq; ++e) {
         if (!(ldi(fl, offlin(fl, e)) & kFirst)) continue;
         const int64_t L = ldi(lane, offlin(lane, e)), len = cu_at(cu, e + 1) - cu_at(cu, e);
-        if (L < 0 || len > stride || (L + 1) * stride > dst_rows) return RAD_E_SHAPE;
+        int64_t lp1 = 0, ls = 0;
+        if (L < 0 || len > stride || !add2_ok(L, 1, &lp1) || !mul2_ok(lp1, stride, &ls) ||
+            ls > dst_rows)
+            return RAD_E_SHAPE;
     }
     for (int64_t e = 0; e < n_seq; ++e) {
         if (!(ldi(fl, offlin(fl, e)) & kFirst)) continue;
@@ -555,20 +574,31 @@ AVX_KERNEL(flow_euler) {
     const int64_t n = p_int(a, "n", 0), stride = p_int(a, "stride", 0);
     if (n <= 0 || stride <= 0) return RAD_E_SHAPE;
     const int64_t n_seq = numel(cu) - 1, st_rows = rows_of(st, n), v_rows = rows_of(V, n);
-    if (n_seq <= 0 || cu_at(cu, n_seq) <= cu_at(cu, 0)) return RAD_E_SHAPE;
+    if (n_seq <= 0 || st_rows <= 0 || v_rows <= 0 || cu_at(cu, n_seq) <= cu_at(cu, 0))
+        return RAD_E_SHAPE;
+    for (const RadTensor* t : { sg, sgn, cfg, pair, lane, fl })
+        if (numel(t) < n_seq) return RAD_E_SHAPE;
+    int64_t n2 = 0;
+    if (!mul2_ok(2, n_seq, &n2) || numel(seed) < n2) return RAD_E_SHAPE;
     for (int64_t e = 0; e < n_seq; ++e) {
         const int64_t pr = ldi(pair, offlin(pair, e));
         if (pr == -2) continue;
         const int64_t L = ldi(lane, offlin(lane, e));
         const int64_t b0 = cu_at(cu, e), len = cu_at(cu, e + 1) - b0;
-        if (L < 0 || len > stride || (L + 1) * stride > st_rows) return RAD_E_SHAPE;
-        if (pr >= n_seq || (pr >= 0 && cu_at(cu, pr + 1) - cu_at(cu, pr) != len))
+        if (L < 0 || L >= st_rows / stride || len < 0 || len > stride) return RAD_E_SHAPE;
+        if (pr < -2 || pr >= n_seq || (pr >= 0 && cu_at(cu, pr + 1) - cu_at(cu, pr) != len))
             return RAD_E_SHAPE;
         if (len > 0 && (b0 < 0 || b0 + len > v_rows)) return RAD_E_SHAPE;
         if (pr >= 0 && len > 0 && (cu_at(cu, pr) < 0 || cu_at(cu, pr) + len > v_rows))
             return RAD_E_SHAPE;
         const int64_t f = ldi(fl, offlin(fl, e));
         if (((f & kInpaint) && (!inp || !mask)) || ((f & kPreview) && !pv)) return RAD_E_INVAL;
+        int64_t ls = 0, lslen = 0;
+        if (len > 0 && ((L > 0 && !mul2_ok(L, stride, &ls)) || !add2_ok(L > 0 ? ls : 0, len, &lslen)))
+            return RAD_E_SHAPE;
+        if ((f & kInpaint) && len > 0 && (rows_of(inp, n) < lslen || numel(mask) < lslen))
+            return RAD_E_SHAPE;
+        if ((f & kPreview) && len > 0 && rows_of(pv, n) < lslen) return RAD_E_SHAPE;
     }
     const uint32_t dt = st->dtype;
     for (int64_t e = 0; e < n_seq; ++e) {
@@ -734,15 +764,18 @@ AVX_KERNEL(kd_input) {
     if (n <= 0 || stride <= 0) return RAD_E_SHAPE;
     const int64_t n_seq = numel(cu) - 1, st_rows = rows_of(st, n), y_rows = rows_of(Y, n);
     if (n_seq <= 0 || cu_at(cu, n_seq) <= cu_at(cu, 0)) return RAD_E_SHAPE;
+    int64_t n2 = 0;
     if (numel(sg) < n_seq || numel(pair) < n_seq || numel(lane) < n_seq || numel(fl) < n_seq ||
-        numel(seed) < 2 * n_seq)
+        !mul2_ok(2, n_seq, &n2) || numel(seed) < n2)
         return RAD_E_SHAPE;
     for (int64_t e = 0; e < n_seq; ++e) {
         const int64_t pr = ldi(pair, offlin(pair, e));
         if (pr == -2) continue;
         const int64_t L = ldi(lane, offlin(lane, e));
         const int64_t b0 = cu_at(cu, e), len = cu_at(cu, e + 1) - b0;
-        if (L < 0 || len > stride || (L + 1) * stride > st_rows || b0 < 0 || b0 + len > y_rows)
+        int64_t lp1 = 0, ls = 0;
+        if (L < 0 || len > stride || !add2_ok(L, 1, &lp1) || !mul2_ok(lp1, stride, &ls) ||
+            ls > st_rows || b0 < 0 || b0 + len > y_rows)
             return RAD_E_SHAPE;
         if (pr >= n_seq || (pr >= 0 && (cu_at(cu, pr + 1) - cu_at(cu, pr) != len ||
                                         cu_at(cu, pr) < 0 || cu_at(cu, pr) + len > y_rows)))
@@ -792,14 +825,18 @@ AVX_KERNEL(kd_step) {
     if (n_seq <= 0 || cu_at(cu, n_seq) <= cu_at(cu, 0)) return RAD_E_SHAPE;
     for (const RadTensor* t : { sg, sgn, sgp, cfg, pair, lane, fl, smp, stp })
         if (numel(t) < n_seq) return RAD_E_SHAPE;
-    if (numel(seed) < 2 * n_seq || rows_of(hs, n) < st_rows || (pv && rows_of(pv, n) < st_rows))
+    int64_t n2 = 0;
+    if (!mul2_ok(2, n_seq, &n2) || numel(seed) < n2 || rows_of(hs, n) < st_rows ||
+        (pv && rows_of(pv, n) < st_rows))
         return RAD_E_SHAPE;
     for (int64_t e = 0; e < n_seq; ++e) {
         const int64_t pr = ldi(pair, offlin(pair, e));
         if (pr == -2) continue;
         const int64_t L = ldi(lane, offlin(lane, e));
         const int64_t b0 = cu_at(cu, e), len = cu_at(cu, e + 1) - b0;
-        if (L < 0 || len > stride || (L + 1) * stride > st_rows || b0 < 0 || b0 + len > o_rows)
+        int64_t lp1 = 0, ls = 0;
+        if (L < 0 || len > stride || !add2_ok(L, 1, &lp1) || !mul2_ok(lp1, stride, &ls) ||
+            ls > st_rows || b0 < 0 || b0 + len > o_rows)
             return RAD_E_SHAPE;
         if (pr >= n_seq || (pr >= 0 && (cu_at(cu, pr + 1) - cu_at(cu, pr) != len ||
                                         cu_at(cu, pr) < 0 || cu_at(cu, pr) + len > o_rows)))
@@ -1002,16 +1039,23 @@ AVX_KERNEL(im2col_nhwc) {
     const bool causal = pad && !std::strcmp(pad, "causal");
     if (cin <= 0 || k <= 0 || stride <= 0 || up <= 0) return RAD_E_SHAPE;
     if (X->rank != 2 || X->shape[1] % cin) return RAD_E_SHAPE;
-    const int64_t Hin = X->shape[0], Win = X->shape[1] / cin, kk = cin * k * k;
-    if (Hin <= 0 || Win <= 0) return RAD_E_SHAPE;
-    const int64_t Hv = Hin * up, Wv = Win * up;
+    const int64_t Hin = X->shape[0], Win = X->shape[1] / cin;
+    int64_t kk = 0, Hv = 0, Wv = 0;
+    if (Hin <= 0 || Win <= 0 || !mul3_ok(cin, k, k, &kk) || !mul2_ok(Hin, up, &Hv) ||
+        !mul2_ok(Win, up, &Wv))
+        return RAD_E_SHAPE;
     const int64_t pt = down ? 0 : causal ? k - 1 : k / 2, pb = down ? 1 : causal ? 0 : k / 2;
     const int64_t pl = down ? 0 : k / 2, pr = down ? 1 : k / 2;
-    const int64_t Ho = (Hv + pt + pb - k) / stride + 1, Wo = (Wv + pl + pr - k) / stride + 1;
-    if (Ho <= 0 || Wo <= 0 || rows_of(Y, kk) != Ho * Wo) return RAD_E_SHAPE;
+    int64_t hv_p = 0, wv_p = 0, howo = 0, par_im = 0;
+    if (!add2_ok(Hv, pt + pb, &hv_p) || !add2_ok(Wv, pl + pr, &wv_p) || hv_p < k || wv_p < k)
+        return RAD_E_SHAPE;
+    const int64_t Ho = (hv_p - k) / stride + 1, Wo = (wv_p - k) / stride + 1;
+    if (Ho <= 0 || Wo <= 0 || !mul2_ok(Ho, Wo, &howo) || rows_of(Y, kk) != howo)
+        return RAD_E_SHAPE;
     const int64_t xr = X->stride[0], xs = laststride(X), ys = laststride(Y);
     const bool bits = X->dtype == RAD_BF16 && Y->dtype == RAD_BF16;
-    AVX_PARALLEL_FOR_IF(Ho * Wo * kk >= AVX_PAR_MIN)
+    if (!mul2_ok(howo, kk, &par_im)) par_im = INT64_MAX;
+    AVX_PARALLEL_FOR_IF(par_im >= AVX_PAR_MIN)
     for (int64_t oy = 0; oy < Ho; ++oy)
         for (int64_t ox = 0; ox < Wo; ++ox) {
             const int64_t yb = rowoff(Y, oy * Wo + ox, kk);
@@ -1065,17 +1109,21 @@ AVX_KERNEL(conv2d_nhwc) {
     if (X->rank != 2 || Y->rank != 2 || X->shape[1] % cin || Y->shape[1] % cout) return RAD_E_SHAPE;
     const int64_t Hin = X->shape[0], Win = X->shape[1] / cin;
     const int64_t Ho = Y->shape[0], Wo = Y->shape[1] / cout;
-    if (Hin <= 0 || Win <= 0 || Ho <= 0 || Wo <= 0) return RAD_E_SHAPE;
-    const int64_t Hv = Hin * up, Wv = Win * up;
+    int64_t Hv = 0, Wv = 0, w_need = 0, KK = 0;
+    if (Hin <= 0 || Win <= 0 || Ho <= 0 || Wo <= 0 ||
+        !mul2_ok(Hin, up, &Hv) || !mul2_ok(Win, up, &Wv) || !mul4_ok(cout, cin, k, k, &w_need) ||
+        !mul3_ok(k, k, cin, &KK))
+        return RAD_E_SHAPE;
     /* `causal` pads k - 1 rows above and none below (libref's). */
     const bool causal = pad && !std::strcmp(pad, "causal");
     const int64_t pt = down ? 0 : causal ? k - 1 : k / 2, pb = down ? 1 : causal ? 0 : k / 2;
     const int64_t pl = down ? 0 : k / 2, pr = down ? 1 : k / 2;
-    if ((Hv + pt + pb - k) / stride + 1 != Ho || (Wv + pl + pr - k) / stride + 1 != Wo)
+    int64_t hv_p = 0, wv_p = 0;
+    if (!add2_ok(Hv, pt + pb, &hv_p) || !add2_ok(Wv, pl + pr, &wv_p) ||
+        hv_p < k || wv_p < k || (hv_p - k) / stride + 1 != Ho || (wv_p - k) / stride + 1 != Wo)
         return RAD_E_SHAPE;
-    if (numel(W) < cout * cin * k * k || numel(B) < cout) return RAD_E_SHAPE;
+    if (numel(W) < w_need || numel(B) < cout) return RAD_E_SHAPE;
     const int64_t xr = X->stride[0], yr = Y->stride[0];
-    const int64_t KK = k * k * cin;
     const bool xb = X->dtype == RAD_BF16;
     const uint32_t adt = xb ? (uint32_t)RAD_BF16 : (uint32_t)RAD_F32;
     const size_t ael = xb ? 2 : 4;
@@ -1114,17 +1162,24 @@ AVX_KERNEL(conv2d_nhwc) {
     /* A band's patches: at least 8 Mi elements (thousands of pixels, enough M for the GEMM's
      * tiles to fill the threads) and eight times the weight, so the GEMM's per-call weight pack
      * is amortised, but at most 32 Mi (64 MiB of bf16 the buffer keeps after the call). */
-    int64_t band = Ho;
+    int64_t band = Ho, wokk = 0;
     if (!direct) {
+        if (!mul2_ok(Wo, KK, &wokk)) return RAD_E_SHAPE;
+        int64_t w8 = 0;
+        if (!mul2_ok(8, w_need, &w8)) w8 = INT64_MAX;
         const int64_t want = std::min<int64_t>((int64_t)1 << 25,
-                                               std::max<int64_t>((int64_t)1 << 23, 8 * cout * KK));
-        band = std::max<int64_t>(1, want / std::max<int64_t>(1, Wo * KK));
+                                               std::max<int64_t>((int64_t)1 << 23, w8));
+        band = std::max<int64_t>(1, want / std::max<int64_t>(1, wokk));
     }
     if (!y_dense) band = 1;
     band = std::min(band, Ho);
-    if (!direct) pbuf.resize((size_t)(band * Wo * KK) * ael + 64);
+    int64_t bw_kk = 0, bw_cout = 0;
+    if (!direct && !mul2_ok(band, wokk, &bw_kk)) return RAD_E_SHAPE;
+    if (narrow && (!mul2_ok(band, Wo, &bw_cout) || !mul2_ok(bw_cout, cout, &bw_cout)))
+        return RAD_E_SHAPE;
+    if (!direct) pbuf.resize((size_t)bw_kk * ael + 64);
     if (narrow) {
-        ybuf.resize((size_t)(band * Wo * cout) + 16);
+        ybuf.resize((size_t)bw_cout + 16);
         bbuf.resize((size_t)cout + 16);
         for (int64_t co = 0; co < cout; ++co) bbuf[(size_t)co] = ldt(B, co);
     }
@@ -1142,7 +1197,9 @@ AVX_KERNEL(conv2d_nhwc) {
             at.data = (char*)X->data + (size_t)(oy0 * xr) * ael;
         } else {
             at.data = pp;
-            AVX_PARALLEL_FOR_IF(P * KK >= AVX_PAR_MIN)
+            int64_t p_kk = 0;
+            if (!mul2_ok(P, KK, &p_kk)) p_kk = INT64_MAX;
+            AVX_PARALLEL_FOR_IF(p_kk >= AVX_PAR_MIN)
             for (int64_t p = 0; p < P; ++p) {
                 const int64_t oy = oy0 + p / Wo, ox = p % Wo;
                 char* dst = pp + (size_t)(p * KK) * ael;
@@ -1251,30 +1308,35 @@ AVX_KERNEL(d2s_add) {
     if (cin <= 0 || cout <= 0 || (ft != 1 && ft != 2)) return RAD_E_SHAPE;
     if (X->rank != 2 || Y->rank != 2 || X->shape[1] % cin || Y->shape[1] % cout) return RAD_E_SHAPE;
     const int64_t H = X->shape[0], W = X->shape[1] / cin;
-    if (H <= 0 || W <= 0) return RAD_E_SHAPE;
-    if (Y->shape[0] != 2 * H || Y->shape[1] / cout != 2 * W) return RAD_E_SHAPE;
-    const int64_t F = 4 * ft, off = ft == 2 ? 4 : 0;
-    if ((cout * F) % cin) return RAD_E_SHAPE;
-    const int64_t rep = cout * F / cin;
+    int64_t H2 = 0, W2 = 0, F = 0, cf = 0, cout4 = 0, xnyn = 0, par_d2s = 0;
+    if (H <= 0 || W <= 0 || !mul2_ok(2, H, &H2) || !mul2_ok(2, W, &W2) ||
+        Y->shape[0] != H2 || Y->shape[1] / cout != W2)
+        return RAD_E_SHAPE;
+    if (!mul2_ok(4, ft, &F) || !mul2_ok(cout, F, &cf) || cf % cin) return RAD_E_SHAPE;
+    const int64_t off = ft == 2 ? 4 : 0;
+    const int64_t rep = cf / cin;
     const int64_t xr = X->stride[0], yr = Y->stride[0];
-    int32_t* map = (int32_t*)scratch_raw((size_t)(4 * cout + 16) * sizeof(int32_t));
+    if (!mul2_ok(4, cout, &cout4) || !add2_ok(cout4, 16, &cout4)) return RAD_E_SHAPE;
+    int32_t* map = (int32_t*)scratch_raw((size_t)cout4 * sizeof(int32_t));
     bool ident = true;
     for (int64_t ij = 0; ij < 4; ++ij)
         for (int64_t o = 0; o < cout; ++o) {
             map[ij * cout + o] = (int32_t)((o * F + off + ij) / rep);
             ident = ident && map[ij * cout + o] == o;
         }
-    const int64_t xn = W * cin, yn = 2 * W * cout;
+    const int64_t xn = W * cin, yn = W2 * cout;
+    if (!add2_ok(xn, yn, &xnyn) || !add2_ok(xnyn, 32, &xnyn)) return RAD_E_SHAPE;
+    if (!mul2_ok(H2, yn, &par_d2s)) par_d2s = INT64_MAX;
 
-    AVX_PARALLEL_FOR_IF(2 * H * yn >= AVX_PAR_MIN)
-    for (int64_t oy = 0; oy < 2 * H; ++oy) {
-        float* buf = scratch_f32((size_t)(xn + yn + 32));
+    AVX_PARALLEL_FOR_IF(par_d2s >= AVX_PAR_MIN)
+    for (int64_t oy = 0; oy < H2; ++oy) {
+        float* buf = scratch_f32((size_t)xnyn);
         float *xs = buf, *ys = buf + xn + 16;
         const float* xrow = in_row(X, (oy / 2) * xr, xn, xs);
         const float* yrow = in_row(Y, oy * yr, yn, ys);
         if (yrow != ys) std::memcpy(ys, yrow, (size_t)yn * sizeof(float));
         const int64_t i = oy & 1;
-        for (int64_t ox = 0; ox < 2 * W; ++ox) {
+        for (int64_t ox = 0; ox < W2; ++ox) {
             const float* xp = xrow + (ox / 2) * cin;
             float* yp = ys + ox * cout;
             if (ident) {
@@ -1300,16 +1362,21 @@ AVX_KERNEL(s2d_avg_add) {
     if (cin <= 0 || cout <= 0 || (ft != 1 && ft != 2)) return RAD_E_SHAPE;
     if (X->rank != 2 || Y->rank != 2 || X->shape[1] % cin || Y->shape[1] % cout) return RAD_E_SHAPE;
     const int64_t H = Y->shape[0], W = Y->shape[1] / cout;
-    if (H <= 0 || W <= 0) return RAD_E_SHAPE;
-    if (X->shape[0] != 2 * H || X->shape[1] / cin != 2 * W) return RAD_E_SHAPE;
-    const int64_t F = 4 * ft;
-    if ((cin * F) % cout) return RAD_E_SHAPE;
-    const int64_t gs = cin * F / cout;
+    int64_t H2 = 0, W2 = 0, F = 0, cf = 0, rel_sz = 0, x2 = 0, y2 = 0, buf_sz = 0, par_s2d = 0;
+    if (H <= 0 || W <= 0 || !mul2_ok(2, H, &H2) || !mul2_ok(2, W, &W2) ||
+        X->shape[0] != H2 || X->shape[1] / cin != W2)
+        return RAD_E_SHAPE;
+    if (!mul2_ok(4, ft, &F) || !mul2_ok(cin, F, &cf) || cf % cout) return RAD_E_SHAPE;
+    const int64_t gs = cf / cout;
     const int64_t xr = X->stride[0], yr = Y->stride[0];
-    const int64_t xn = 2 * W * cin, yn = W * cout;
+    const int64_t xn = W2 * cin, yn = W * cout;
+    if (!add2_ok(cf, 16, &rel_sz) || !mul2_ok(2, xn, &x2) || !mul2_ok(2, yn, &y2) ||
+        !add2_ok(x2, y2, &buf_sz) || !add2_ok(buf_sz, 64, &buf_sz))
+        return RAD_E_SHAPE;
+    if (!mul3_ok(H, yn, gs, &par_s2d)) par_s2d = INT64_MAX;
     /* Each output channel's dealt values, as offsets into the two widened input rows (the second
      * row starts at xn); -1 marks a zero-frame value. */
-    int32_t* rel = (int32_t*)scratch_raw((size_t)(cout * gs + 16) * sizeof(int32_t));
+    int32_t* rel = (int32_t*)scratch_raw((size_t)rel_sz * sizeof(int32_t));
     for (int64_t o = 0; o < cout; ++o)
         for (int64_t gg = 0; gg < gs; ++gg) {
             const int64_t g = o * gs + gg;
@@ -1318,9 +1385,9 @@ AVX_KERNEL(s2d_avg_add) {
         }
     const float fgs = (float)gs;
 
-    AVX_PARALLEL_FOR_IF(H * yn * gs >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(par_s2d >= AVX_PAR_MIN)
     for (int64_t oy = 0; oy < H; ++oy) {
-        float* buf = scratch_f32((size_t)(2 * xn + 2 * yn + 64));
+        float* buf = scratch_f32((size_t)buf_sz);
         float *xs = buf, *ys = buf + 2 * xn + 16, *tmp = ys + yn + 16;
         for (int64_t i = 0; i < 2; ++i) {
             const float* row = in_row(X, (2 * oy + i) * xr, xn, xs + i * xn);
@@ -1513,10 +1580,11 @@ AVX_KERNEL(table_add) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const RadTensor *X = &a->t[0], *T = &a->t[1], *Y = &a->t[2];
     const int64_t n = p_int(a, "n", 0), L = p_int(a, "L", 0);
-    if (n <= 0 || L <= 0 || numel(T) < L * n) return RAD_E_SHAPE;
-    const int64_t rows = rows_of(Y, L * n);
-    if (rows <= 0 || rows_of(X, n) < rows) return RAD_E_SHAPE;
-    AVX_PARALLEL_FOR_IF(rows * L * n >= AVX_PAR_MIN)
+    int64_t ln = 0, rln = 0;
+    if (n <= 0 || L <= 0 || !mul2_ok(L, n, &ln) || numel(T) < ln) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(Y, ln);
+    if (rows <= 0 || !mul2_ok(rows, ln, &rln) || rows_of(X, n) < rows) return RAD_E_SHAPE;
+    AVX_PARALLEL_FOR_IF(rln >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         float* buf = scratch_f32((size_t)(3 * n + 64));
         float *xs = buf, *ts = buf + n + 16, *p = ts + n + 16;
@@ -1524,7 +1592,7 @@ AVX_KERNEL(table_add) {
         for (int64_t l = 0; l < L; ++l) {
             const float* tv = in_row(T, l * n * laststride(T), n, ts);
             for (int64_t c = 0; c < n; ++c) p[c] = xv[c] + tv[c];
-            out_row(Y, rowoff(Y, r, L * n) + l * n * laststride(Y), n, p);
+            out_row(Y, rowoff(Y, r, ln) + l * n * laststride(Y), n, p);
         }
     }
     return RAD_OK;
@@ -1538,17 +1606,26 @@ AVX_KERNEL(mix_rows) {
     const int64_t n = p_int(a, "n", 0), k = p_int(a, "k", 0);
     if (n <= 0 || k <= 0 || numel(W) < k) return RAD_E_SHAPE;
     const int64_t rows = rows_of(Y, n);
-    if (rows <= 0 || rows_of(X, n) < rows * k) return RAD_E_SHAPE;
-    std::vector<float> w((size_t)k);
-    for (int64_t i = 0; i < k; ++i) w[(size_t)i] = ldt(W, i * laststride(W));
-    AVX_PARALLEL_FOR_IF(rows * n * k >= AVX_PAR_MIN)
+    int64_t rk = 0, par_mr = 0, n2_64 = 0;
+    if (rows <= 0 || !mul2_ok(rows, k, &rk) || rows_of(X, n) < rk) return RAD_E_SHAPE;
+    if (!mul2_ok(2, n, &n2_64) || !add2_ok(n2_64, 64, &n2_64)) return RAD_E_SHAPE;
+    if (!mul3_ok(rows, n, k, &par_mr)) par_mr = INT64_MAX;
+    const int64_t ws = laststride(W);
+    std::vector<float> w;
+    if (k <= (1LL << 20)) {
+        w.resize((size_t)k);
+        for (int64_t i = 0; i < k; ++i) w[(size_t)i] = ldt(W, i * ws);
+    }
+    const float* wp = w.data();
+    AVX_PARALLEL_FOR_IF(par_mr >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
-        float* buf = scratch_f32((size_t)(2 * n + 64));
+        float* buf = scratch_f32((size_t)n2_64);
         float *xs = buf, *acc = buf + n + 16;
         for (int64_t c = 0; c < n; ++c) acc[c] = 0.0f;
         for (int64_t i = 0; i < k; ++i) {
+            const float wi = wp ? wp[i] : ldt(W, i * ws);
             const float* xv = in_row(X, rowoff(X, r * k + i, n), n, xs);
-            for (int64_t c = 0; c < n; ++c) acc[c] += w[(size_t)i] * xv[c];
+            for (int64_t c = 0; c < n; ++c) acc[c] += wi * xv[c];
         }
         out_row(Y, rowoff(Y, r, n), n, acc);
     }

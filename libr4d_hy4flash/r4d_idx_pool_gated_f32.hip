@@ -145,8 +145,19 @@ static int pool_entry(const RadArgs* a, RadStream stream, bool fp8, bool i8 = fa
     if (imrope) {
         const char* s = r4d_gets(a, "sections");
         long t = 0, h = 0, w = 0;
-        if (!s || std::sscanf(s, "%ld %ld %ld", &t, &h, &w) != 3 || t < 0 || h < 0 || w < 0 ||
-            t + h + w != rd / 2)
+        int n_sec = 0;
+        long vals[3] = { 0, 0, 0 };
+        for (const char* p = s; p && *p;) {
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',') ++p;
+            if (!*p) break;
+            char* e = nullptr;
+            const long x = std::strtol(p, &e, 10);
+            if (e == p || x < 0 || n_sec >= 3) return R4D_NO(RAD_E_SHAPE);
+            vals[n_sec++] = x;
+            p = e;
+        }
+        t = vals[0]; h = vals[1]; w = vals[2];
+        if (!s || n_sec != 3 || t < 0 || h < 0 || w < 0 || t + h + w != rd / 2)
             return R4D_NO(RAD_E_SHAPE);
         sec_h = h; sec_w = w;
     }
@@ -172,7 +183,8 @@ static int pool_entry(const RadArgs* a, RadStream stream, bool fp8, bool i8 = fa
     long long pos_ld = 0;
     if (imrope) {
         /* [W, 3]: a group's three components side by side, qsa_work's `bpos` under M-RoPE. */
-        if (po->rank != 2 || po->shape[1] != 3 || po->shape[0] < W || po->stride[1] != 1)
+        if (po->rank != 2 || po->shape[1] != 3 || po->shape[0] < W || po->stride[1] != 1 ||
+            po->stride[0] < 3)
             return R4D_NO(RAD_E_SHAPE);
         pos_ld = po->stride[0];
     } else if (po->rank != 1 || po->shape[0] < W || po->stride[0] != 1) {
@@ -188,9 +200,9 @@ static int pool_entry(const RadArgs* a, RadStream stream, bool fp8, bool i8 = fa
         cache_pitch = ca->stride[0];
         pages = ca->shape[0];
     } else if (ca) {
-        if (ca->rank != 4 || ca->shape[0] < 1 || ca->shape[1] != 1 ||
-            ca->shape[2] * ca->shape[3] != n || ca->stride[3] != 1 || ca->stride[2] != ca->shape[3] ||
-            ca->stride[0] < n)
+        if (ca->rank != 4 || ca->shape[0] < 1 || ca->shape[1] != 1 || ca->shape[2] < 1 ||
+            ca->shape[3] < 1 || ca->shape[2] * ca->shape[3] != n || ca->stride[3] != 1 ||
+            ca->stride[2] != ca->shape[3] || ca->stride[0] < n)
             return R4D_NO(RAD_E_SHAPE);
         cache_pitch = ca->stride[0];
         pages = ca->shape[0];
@@ -199,18 +211,20 @@ static int pool_entry(const RadArgs* a, RadStream stream, bool fp8, bool i8 = fa
     if (ou) {
         if (ou->rank != 2 || ou->shape[0] != W || ou->shape[1] != n) return R4D_NO(RAD_E_SHAPE);
         op = r4d_row_pitch(ou);
-        if (op < 0) return R4D_NO(RAD_E_STRIDE);
+        if (op < n) return R4D_NO(RAD_E_STRIDE);
     }
     long long q_ld = 0, qs_ld = 0;
     if (q8) {
         if (q8->rank != 2 || q8->shape[0] != W || q8->shape[1] != n || q8->stride[1] != 1 ||
             q8->stride[0] < n || qs->rank != 2 || qs->shape[0] != W || qs->shape[1] != 1 ||
-            qs->stride[0] < 1)
+            qs->stride[1] != 1 || qs->stride[0] < 1)
             return R4D_NO(RAD_E_SHAPE);
         q_ld = q8->stride[0];
         qs_ld = qs->stride[0];
     }
-    if (W > (1ll << 30)) return R4D_NO(RAD_E_SHAPE);
+    if (W > (1ll << 30) || !r4d_i32_ok(kp) || !r4d_i32_ok(op) || !r4d_i32_ok(pages) ||
+        !r4d_i32_ok(pos_ld) || !r4d_i32_ok(rd) || !r4d_i32_ok(sec_h) || !r4d_i32_ok(sec_w))
+        return R4D_NO(RAD_E_SHAPE);
     /* libref's n^-0.5 in f32. */
     const float norm = 1.0f / std::sqrt((float)kN);
 

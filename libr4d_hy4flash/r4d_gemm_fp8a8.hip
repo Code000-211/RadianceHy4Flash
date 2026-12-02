@@ -773,7 +773,7 @@ __device__ __forceinline__ void gemm_i8_kpar_body(R4D_I8KPAR_PARAMS) {
     auto bload = [&](uint32_t j, uint32_t u, i2v (&b)[8]) {
 #pragma unroll
         for (uint32_t ks = 0; ks < 8; ++ks) {
-            const uint2 v = *(const uint2*)(xrow[j] + u * kBlock + ks * kK);
+            const uint2 v = *(const uint2*)(xrow[j] + (size_t)u * kBlock + ks * kK);
             b[ks][0] = (int)v.x;
             b[ks][1] = (int)v.y;
         }
@@ -1170,7 +1170,9 @@ static int gemm_fp8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
      * tile's split, whose bytes the IQR narrow tile is compared with. */
     const bool split_pinned = g_split_waves_force.load(std::memory_order_relaxed) != 0u;
     if (i8 && !split_pinned && M <= 64 && (M <= 48 || N < 8192) &&
-        ((uintptr_t)c & 15u) == 0u) {
+        ((uintptr_t)c & 15u) == 0u && ((uintptr_t)ws & 15u) == 0u &&
+        ((uintptr_t)wq & 15u) == 0u &&
+        ((uintptr_t)a & 7u) == 0u && (a_ld & 7) == 0) {
         const uint32_t ngrp = (uint32_t)(K / grp);
         const uint32_t knt = ((uint32_t)M + 15u) / 16u;
         const dim3 kgrid((uint32_t)N / 16u);
@@ -1199,6 +1201,10 @@ static int gemm_fp8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
         if (emit_rc != RAD_OK || hipGetLastError() != hipSuccess) return -6;
         return 0;
     }
+
+    if (((uintptr_t)a & 15u) != 0u || ((uintptr_t)wq & 15u) != 0u ||
+        (a_ld & 15) != 0 || (w_ld & 15) != 0 || (i8 && ((uintptr_t)ws & 3u) != 0u))
+        return -3;
 
     const uint32_t mw = narrow_mw((uint32_t)N, (uint32_t)M);
     const uint32_t fm = mw * 16u;   // the narrow tile is one M tile a wave
@@ -1388,6 +1394,7 @@ extern "C" int64_t r4d_rad_gemm_i8a8_m16_scratch(const RadArgs* a) {
                     K = r4d_geti_or(a, "K", 0), sn = r4d_geti_or(a, "split_n", 0);
     if (M < 1 || N < 1 || K < 1) return 0;
     if (M > r4d_gemm_fp8a8_nt_m16_max_m()) return 0;
+    if (!r4d_i32_ok(M) || !r4d_i32_ok(N) || !r4d_i32_ok(K) || !r4d_i32_ok(sn)) return 0;
     return (int64_t)m16_scratch((int)M, (int)K, (int)N, (int)sn);
 }
 
@@ -1397,12 +1404,16 @@ extern "C" int r4d_rad_gemm_i8a8_m16(const RadArgs* a, RadStream stream) {
     if (rc != RAD_OK) return rc;
     if (g.M > r4d_gemm_fp8a8_nt_m16_max_m()) return R4D_NO(RAD_E_SHAPE);
     if (g.a->dtype != RAD_I8) return R4D_NO(RAD_E_DTYPE);
+    const long long sn = r4d_geti_or(a, "split_n", 0);
+    if (!r4d_i32_ok(sn) || !r4d_i32_ok(g.M) || !r4d_i32_ok(g.K) || !r4d_i32_ok(g.N) ||
+        !r4d_i32_ok(g.a_ld) || !r4d_i32_ok(g.sa_ld) || !r4d_i32_ok(g.w_ld) || !r4d_i32_ok(g.sw_ld))
+        return R4D_NO(RAD_E_SHAPE);
     const int e = gemm_fp8a8_nt_m16_emit(
         r4d_addr(g.a), r4d_addr(g.ascale), r4d_addr(g.b), r4d_addr(g.bscale), r4d_addr(g.y),
         (int)g.M, (int)g.K, (int)g.N, (int)g.a_ld, (int)g.sa_ld, (int)g.w_ld, (int)g.sw_ld,
         (long)(uintptr_t)a->scratch, (long)a->scratch_bytes, stream,
         g.group == R4D_I8_GROUP_WIDE ? 2 : 1,
-        (int)r4d_geti_or(a, "split_n", 0), r4d_geti_or(a, "chain", 0) != 0);
+        (int)sn, r4d_geti_or(a, "chain", 0) != 0);
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 
@@ -1411,6 +1422,9 @@ extern "C" int r4d_rad_gemm_i8a8_tiled(const RadArgs* a, RadStream s) {
     int rc = fp8_ops(a, &g, 1, FP8_OPS_ROW_SCALE);
     if (rc != RAD_OK) return rc;
     if (g.a->dtype != RAD_I8) return R4D_NO(RAD_E_DTYPE);
+    if (!r4d_i32_ok(g.M) || !r4d_i32_ok(g.K) || !r4d_i32_ok(g.N) ||
+        !r4d_i32_ok(g.a_ld) || !r4d_i32_ok(g.sa_ld) || !r4d_i32_ok(g.w_ld) || !r4d_i32_ok(g.sw_ld))
+        return R4D_NO(RAD_E_SHAPE);
     const int e = g.group == R4D_I8_GROUP_WIDE
         ? gemm_8a8_tiled<true, 0, 256u>(
               r4d_addr(g.a), r4d_addr(g.ascale), r4d_addr(g.b), r4d_addr(g.bscale), r4d_addr(g.y),
@@ -1433,6 +1447,9 @@ extern "C" int r4d_rad_gemm_i8a8_row(const RadArgs* a, RadStream s) {
         g.ascale->dtype != RAD_F32 || g.y->dtype != RAD_BF16)
         return R4D_NO(RAD_E_DTYPE);
     if (r4d_geti_or(a, "w_rb", 0) != 1 || g.group != R4D_FP8_BLOCK) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_i32_ok(g.M) || !r4d_i32_ok(g.K) || !r4d_i32_ok(g.N) ||
+        !r4d_i32_ok(g.a_ld) || !r4d_i32_ok(g.sa_ld) || !r4d_i32_ok(g.w_ld) || !r4d_i32_ok(g.sw_ld))
+        return R4D_NO(RAD_E_SHAPE);
     if (g.K % (int)kBlock || g.N % (int)kPBN) return R4D_NO(RAD_E_SHAPE);
     if (((uintptr_t)g.y->data) & 15u) return R4D_NO(RAD_E_ALIGN);
     const int e = R4D_EMIT(s, (gemm_8a8_prefill_row_kernel<true>),
@@ -1450,6 +1467,9 @@ extern "C" int r4d_rad_gemm_i8a8_rb8_tiled(const RadArgs* a, RadStream s) {
     int rc = fp8_ops(a, &g, 1, FP8_OPS_ROW_SCALE);
     if (rc != RAD_OK) return rc;
     if (g.a->dtype != RAD_I8) return R4D_NO(RAD_E_DTYPE);
+    if (!r4d_i32_ok(g.M) || !r4d_i32_ok(g.K) || !r4d_i32_ok(g.N) ||
+        !r4d_i32_ok(g.a_ld) || !r4d_i32_ok(g.sa_ld) || !r4d_i32_ok(g.w_ld) || !r4d_i32_ok(g.sw_ld))
+        return R4D_NO(RAD_E_SHAPE);
     const int e = r4d_gemm_i8a8_rb8_tiled(
         r4d_addr(g.a), r4d_addr(g.ascale), r4d_addr(g.b), r4d_addr(g.bscale), r4d_addr(g.y),
         (int)g.M, (int)g.K, (int)g.N, (int)g.a_ld, (int)g.sa_ld, (int)g.w_ld, (int)g.sw_ld,
@@ -1462,6 +1482,9 @@ extern "C" int r4d_rad_gemm_i8a8_rb32_tiled(const RadArgs* a, RadStream s) {
     int rc = fp8_ops(a, &g, 1, FP8_OPS_ROW_SCALE);
     if (rc != RAD_OK) return rc;
     if (g.a->dtype != RAD_I8) return R4D_NO(RAD_E_DTYPE);
+    if (!r4d_i32_ok(g.M) || !r4d_i32_ok(g.K) || !r4d_i32_ok(g.N) ||
+        !r4d_i32_ok(g.a_ld) || !r4d_i32_ok(g.sa_ld) || !r4d_i32_ok(g.w_ld) || !r4d_i32_ok(g.sw_ld))
+        return R4D_NO(RAD_E_SHAPE);
     const int e = r4d_gemm_i8a8_rb32_tiled(
         r4d_addr(g.a), r4d_addr(g.ascale), r4d_addr(g.b), r4d_addr(g.bscale), r4d_addr(g.y),
         (int)g.M, (int)g.K, (int)g.N, (int)g.a_ld, (int)g.sa_ld, (int)g.w_ld, (int)g.sw_ld,

@@ -13,13 +13,17 @@
 #include "text/chatfmt.h"
 #include "text/chatparse.h"
 #include "rad_abi_layout.h"
+#include "rad_encoding.h"
 
 #include "util/json.h"
 
 #include <dlfcn.h>
+#include <elf.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -88,12 +92,12 @@ std::string band_names(const std::vector<Band>& b) {
     return s;
 }
 
-/* The shipped libr4d.so, or "" for the case to leave. A build without HIP makes none, and a
- * HIP build whose GPU targets name no RDNA4 card makes none either (libr4d serves gfx12
+/* The shipped libr4d_hy4flash.so, or "" for the case to leave. A build without HIP makes none, and a
+ * HIP build whose GPU targets name no RDNA4 card makes none either (libr4d_hy4flash serves gfx12
  * only); both skip. A build that did make the library (RAD_TEST_HAS_LIBR4D, from
  * tests/CMakeLists.txt) has it missing only by accident, which strict mode refuses. */
 std::string libr4d() {
-    const std::string so = home() + "/kernels/libr4d.so";
+    const std::string so = home() + "/kernels/libr4d_hy4flash.so";
     if (access(so.c_str(), R_OK) == 0) return so;
 #ifdef RAD_TEST_HAS_LIBR4D
     radtest::artifact_missing(__FILE__, __LINE__, so);
@@ -315,6 +319,7 @@ TEST(every_row_s_op_has_a_schema) {
     CHECK_OK(r.check_complete());
     const auto ops = r.op_names();
     CHECK_EQ(ops.size(), (size_t)10);
+    if (ops.empty()) return;
     CHECK_EQ(ops[0], "t_attn");
 }
 
@@ -544,7 +549,7 @@ TEST(every_constraint_operator_refuses_with_its_own_reason) {
     g = attn_geom(); g.set_s("kv_dtype", "f32");
     CHECK(has(refusal(r, "t_attn", g), "kv_dtype in {bf16 fp8_e4m3}, have f32"));
 
-    /* A constraint on a key the geometry lacks does not hold (libr4d's rule): a row that needs a
+    /* A constraint on a key the geometry lacks does not hold (libr4d_hy4flash's rule): a row that needs a
      * parameter the caller did not state is not a match. */
     Geometry partial;
     partial.set_i("q_len", 8);
@@ -873,22 +878,22 @@ TEST(a_device_fact_constraint_is_matched_against_the_machine) {
 
 /* An engine with no card leaves a GPU library's device rows out, since on the host backend a
  * resolved device row would fail at its first launch. Only the engine sets this
- * (set_no_device_code); a selecting-only registry keeps every row, as the libr4d tests below need.
- * As the first libr4d test, its dlopen registers the library's fat binaries. */
+ * (set_no_device_code); a selecting-only registry keeps every row, as the libr4d_hy4flash tests below need.
+ * As the first libr4d_hy4flash test, its dlopen registers the library's fat binaries. */
 TEST(an_engine_with_no_card_leaves_a_gpu_librarys_device_rows_out) {
     const std::string so = libr4d();
     if (so.empty()) return;
     Registry r;
     r.set_no_device_code(true);
     CHECK(r.load_plugin(so, 0) >= 0);
-    const Plugin* p = r.plugin("libr4d");
+    const Plugin* p = r.plugin("libr4d_hy4flash");
     CHECK(p != nullptr);
     if (!p) return;
     CHECK(p->device_code_absent);
     for (const KernelRow& row : r.rows()) CHECK(row.info->domain != RAD_DOMAIN_DEVICE);
 }
 
-/* The shipped libr4d picks the all-reduce by message size. At 3 and 4 ranks the exact sum is a
+/* The shipped libr4d_hy4flash picks the all-reduce by message size. At 3 and 4 ranks the exact sum is a
  * one-shot for decode-sized messages and a two-shot for prefill chunks, at 8 ranks a one-shot only
  * up to 8192 elements (its seven-fold send loses early); the two-shot rows start one element above
  * the one-shot bound, which is a band edge of the ranged `numel`. Edges are the union over every
@@ -1089,9 +1094,9 @@ TEST(libr4d_resolves_the_vision_attention_without_a_window) {
     for (const Band& x : b) CHECK_EQ(picked(x.dom[RAD_DOMAIN_DEVICE].row), "attn_vit_h72_bf16");
 }
 
-/* GLM-5.3-Flash's MLA at eight heads a rank: the matrix row ranks above the wave row and serves
- * every M up to its bound, a decode step's rows and a prefill chunk alike. At 64 heads the rows
- * row ranks above both. */
+/* Hy4-flash's MLA attention with a window and a sink (`mla_attn_paged_sink` and
+ * `mla_attn_sel_sink`): latent_dim=512, rope_dim=64, heads a multiple of 8 in 8..64,
+ * block_size a power of two <=256. */
 TEST(libr4d_resolves_the_mla_attention_by_rows) {
     const std::string so = libr4d();
     if (so.empty()) return;
@@ -1099,17 +1104,26 @@ TEST(libr4d_resolves_the_mla_attention_by_rows) {
     CHECK(r.load_plugin(so, 0) >= 0);
     Geometry g;
     g.set_i("latent_dim", 512);
-    g.set_i("heads", 8);
-    g.set_i("blocks", 513);
-    g.set_i("block_size", 4);
-    g.set_s("dtype", "bf16");
-    CHECK_EQ(band_names(r.build_bands("mla_attn", "M", 1, 2048, g)), "2048:mla_attn_matrix_bf16 ");
-    CHECK_EQ(band_names(r.build_bands("mla_attn", "M", 1, 48, g)), "48:mla_attn_matrix_bf16 ");
-    // All 64 heads of a row, as GLM's prefill split by rows runs it: the rows row.
-    g.set_i("heads", 64);
-    CHECK_EQ(band_names(r.build_bands("mla_attn", "M", 1, 512, g)), "512:mla_attn_rows_bf16 ");
+    g.set_i("rope_dim", 64);
     g.set_i("heads", 16);
-    CHECK_EQ(band_names(r.build_bands("mla_attn", "M", 1, 512, g)), "512:mla_attn_matrix_bf16 ");
+    g.set_i("block_size", 16);
+    g.set_i("window", 0);
+    g.set_s("dtype", "bf16");
+    CHECK_EQ(band_names(r.build_bands("mla_attn_paged_sink", "M", 1, 2048, g)),
+             "2048:mla_attn_paged_sink_bf16 ");
+    g.set_i("heads", 64);
+    CHECK_EQ(band_names(r.build_bands("mla_attn_paged_sink", "M", 1, 512, g)),
+             "512:mla_attn_paged_sink_bf16 ");
+
+    Geometry sel;
+    sel.set_i("latent_dim", 512);
+    sel.set_i("rope_dim", 64);
+    sel.set_i("heads", 16);
+    sel.set_i("blocks", 513);
+    sel.set_i("block_size", 16);
+    sel.set_s("dtype", "bf16");
+    CHECK_EQ(band_names(r.build_bands("mla_attn_sel_sink", "M", 1, 512, sel)),
+             "512:mla_attn_sel_sink_bf16 ");
 }
 
 /* GLM-5.3-Flash's MLA split by rows at eight ranks (arch/common/rad_block_glm_mla.h), with the
@@ -1174,15 +1188,13 @@ TEST(libr4d_resolves_every_band_of_glm_mla_split_by_rows) {
 }
 
 /* The dense integer gemm_nt_q kernels compile their group in, so their rows take no other: at
- * group 64 each dtype is a miss, at 128 it resolves. At M = 1 every skinny, tiled and prefill row
- * of these dtypes is a candidate. */
+ * group 64 each dtype is a miss, at 128 (`i8a8`, `i8a8h`) and 256 (`i8a8h`, IQ8R) they resolve. */
 TEST(libr4d_resolves_a_dense_integer_gemm_only_at_its_group) {
     const std::string so = libr4d();
     if (so.empty()) return;
     Registry r;
     CHECK(r.load_plugin(so, 0) >= 0);
-    for (const char* dtype : { "w4a16", "w5a16", "w4a16_asym", "w4a8i8_asym", "w5a8i8", "w2a8",
-                               "w8a16", "w4a8", "w4a8_asym", "w8a8" }) {
+    for (const char* dtype : { "i8a8", "i8a8h" }) {
         Geometry g;
         g.set_i("M", 1);
         g.set_i("N", 256);
@@ -1191,8 +1203,15 @@ TEST(libr4d_resolves_a_dense_integer_gemm_only_at_its_group) {
         g.set_i("group", 64);
         CHECK_EQ(picked(r.select("gemm_nt_q", g, RAD_DOMAIN_DEVICE)), "<none>");
         g.set_i("group", 128);
-        CHECK(r.select("gemm_nt_q", g, RAD_DOMAIN_DEVICE) != nullptr);
+        CHECK_EQ(picked(r.select("gemm_nt_q", g, RAD_DOMAIN_DEVICE)), "gemm_i8a8_nt_m16");
     }
+    Geometry g256;
+    g256.set_i("M", 1);
+    g256.set_i("N", 256);
+    g256.set_i("K", 256);
+    g256.set_s("dtype", "i8a8h");
+    g256.set_i("group", 256);
+    CHECK_EQ(picked(r.select("gemm_nt_q", g256, RAD_DOMAIN_DEVICE)), "gemm_iq8r_nt_m16");
 }
 
 /* ================================================================== constraints that are not intervals */
@@ -1434,6 +1453,222 @@ TEST(a_library_that_declines_the_machine_registers_nothing_and_takes_no_place) {
     CHECK_EQ(r2.load_plugin(decline_dir() + "/radtest_decline.so", 0), 1);
     CHECK(r2.plugins().empty());
     CHECK(r2.load_errors().empty());
+}
+
+/* Regression test for G7-1: libr4d_hy4flash.so must register both `moe_gemm_iqr` and
+ * `moe_gemm_iqr_mod4`, resolve `moe_gemm_q` and `moe_gemm_q_mod4` on `enc_trellis(RAD_U4, true)`
+ * (`i8a8h`, `fwht128`, `group=128`) via layout() with RAD_OK, and export zero `r4d_rad_*`
+ * launch/scratch/init symbols orphaned outside kKernels[]. */
+TEST(libr4d_registers_moe_gemm_iqr_and_has_no_orphaned_launch_exports) {
+    const std::string so = libr4d();
+    if (so.empty()) return;
+
+    Registry r;
+    REQUIRE(r.load_plugin(so, 0) >= 0);
+
+    auto make_trellis_u4 = []() {
+        RadEncoding enc;
+        rad_enc_clear(&enc);
+        rad_enc_copy_str(enc.scheme, "trellis");
+        rad_enc_copy_str(enc.transform, "fwht128");
+        rad_enc_add_plane(&enc, "codes", RAD_U4, 1, 1);
+        rad_enc_add_plane(&enc, "scale", RAD_F32, 1, 0);
+        const int t = rad_enc_add_table(&enc, "trellis", RAD_I8, (int64_t)1 << 16, 1);
+        enc.plane[t].block[0] = 128;
+        enc.plane[t].block[1] = 0;
+        rad_enc_add_table(&enc, "trellis.mad", RAD_U32, 2, 1);
+        rad_enc_add_plane(&enc, "scale.col", RAD_F32, 0, 128);
+        return enc;
+    };
+
+    const RadEncoding enc = make_trellis_u4();
+    auto check_iqr_layout = [&](const RadKernelInfo* k, int wop, int sop, int64_t n, int64_t kdim,
+                                bool mod4) {
+        REQUIRE(k != nullptr);
+        REQUIRE(k->layout != nullptr);
+        std::vector<RadParam> lp = {
+            pint("M", 4), pint("N", n), pint("K", kdim),
+            pint("n_expert", 16), pint("top_k", 4), pint("group", 128),
+            pint("a_group", 128), pstr("dtype", "i8a8h"), pint("parts", 1),
+        };
+        if (mod4) {
+            lp.push_back(pint("N_1", n)); lp.push_back(pint("K_1", kdim));
+            lp.push_back(pint("N_2", n)); lp.push_back(pint("K_2", kdim));
+            lp.push_back(pint("N_3", n)); lp.push_back(pint("K_3", kdim));
+        } else {
+            lp.push_back(pint("N_odd", n)); lp.push_back(pint("K_odd", kdim));
+        }
+        auto plane_t = [&](int idx) {
+            RadTensor t;
+            std::memset(&t, 0, sizeof t);
+            t.dtype = enc.plane[idx].dtype;
+            t.rank = 2;
+            rad_enc_plane_dims(&enc.plane[idx], n, kdim, &t.shape[0], &t.shape[1]);
+            rad_tensor_pack(&t);
+            return t;
+        };
+        const int ic = rad_enc_find(&enc, "codes");
+        const int it = rad_enc_find(&enc, "trellis");
+        const int im = rad_enc_find(&enc, "trellis.mad");
+        const int is = rad_enc_find(&enc, "scale");
+        const int isc = rad_enc_find(&enc, "scale.col");
+        const int wsel[3] = { ic, it, im };
+        const RadTensor wt[3] = { plane_t(ic), plane_t(it), plane_t(im) };
+        const int ssel[2] = { is, isc };
+        const RadTensor st[2] = { plane_t(is), plane_t(isc) };
+        RadLayout lw{}, ls{};
+        CHECK_EQ(k->layout(lp.data(), (int)lp.size(), wop, &enc, wsel, wt, 3, &lw), RAD_OK);
+        CHECK_EQ(std::string(lw.tag ? lw.tag : ""), std::string("r4d.iqr.w"));
+        CHECK(lw.bytes > 0);
+        CHECK_EQ(k->layout(lp.data(), (int)lp.size(), sop, &enc, ssel, st, 2, &ls), RAD_OK);
+        CHECK_EQ(std::string(ls.tag ? ls.tag : ""), std::string("r4d.iqr.s"));
+        CHECK(ls.bytes > 0);
+    };
+
+    /* Verify Registry selection resolves moe_gemm_q / moe_gemm_q_mod4 to IQR candidates
+     * whose layout() returns RAD_OK on enc_trellis(RAD_U4, true). */
+    auto select_accepting_iqr = [&](const char* op, bool mod4) {
+        Geometry g;
+        g.set_i("M", 4);
+        g.set_i("N", 512);
+        g.set_i("K", 1280);
+        g.set_i("n_expert", 16);
+        g.set_i("top_k", 4);
+        g.set_i("group", 128);
+        g.set_i("a_group", 128);
+        g.set_s("dtype", "i8a8h");
+        if (mod4) {
+            g.set_i("N_1", 512); g.set_i("K_1", 1280);
+            g.set_i("N_2", 512); g.set_i("K_2", 1280);
+            g.set_i("N_3", 512); g.set_i("K_3", 1280);
+        } else {
+            g.set_i("N_odd", 512); g.set_i("K_odd", 1280);
+        }
+        SelectionTrace tr;
+        (void)r.select(op, g, RAD_DOMAIN_DEVICE, &tr);
+        int accepting = 0;
+        for (const auto& c : tr.candidates) {
+            if (!c.ok) continue;
+            const KernelRow* match = nullptr;
+            for (const KernelRow& row : r.rows()) {
+                if (row.info && row.info->name && c.kernel == row.info->name) {
+                    match = &row;
+                    break;
+                }
+            }
+            if (!match || !match->info->layout) continue;
+            std::vector<RadParam> lp = {
+                pint("M", 4), pint("N", 512), pint("K", 1280),
+                pint("n_expert", 16), pint("top_k", 4), pint("group", 128),
+                pint("a_group", 128), pstr("dtype", "i8a8h"), pint("parts", 1),
+            };
+            const int ic = rad_enc_find(&enc, "codes");
+            const int it = rad_enc_find(&enc, "trellis");
+            const int im = rad_enc_find(&enc, "trellis.mad");
+            const int wsel[3] = { ic, it, im };
+            RadTensor wt[3]{};
+            for (int j = 0; j < 3; ++j) {
+                wt[j].dtype = enc.plane[wsel[j]].dtype;
+                wt[j].rank = 2;
+                rad_enc_plane_dims(&enc.plane[wsel[j]], 512, 1280, &wt[j].shape[0], &wt[j].shape[1]);
+                rad_tensor_pack(&wt[j]);
+            }
+            RadLayout lw{};
+            if (match->info->layout(lp.data(), (int)lp.size(), 2, &enc, wsel, wt, 3, &lw) == RAD_OK)
+                ++accepting;
+        }
+        return accepting;
+    };
+    CHECK_EQ(select_accepting_iqr("moe_gemm_q", false), 1);
+    CHECK_EQ(select_accepting_iqr("moe_gemm_q_mod4", true), 1);
+
+    /* Direct dlopen symbol & catalogue inspection: rad_kernel_count() / rad_kernel_at() and
+     * zero orphaned r4d_rad_* launch/scratch/init symbols in ELF .dynsym. */
+    void* h = dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL);
+    REQUIRE(h != nullptr);
+    auto kcount = reinterpret_cast<int (*)(void)>(dlsym(h, "rad_kernel_count"));
+    auto kat = reinterpret_cast<const RadKernelInfo* (*)(int)>(dlsym(h, "rad_kernel_at"));
+    REQUIRE(kcount != nullptr);
+    REQUIRE(kat != nullptr);
+
+    const int n_kernels = kcount();
+    CHECK(n_kernels > 0);
+    const RadKernelInfo* row_iqr = nullptr;
+    const RadKernelInfo* row_iqr_mod4 = nullptr;
+    std::vector<const void*> registered_ptrs;
+    for (int i = 0; i < n_kernels; ++i) {
+        const RadKernelInfo* k = kat(i);
+        REQUIRE(k != nullptr);
+        if (k->name && std::strcmp(k->name, "moe_gemm_iqr") == 0) row_iqr = k;
+        if (k->name && std::strcmp(k->name, "moe_gemm_iqr_mod4") == 0) row_iqr_mod4 = k;
+        if (k->launch) registered_ptrs.push_back(reinterpret_cast<const void*>(k->launch));
+        if (k->scratch) registered_ptrs.push_back(reinterpret_cast<const void*>(k->scratch));
+        if (k->init) registered_ptrs.push_back(reinterpret_cast<const void*>(k->init));
+        if (k->fini) registered_ptrs.push_back(reinterpret_cast<const void*>(k->fini));
+    }
+    REQUIRE(row_iqr != nullptr);
+    REQUIRE(row_iqr_mod4 != nullptr);
+    CHECK_EQ(std::string(row_iqr->op), std::string("moe_gemm_q"));
+    CHECK_EQ(std::string(row_iqr_mod4->op), std::string("moe_gemm_q_mod4"));
+
+    check_iqr_layout(row_iqr, 2, 3, 512, 1280, false);
+    check_iqr_layout(row_iqr, 6, 7, 256, 1280, false);
+    for (int q = 0; q < 4; ++q) {
+        const int wop = q == 0 ? 2 : 4 + 2 * q;
+        check_iqr_layout(row_iqr_mod4, wop, wop + 1, 512, 1280, true);
+    }
+
+    std::ifstream ifs(so, std::ios::binary | std::ios::ate);
+    REQUIRE(ifs.good());
+    const std::streamsize fsize = ifs.tellg();
+    ifs.seekg(0);
+    std::vector<char> elf((size_t)fsize);
+    REQUIRE(ifs.read(elf.data(), fsize).good());
+    REQUIRE(elf.size() >= sizeof(Elf64_Ehdr));
+    const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(elf.data());
+    REQUIRE(std::memcmp(eh->e_ident, ELFMAG, SELFMAG) == 0);
+    REQUIRE(eh->e_shentsize == sizeof(Elf64_Shdr));
+    REQUIRE(eh->e_shoff + (size_t)eh->e_shnum * sizeof(Elf64_Shdr) <= elf.size());
+    const auto* sh = reinterpret_cast<const Elf64_Shdr*>(elf.data() + eh->e_shoff);
+
+    int checked_exports = 0;
+    int orphaned = 0;
+    for (uint16_t si = 0; si < eh->e_shnum; ++si) {
+        if (sh[si].sh_type != SHT_DYNSYM) continue;
+        REQUIRE(sh[si].sh_link < eh->e_shnum);
+        const Elf64_Shdr& strsh = sh[sh[si].sh_link];
+        REQUIRE(sh[si].sh_offset + sh[si].sh_size <= elf.size());
+        REQUIRE(strsh.sh_offset + strsh.sh_size <= elf.size());
+        const char* strs = elf.data() + strsh.sh_offset;
+        const size_t nsyms = sh[si].sh_size / sizeof(Elf64_Sym);
+        const auto* syms = reinterpret_cast<const Elf64_Sym*>(elf.data() + sh[si].sh_offset);
+        for (size_t j = 0; j < nsyms; ++j) {
+            if (syms[j].st_shndx == SHN_UNDEF || ELF64_ST_BIND(syms[j].st_info) == STB_LOCAL) continue;
+            if (syms[j].st_name >= strsh.sh_size) continue;
+            const char* name = strs + syms[j].st_name;
+            if (std::strncmp(name, "r4d_rad_", 8) != 0) continue;
+            if (std::strncmp(name, "r4d_rad_layout_", 15) == 0 ||
+                std::strncmp(name, "r4d_rad_relayout_", 17) == 0 ||
+                std::strncmp(name, "r4d_rad_unrelayout_", 19) == 0)
+                continue;
+            const size_t nlen = std::strlen(name);
+            if (nlen >= 10 && std::strcmp(name + nlen - 10, "_host_init") == 0) continue;
+            ++checked_exports;
+            void* addr = dlsym(h, name);
+            bool found = false;
+            if (addr) {
+                for (const void* p : registered_ptrs)
+                    if (p == addr) { found = true; break; }
+            }
+            if (!found) {
+                std::fprintf(stderr, "    orphaned r4d_rad_* export: %s\n", name);
+                ++orphaned;
+            }
+        }
+    }
+    CHECK(checked_exports >= 200);
+    CHECK_EQ(orphaned, 0);
+    dlclose(h);
 }
 
 RAD_TEST_MAIN()

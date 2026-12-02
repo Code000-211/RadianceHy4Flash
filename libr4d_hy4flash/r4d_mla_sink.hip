@@ -744,7 +744,9 @@ long sink_rows_cap(bool sel, long window, bool stable) {
 }
 
 void heads_view(RadTensor& t, long heads, long width) {
-    if (heads > 0 && t.rank == 2 && t.shape[1] == heads * width) {
+    long hw = 0;
+    if (heads > 0 && t.rank == 2 && !__builtin_mul_overflow(heads, width, &hw) &&
+        t.shape[1] == hw) {
         t.rank = 3;
         t.shape[1] = heads;
         t.shape[2] = width;
@@ -754,8 +756,10 @@ void heads_view(RadTensor& t, long heads, long width) {
 }
 
 bool row_tensor_ok(const RadTensor& t, long rows, long heads, long width) {
+    long min_s0 = 0;
     return t.rank == 3 && t.shape[0] == rows && t.shape[1] == heads && t.shape[2] == width &&
-           t.stride[2] == 1 && t.stride[1] >= width && t.stride[0] >= heads * t.stride[1];
+           t.stride[2] == 1 && t.stride[1] >= width &&
+           !__builtin_mul_overflow(heads, t.stride[1], &min_s0) && t.stride[0] >= min_s0;
 }
 
 /* Operands, paged: q [M, heads, 512], q_rope [M, heads, 64], kv [pages, 1, bs, >= 576],
@@ -806,16 +810,18 @@ int sink_body(const RadArgs* a, RadStream stream) {
     /* An int8 row exists only at a latent multiple of its block (row_elems says 0 otherwise), and
      * the rotation of the out columns is defined on the same block. */
     if (kv8 && kvw <= 0) return RAD_E_SHAPE;
+    long min_kvs0 = 0, min_bts0 = 0;
     if (r4d_geti_or(a, "latent_dim", 0) != D || r4d_geti_or(a, "rope_dim", 0) != RD ||
         stable < 0 || stable > 1 || (kb != 1 && kb != 2) || heads < 8 || heads > 64 || heads % 8 || bs < 1 || bs > 256 || (bs & (bs - 1)) || window < 0 ||
         window > INT_MAX || !std::isfinite(scale) || scale <= 0 || q.rank != 3 || rows < 1 ||
         rows > 65535 || !row_tensor_ok(q, rows, heads, D) || !row_tensor_ok(qr, rows, heads, RD) ||
         !row_tensor_ok(o, rows, heads, D) || kv.rank != 4 || kv.shape[0] < 1 ||
         kv.shape[0] > INT_MAX || kv.shape[1] != 1 || kv.shape[2] != bs || kv.shape[3] < kvw ||
-        kv.stride[3] != 1 || kv.stride[2] < kvw || kv.stride[0] < bs * kv.stride[2] ||
+        kv.stride[3] != 1 || kv.stride[2] < kvw || kv.stride[1] < 0 ||
+        __builtin_mul_overflow(bs, kv.stride[2], &min_kvs0) || kv.stride[0] < min_kvs0 ||
         bt.rank != 2 || bt.shape[1] < 1 || bt.shape[1] > INT_MAX / bs || bt.stride[1] < 1 ||
-        bt.stride[0] < bt.shape[1] * bt.stride[1] || sk.rank != 1 || sk.shape[0] < heads ||
-        sk.stride[0] < 1)
+        __builtin_mul_overflow(bt.shape[1], bt.stride[1], &min_bts0) || bt.stride[0] < min_bts0 ||
+        sk.rank != 1 || sk.shape[0] < heads || sk.stride[0] < 1)
         return RAD_E_SHAPE;
     if (SEL && (bt.shape[0] < rows || len->rank != 1 || len->shape[0] < rows ||
                 len->stride[0] < 1))
@@ -835,6 +841,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
     float rscale = 1.0f;
     if (const RadTensor* p = r4d_opt(a, nt)) {
         if (p->dtype != RAD_I32) return RAD_E_DTYPE;
+        if (p->rank != 1 && p->rank != 2) return RAD_E_SHAPE;
         if (p->rank == 2 ? p->stride[1] != 1 : p->stride[0] != 1) return RAD_E_STRIDE;
         const char* rl = r4d_gets(a, "rope_mode");
         if (!rl) rl = "gptj";
@@ -843,17 +850,20 @@ int sink_body(const RadArgs* a, RadStream stream) {
         else return RAD_E_UNSUPPORTED;
         int sec[3] = { 0, 0, 0 };
         for (const char* v = r4d_gets(a, "rope_sections"); v && *v;) {
+            while (*v == ' ' || *v == '\t' || *v == '\n' || *v == '\r' || *v == ',') ++v;
+            if (!*v) break;
             char* e = nullptr;
             const long x = std::strtol(v, &e, 10);
-            if (e == v) break;
-            if (x <= 0 || n_sec >= 3) return RAD_E_SHAPE;
+            if (e == v || x <= 0 || n_sec >= 3 || !r4d_i32_ok(x)) return RAD_E_SHAPE;
             sec[n_sec++] = (int)x;
             v = e;
         }
         if (p->rank >= 2) {
             if (rmode != 3 || n_sec != 3 || p->shape[0] < 3 || p->shape[1] < rows)
                 return RAD_E_SHAPE;
-            plane = (int)(p->stride[0] >= p->shape[1] ? p->stride[0] : p->shape[1]);
+            if (p->stride[0] < p->shape[1]) return RAD_E_STRIDE;
+            if (!r4d_i32_ok(p->stride[0])) return R4D_NO(RAD_E_SHAPE);
+            plane = (int)p->stride[0];
         } else if (r4d_numel(p) < rows) {
             return RAD_E_SHAPE;
         }
@@ -877,7 +887,14 @@ int sink_body(const RadArgs* a, RadStream stream) {
      * always the law's count, because its table is the batch's block table, whose pitch can differ
      * between a recorded pass and its replay (a launch sized at a narrower table would drop the
      * keys of a later, longer context). */
-    int splits = SEL ? sink_slots(true, 0, bt.shape[1] * bs) : sink_law(false, window), fused = 0;
+    long long cap_tok = 0;
+    const long long row0_ll = SEL ? 0 : r4d_geti_or(a, "row0", 0);
+    if (!r4d_mul_ok(bt.shape[1], bs, &cap_tok) || !r4d_i32_ok(cap_tok) ||
+        !r4d_i32_ok(rows) || !r4d_i32_ok(heads) || !r4d_i32_ok(kv.shape[0]) ||
+        !r4d_i32_ok(window) || !r4d_i32_ok(row0_ll) ||
+        (su && !r4d_i32_ok(su->shape[0])))
+        return RAD_E_SHAPE;
+    int splits = SEL ? sink_slots(true, 0, cap_tok) : sink_law(false, window), fused = 0;
     if (splits > 1) {
         const int64_t have = a->scratch ? a->scratch_bytes : 0;
         const bool split_fits = have >= rows * heads * splits * PART * 4,
@@ -952,7 +969,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
                       sink_shift(SEL, window),
                       fused,
                       (int)window,
-                      SEL ? 0 : (int)r4d_geti_or(a, "row0", 0),
+                      (int)row0_ll,
                       rpos ? 1 : 0,
                       plane,
                       rmode,
@@ -1016,7 +1033,9 @@ int64_t sink_scratch(const RadArgs* a, bool sel) {
     if (heads < 1 || heads > 64 || rows < 1 || rows > 65535 || window < 0 || stable < 0 ||
         stable > 1)
         return RAD_E_SHAPE;
-    const int slots = sel && blocks > 0 && bs > 0 ? sink_slots(true, 0, blocks * bs)
+    long long bbs = 0;
+    if (sel && blocks > 0 && bs > 0 && !r4d_mul_ok(blocks, bs, &bbs)) return RAD_E_SHAPE;
+    const int slots = sel && blocks > 0 && bs > 0 ? sink_slots(true, 0, bbs)
                                                   : sink_law(sel, window);
     if (slots <= 1) return 0;
     const long cap = std::min(rows, sink_rows_cap(sel, window, stable != 0));

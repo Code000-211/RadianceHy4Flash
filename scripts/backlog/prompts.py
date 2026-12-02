@@ -9,7 +9,7 @@ import os, random, time
 
 SRC = (os.environ.get("RAD_SRC") or
        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-CORPUS_DIRS = ("core", "arch/hyv4flash", "libavx", "libr4d", "core/server", "core/sched")
+CORPUS_DIRS = ("core", "arch/hyv4flash", "libavx", "libr4d_hy4flash", "core/server", "core/sched")
 
 CODE_PROMPTS = [
     "Write a complete Python module implementing an LRU cache class with get/put, TTL expiry per entry, thread safety via a lock, type hints and docstrings, followed by a pytest test suite covering eviction order, expiry and concurrent access.",

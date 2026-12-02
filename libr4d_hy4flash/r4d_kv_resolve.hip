@@ -442,7 +442,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
      * the loads apart from their stores. */
     const int placed = s_placed;
     const int lane = tid & 31;
-    if (bbytes >= 16 && bbytes % 16 == 0) {
+    if (bbytes >= 16 && bbytes % 16 == 0 && (((uintptr_t)host | (uintptr_t)cache) & 15u) == 0) {
         const int vec = bbytes / 16;
         for (int k = tid >> 5; k < placed; k += kThreads / 32) {
             const kv_v16* __restrict__ const src =
@@ -551,10 +551,15 @@ enum { KR_SEL = 0, KR_NSEL = 1, KR_RES = 2, KR_SBLK = 3, KR_SST = 4, KR_CTL = 5,
 /* Fan a byte extent into the shape's trailing elements: one block a row, dense, so the row pitch
  * in bytes and the product of the trailing extents' element bytes both equal `block_bytes`. */
 static int r4d_kv_block_row_bytes(const RadTensor* t, long long* out) {
+    const long long bpe = (long long)rad_dtype_bytes(t->dtype, 1);
+    if (bpe <= 0 || t->rank < 2 || t->stride[0] < 0) return RAD_E_STRIDE;
     long long acc = 1;
-    for (unsigned d = 1; d < t->rank; ++d) acc *= t->shape[d];
-    *out = acc * (long long)rad_dtype_bytes(t->dtype, 1);
-    return t->stride[0] * (long long)rad_dtype_bytes(t->dtype, 1) == *out ? RAD_OK : RAD_E_STRIDE;
+    for (unsigned d = 1; d < t->rank; ++d) {
+        if (t->shape[d] <= 0 || !r4d_mul_ok(acc, t->shape[d], &acc)) return RAD_E_STRIDE;
+    }
+    long long s0b = 0;
+    if (!r4d_mul_ok(acc, bpe, out) || !r4d_mul_ok(t->stride[0], bpe, &s0b)) return RAD_E_STRIDE;
+    return s0b == *out ? RAD_OK : RAD_E_STRIDE;
 }
 
 extern "C" int r4d_rad_kv_resolve(const RadArgs* a, RadStream stream) {
@@ -568,6 +573,12 @@ extern "C" int r4d_rad_kv_resolve(const RadArgs* a, RadStream stream) {
     const RadTensor* ca = r4d_opt(a, KR_CACHE);
     if (!se || !ns || !re || !sb || !st || !ct || !ho || !ca)
         return R4D_NO(RAD_E_INVAL);
+
+    /* The maps and counts are one format: i32, dense. */
+    const RadTensor* state[] = { se, ns, re, sb, st, ct };
+    for (const RadTensor* t : state)
+        if (t->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
+    if (se->rank != 2 || st->rank != 2 || sb->rank != 1) return R4D_NO(RAD_E_SHAPE);
 
     /* `M` is ranged, so the geometry carries the band's ceiling (max_tok), not this launch's rows: the
      * row count is `sel`'s extent, and `M` the ceiling it may not pass. */
@@ -592,18 +603,15 @@ extern "C" int r4d_rad_kv_resolve(const RadArgs* a, RadStream stream) {
     if (band > 0 && M > band) return R4D_NO(RAD_E_SHAPE);
     if (declared_pitch > 0 && pitch != declared_pitch) return R4D_NO(RAD_E_STRIDE);
 
-    /* The maps and counts are one format: i32, dense. */
-    const RadTensor* state[] = { se, ns, re, sb, st, ct };
-    for (const RadTensor* t : state)
-        if (t->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
-    if (se->rank != 2 || st->rank != 2) return R4D_NO(RAD_E_SHAPE);
+    if (se->shape[1] < 1) return R4D_NO(RAD_E_SHAPE);
     if (se->stride[1] != 1) return R4D_NO(RAD_E_STRIDE);
-    if (r4d_numel(ns) < M || ns->stride[0] != 1) return R4D_NO(RAD_E_SHAPE);
-    if (r4d_numel(re) < blocks || re->stride[0] != 1) return R4D_NO(RAD_E_SHAPE);
+    if (r4d_numel(ns) < M || !r4d_contig(ns)) return R4D_NO(RAD_E_SHAPE);
+    if (r4d_numel(re) < blocks || !r4d_contig(re)) return R4D_NO(RAD_E_SHAPE);
     if (sb->stride[0] != 1) return R4D_NO(RAD_E_SHAPE);
-    if (st->shape[0] < slots || st->stride[1] != 1 || st->stride[0] < 2)
+    if (st->shape[0] < slots || st->shape[1] < 2 || st->stride[1] != 1 || st->stride[0] < 2 ||
+        st->stride[0] < st->shape[1] || !r4d_i32_ok(st->stride[0]))
         return R4D_NO(RAD_E_STRIDE);
-    if (r4d_numel(ct) < 16 || ct->stride[0] != 1) return R4D_NO(RAD_E_SHAPE);
+    if (r4d_numel(ct) < 16 || !r4d_contig(ct)) return R4D_NO(RAD_E_SHAPE);
     if (ho->rank < 2 || ca->rank < 2) return R4D_NO(RAD_E_SHAPE);
     if (ho->shape[0] < blocks || ca->shape[0] < slots) return R4D_NO(RAD_E_SHAPE);
 
@@ -616,6 +624,9 @@ extern "C" int r4d_rad_kv_resolve(const RadArgs* a, RadStream stream) {
         return R4D_NO(RAD_E_STRIDE);
     /* The counters are read as u64 in an i32 block. */
     if (((uintptr_t)ct->data & 7u) != 0) return R4D_NO(RAD_E_STRIDE);
+    if (bbytes >= 16 && bbytes % 16 == 0 &&
+        (((uintptr_t)ho->data | (uintptr_t)ca->data) & 15u) != 0)
+        return R4D_NO(RAD_E_ALIGN);
 
     /* The row's scratch: `nlist` ids (the miss list, a power of two when a wide launch sorts there),
      * then `slots` slots. */

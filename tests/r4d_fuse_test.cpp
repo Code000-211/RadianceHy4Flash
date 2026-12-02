@@ -24,6 +24,7 @@
 #include "rad_abi.h"
 #include "r4d_plugin.h"
 
+#include <climits>
 #include <cstring>
 #include <string>
 
@@ -230,6 +231,64 @@ TEST(qsa_work_pool_tail_describes_the_operands_its_kernel_accepts) {
         CHECK_EQ(d[kCache].rank, 4u);
         CHECK_EQ(d[kCache].shape[1], 1);
         CHECK_EQ(d[kCache].shape[2] * d[kCache].shape[3], 128);
+    }
+}
+
+TEST(shape_validators_reject_overflow_and_negative_dims) {
+    RadOpdDesc d{};
+    /* G5-1: grid_embed and grid_embed_cpe side^2 / (side^2 * n) / (npre * n) overflows & negatives */
+    {
+        RadParam p1[] = { P("M", 16), P("n", 72), P("side", -1) };
+        CHECK_EQ(r4d_shape_grid_embed(p1, 3, 0, &d), RAD_E_UNSUPPORTED);
+
+        RadParam p2[] = { P("M", 16), P("n", 72), P("side", 1LL << 32) };
+        CHECK_EQ(r4d_shape_grid_embed(p2, 3, 1, &d), RAD_E_UNSUPPORTED);
+
+        RadParam p3[] = { P("M", 16), P("n", 1LL << 60), P("side", 16) };
+        CHECK_EQ(r4d_shape_grid_embed(p3, 3, 1, &d), RAD_E_UNSUPPORTED);
+
+        RadParam p4[] = { P("M", 16), P("n", 72), P("side", 1LL << 32), P("n_prefix", 4) };
+        CHECK_EQ(r4d_shape_grid_embed_cpe(p4, 4, 1, &d), RAD_E_UNSUPPORTED);
+
+        RadParam p5[] = { P("M", 16), P("n", 1LL << 60), P("side", 8), P("n_prefix", 1LL << 10) };
+        CHECK_EQ(r4d_shape_grid_embed_cpe(p5, 4, 3, &d), RAD_E_UNSUPPORTED);
+    }
+    /* Sibling shape validators: kv_store, sample_chain, all_gather, moe_scatter, qsa_work,
+     * gated_quant_fp8, mla_attn, rope */
+    {
+        RadParam p_kv[] = { P("M", 1LL << 62), P("head_dim", 128), P("n_head_kv", 4),
+                            P("block_size", 16), P("rope_dim", 0), Ps("kv_dtype", "bf16") };
+        CHECK_EQ(r4d_shape_kv_store(p_kv, 6, 2, &d), RAD_E_UNSUPPORTED);
+
+        RadParam p_kvs[] = { P("M", 16), P("head_dim", 1LL << 50), P("n_head_kv", 1LL << 16),
+                             P("block_size", 16), P("rope_dim", 0), Ps("kv_dtype", "bf16") };
+        CHECK_EQ(r4d_shape_kv_store_streamed(p_kvs, 6, 5, &d), RAD_E_UNSUPPORTED);
+
+        RadParam p_sc[] = { P("M", (LLONG_MAX / 2) + 1), P("n_vocab", 32) };
+        CHECK_EQ(r4d_shape_sample_chain(p_sc, 2, 2, &d), RAD_E_UNSUPPORTED);
+
+        RadParam p_ag[] = { P("numel", 1LL << 60), P("world_size", 16), Ps("dtype", "bf16") };
+        CHECK_EQ(r4d_shape_all_gather(p_ag, 3, 1, &d), RAD_E_UNSUPPORTED);
+
+        RadParam p_moe[] = { P("M", 1LL << 60), P("n_expert", 8), P("top_k", 16) };
+        CHECK_EQ(r4d_shape_moe_scatter(p_moe, 3, 1, &d), RAD_E_UNSUPPORTED);
+
+        RadParam p_qw[] = { P("M", 1LL << 60), P("n", 128), P("ratio", 16), P("ring", 16),
+                            P("seqs", 1), P("work", 1), Ps("dtype", "bf16") };
+        CHECK_EQ(r4d_shape_qsa_work(p_qw, 7, 1, &d), RAD_E_UNSUPPORTED);
+
+        RadParam p_gq[] = { P("M", 1), P("n", (LLONG_MAX / 2) + 1), P("group", 128),
+                            Ps("dtype", "bf16") };
+        CHECK_EQ(r4d_shape_gated_quant_fp8(p_gq, 4, 0, &d), RAD_E_UNSUPPORTED);
+
+        RadParam p_ma[] = { P("M", 1LL << 40), P("heads", 8), P("latent_dim", 512),
+                            P("rope_dim", 64), P("blocks", 1LL << 30), P("block_size", 64),
+                            Ps("kv_dtype", "bf16") };
+        CHECK_EQ(r4d_shape_mla_attn_sel_sink(p_ma, 7, 2, &d), RAD_E_UNSUPPORTED);
+
+        RadParam p_rp[] = { P("M", 4), P("head_dim", 1LL << 50), P("n_head", 1LL << 15),
+                            P("n_head_kv", 1LL << 15) };
+        CHECK_EQ(r4d_shape_rope(p_rp, 4, 0, &d), RAD_E_UNSUPPORTED);
     }
 }
 

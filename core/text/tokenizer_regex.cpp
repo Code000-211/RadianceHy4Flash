@@ -292,6 +292,11 @@ private:
                     }
                     c = (c << 6) | (p[i + k] & 0x3F);
                 }
+                if ((len == 3 && c < 0x800) || (len == 4 && c < 0x10000) ||
+                    (c >= 0xD800 && c <= 0xDFFF) || c > kMaxCp) {
+                    err = fmt("the pattern is not UTF-8 (byte %zu)", i);
+                    return false;
+                }
             }
             cp_.push_back(c);
             off_.push_back(i);
@@ -1088,7 +1093,12 @@ int TokRegex::compile(std::string_view pattern, std::unique_ptr<TokRegex>* out, 
     for (size_t k = 0; k < sets.size(); ++k) if (set_used[k]) used.push_back((int)k);
     std::vector<uint32_t> bounds = { 0, kMaxCp + 1 };
     for (int k : used)
-        for (const auto& r : sets[k]) { bounds.push_back(r.first); bounds.push_back(r.second + 1); }
+        for (const auto& r : sets[k]) {
+            if (r.first > r.second || r.second > kMaxCp)
+                return refuse("the pattern has a codepoint out of range");
+            bounds.push_back(r.first);
+            bounds.push_back(r.second + 1);
+        }
     std::sort(bounds.begin(), bounds.end());
     bounds.erase(std::unique(bounds.begin(), bounds.end()), bounds.end());
 
@@ -1098,6 +1108,8 @@ int TokRegex::compile(std::string_view pattern, std::unique_ptr<TokRegex>* out, 
     std::vector<std::vector<uint8_t>> in_set;   /* class -> membership per set index */
     for (size_t b = 0; b + 1 < bounds.size(); ++b) {
         const uint32_t lo = bounds[b], hi = bounds[b + 1];
+        if (lo > hi || hi > cls_full.size())
+            return refuse("the pattern has a codepoint out of range");
         std::string sig(used.size(), '\0');
         for (size_t k = 0; k < used.size(); ++k) sig[k] = set_has(sets[used[k]], lo) ? 1 : 0;
         auto it = sig_to_cls.find(sig);

@@ -20,7 +20,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="${BUILD:-$ROOT/build}"
-MODEL="${MODEL:-/models/qwen3.8-next-flash-fp8-iq4r-moe.rad}"
+MODEL="${MODEL:-/models/hy4-flash-iqr-v4-u3.rad}"
 PORT="${PORT:-8124}"
 OUT="${OUT:-/tmp/radiance-kv-stage-parity-64k}"
 LINES="${LINES:-2120}"                 # ~64k prompt tokens: well past the 32 768-token ring
@@ -114,7 +114,7 @@ run_arm() {
   local prompt_text
   prompt_text=$(cat "$OUT/prompt.txt")
   printf '{"model":"%s","temperature":0,"seed":%s,"max_tokens":%s,"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":"%s"}]}' \
-    "qwen4exp" "$SEED" "$MAXTOK" "$prompt_text" > "$req"
+    "hy4-flash" "$SEED" "$MAXTOK" "$prompt_text" > "$req"
   code=$(curl -s -m 1800 -o "$resp" -w '%{http_code}' \
     -H "Authorization: Bearer test" -H "Content-Type: application/json" \
     --data-binary "@$req" "http://127.0.0.1:$PORT/v1/chat/completions" 2>/dev/null || true)

@@ -1657,7 +1657,7 @@ int Engine::step_loop() {
         dump_buffers(ranks_[0]->ctx, b->step);
 
         if (cvec_.is_cast() && !cvec_views_.empty() && cvec_views_[0].cast_seq_route) {
-            auto routed = cvec_take_cast_route_slots();
+            auto routed = cvec_take_cast_route_slots(&cvec_cast_);
             if (!routed.empty()) {
                 const int64_t ms = cvec_views_[0].cast_max_slots;
                 std::vector<int32_t> h_routes((size_t)ms, -99);
@@ -3188,7 +3188,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         RAD_ERR("media generators are removed in hy4flash-only");
         return RAD_E_UNSUPPORTED;
     }
-    RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
+    RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_, &cvec_cast_));
     /* The smallest step the prefill stager overlaps. A chunk held back for other work
      * (--busy-prefill-chunk) stays at or above it; below it every routed layer reads its pooled
      * experts synchronously, which costs far more than sharing the step saves. The maximum over

@@ -629,21 +629,24 @@ AVX_KERNEL(attn_prefix_self) {
     g.kvh = g.kv ? (g.kv->rank == 4 ? g.kv->shape[1] : 0)
           : g.k->rank >= 3 ? g.k->shape[g.k->rank - 2]
           : g.k->rank == 2 ? g.k->shape[1] / g.hd : 0;
-    if (g.kvh <= 0) return RAD_E_SHAPE;
-    g.qh = g.kvh * g.gqa;
+    int64_t mb_bs = 0, qhd = 0, kvhd = 0;
+    if (g.kvh <= 0 || !mul2_ok(g.kvh, g.gqa, &g.qh) || !mul2_ok(g.qh, g.hd, &qhd) ||
+        !mul2_ok(g.kvh, g.hd, &kvhd))
+        return RAD_E_SHAPE;
     g.n_seq = numel(g.cu) - 1;
     if (g.n_seq <= 0 || (g.su && numel(g.su) < g.n_seq)) return RAD_E_SHAPE;
     if (cu_at(g.cu, g.n_seq) - cu_at(g.cu, 0) <= 0) return RAD_E_SHAPE;
     g.max_blocks = !g.bt ? 0 : g.bt->rank >= 2 ? g.bt->shape[1] : numel(g.bt) / g.n_seq;
+    if (g.bt && (g.max_blocks <= 0 || !mul2_ok(g.max_blocks, g.bs, &mb_bs))) return RAD_E_SHAPE;
     g.bt_rs = g.bt && g.bt->rank >= 2 ? g.bt->stride[0] : g.max_blocks;
     g.bt_cs = g.bt && g.bt->rank >= 2 ? g.bt->stride[1] : 1;
     for (int64_t s = 0; g.su && s < g.n_seq; ++s)
-        if (ldi(g.su, offlin(g.su, s)) > g.max_blocks * g.bs) return RAD_E_SHAPE;
-    g.q_rs = row_stride(g.q, g.qh * g.hd);
-    g.k_rs = row_stride(g.k, g.kvh * g.hd);
-    g.v_rs = row_stride(g.v, g.kvh * g.hd);
-    g.o_rs = row_stride(g.o, g.qh * g.hd);
-    g.k8_rs = g.i8 ? row_stride(g.k8, g.kvh * g.hd) : 0;
+        if (ldi(g.su, offlin(g.su, s)) > mb_bs) return RAD_E_SHAPE;
+    g.q_rs = row_stride(g.q, qhd);
+    g.k_rs = row_stride(g.k, kvhd);
+    g.v_rs = row_stride(g.v, kvhd);
+    g.o_rs = row_stride(g.o, qhd);
+    g.k8_rs = g.i8 ? row_stride(g.k8, kvhd) : 0;
     g.ks_rs = g.i8 ? row_stride(g.ks, g.kvh) : 0;
     if (g.kv) { g.sb = g.kv->stride[0]; g.sh = g.kv->stride[1]; g.so = g.kv->stride[2]; }
     g.scale = p_f32(a, "scale", 1.0f / std::sqrt((float)g.hd));

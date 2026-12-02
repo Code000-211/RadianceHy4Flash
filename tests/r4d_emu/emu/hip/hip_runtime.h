@@ -56,7 +56,7 @@ inline hipError_t hipMemcpyToSymbol(const void* sym, const void* src, size_t n, 
 inline hipError_t hipGetDeviceProperties(hipDeviceProp_t* p, int) {
     *p = hipDeviceProp_t{};
     p->sharedMemPerBlock = 64 * 1024;
-    p->multiProcessorCount = 40;   /* gfx1151's 40 CUs, for launchers that size grids by them */
+    p->multiProcessorCount = 64;   /* gfx1201's 64 CUs, for launchers that size grids by them */
     return hipSuccess;
 }
 
@@ -157,42 +157,9 @@ typedef int emu_v8i __attribute__((ext_vector_type(8)));
 emu_v8i emu_wmma_iu8(bool sa, emu_v2i a, bool sb, emu_v2i b, emu_v8i c, bool clamp);
 #define __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(sa, a, sb, b, c, cl) \
     emu_wmma_iu8((sa), (a), (sb), (b), (c), (cl))
-/* ---- gfx11 (gfx1151) forms, for tests/halo_emu's libhalo sources (halo_wmma.h's layout):
- * v_wmma_f32_16x16x16_bf16/f16 take sixteen consecutive k a lane -- A lane l is row l & 15,
- * B lane l column l & 15, lanes 16-31 replicate -- and D lane l element e is D[2e + (l >> 4)][l & 15].
- * Each half-wave reads only its own lanes (D's odd rows come from lanes 16-31; emu.cpp).
- * Each output is c plus its 16 products in k order, as for the gfx12 forms above. */
-typedef __bf16 emu_v16bf __attribute__((ext_vector_type(16)));
-typedef __fp16 emu_v16h __attribute__((ext_vector_type(16)));
-emu_v8f emu_wmma11_bf16(emu_v16bf a, emu_v16bf b, emu_v8f c);
-emu_v8f emu_wmma11_f16(emu_v16h a, emu_v16h b, emu_v8f c);
-#define __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c) emu_wmma11_bf16((a), (b), (c))
-#define __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c) emu_wmma11_f16((a), (b), (c))
-/* v_wmma_i32_16x16x16_iu8 (gfx11): sixteen bytes a lane in four dwords, exact int32 sums */
-typedef int emu_v4i __attribute__((ext_vector_type(4)));
-emu_v8i emu_wmma11_iu8(bool sa, emu_v4i a, bool sb, emu_v4i b, emu_v8i c, bool clamp);
-#define __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(sa, a, sb, b, c, cl) \
-    emu_wmma11_iu8((sa), (a), (sb), (b), (c), (cl))
-/* v_cvt_pkrtz_f16_f32: two floats to f16, rounded toward zero */
-typedef __fp16 emu_v2hf __attribute__((ext_vector_type(2)));
-emu_v2hf emu_cvt_pkrtz(float a, float b);
-#define __builtin_amdgcn_cvt_pkrtz(a, b) emu_cvt_pkrtz((a), (b))
-/* v_dot2_f32_f16: c + a.x*b.x + a.y*b.y, rounded once (the f16 products are exact in f32) */
-template <class V>
-inline float emu_fdot2(V a, V b, float c, bool) {
-    return (float)((double)c + (double)(float)a[0] * (double)(float)b[0] +
-                   (double)(float)a[1] * (double)(float)b[1]);
-}
-#define __builtin_amdgcn_fdot2(a, b, c, cl) emu_fdot2((a), (b), (c), (cl))
 /* scheduling hints and sleeps order nothing between fibers */
 #define __builtin_amdgcn_sched_group_barrier(m, n, g) ((void)0)
 #define __builtin_amdgcn_s_sleep(n) ((void)0)
-/* libhalo's spellings of the launch hooks (halo_launch.h, halo_emit.h): the emulator's, as for
- * libr4d's R4D_KLAUNCH, R4D_EMIT and R4D_DYN_LDS */
-#define HALO_DYN_LDS(type, name) type* const name = (type*)emu_dyn_lds()
-#define HALO_KLAUNCH(kernel, grid, block, stream, ...) emu_launch(&kernel, grid, block, __VA_ARGS__)
-#define HALO_EMIT(stream, kernel, grid, block, lds, ...) \
-    emu_emit(#kernel, (kernel), (grid), (block), (size_t)(lds), __VA_ARGS__)
 /* global_load_tr_b128 (emu.cpp): an 8x8 transpose of 16-bit elements across each group of 8 lanes */
 emu_v8s emu_load_tr_b128(const void* p);
 #define __builtin_amdgcn_global_load_tr_b128_v8i16(p) emu_load_tr_b128((const void*)(p))

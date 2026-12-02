@@ -34,11 +34,14 @@ bool pre_params(const RadArgs* a, int64_t* n, int64_t* hc, int64_t* iters, float
 bool pre_outputs(const RadTensor& h, const RadTensor& scale, const RadTensor& base,
                  const RadTensor& x, const RadTensor& post, const RadTensor& comb, int64_t rows,
                  int64_t n, int64_t hc) {
+    int64_t hcn = 0, s_nel = 0, b_nel = 0;
+    if (!mul2_ok(hc, n, &hcn) || !numel_ok(&scale, &s_nel) || !numel_ok(&base, &b_nel))
+        return false;
     const int64_t mix = hc * (hc + 2);
-    return matrix(h, rows, hc * n) && scale.rank == 1 && scale.dtype == RAD_F32 &&
-           numel(&scale) == 3 && base.rank == 1 && base.dtype == RAD_F32 && numel(&base) == mix &&
-           matrix(x, rows, n) && matrix(post, rows, hc) && matrix(comb, rows, hc * hc) &&
-           post.dtype == RAD_F32 && comb.dtype == RAD_F32;
+    return matrix(h, rows, hcn) && scale.rank == 1 && scale.dtype == RAD_F32 && s_nel == 3 &&
+           base.rank == 1 && base.dtype == RAD_F32 && b_nel == mix && matrix(x, rows, n) &&
+           matrix(post, rows, hc) && matrix(comb, rows, hc * hc) && post.dtype == RAD_F32 &&
+           comb.dtype == RAD_F32;
 }
 
 /* Row r from its RMS-scaled coefficients: gates, Sinkhorn mixing and the collapse of h. */
@@ -103,7 +106,9 @@ int ref_mhc_pre(const RadArgs* a, RadStream) {
     if (!pre_params(a, &n, &hc, &iters, &eps, &heps)) return RAD_E_SHAPE;
     const auto &h = a->t[0], &fn = a->t[1], &scale = a->t[2], &base = a->t[3];
     const auto &x = a->t[4], &post = a->t[5], &comb = a->t[6];
-    const int64_t width = hc * n, mix = hc * (hc + 2);
+    int64_t width = 0;
+    if (!mul2_ok(hc, n, &width)) return RAD_E_SHAPE;
+    const int64_t mix = hc * (hc + 2);
     if (h.rank != 2) return RAD_E_SHAPE;
     const int64_t rows = h.shape[0];
     if (rows < 1 || !matrix(fn, mix, width) || fn.dtype != RAD_F32 ||
@@ -134,20 +139,22 @@ int ref_mhc_pre_partial(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const int64_t n = p_int(a, "n", 0), hc = p_int(a, "hc", 0), chunk = p_int(a, "chunk", 0);
     const int64_t first = p_int(a, "first", -1), count = p_int(a, "chunks", 0);
-    if (n <= 0 || hc < 2 || hc > 8 || chunk <= 0 || (hc * n) % chunk || first < 0 || count < 1 ||
-        first + count > hc * n / chunk)
+    int64_t width = 0, fc = 0, countS = 0;
+    if (n <= 0 || hc < 2 || hc > 8 || chunk <= 0 || !mul2_ok(hc, n, &width) || width % chunk ||
+        first < 0 || count < 1 || !add2_ok(first, count, &fc) || fc > width / chunk)
         return RAD_E_SHAPE;
     const auto &h = a->t[0], &fn = a->t[1], &part = a->t[2];
-    const int64_t width = hc * n, mix = hc * (hc + 2), S = part_stride(hc);
+    const int64_t mix = hc * (hc + 2), S = part_stride(hc);
+    if (!mul2_ok(count, S, &countS)) return RAD_E_SHAPE;
     if (h.rank != 2) return RAD_E_SHAPE;
     const int64_t rows = h.shape[0];
     if (rows < 1 || !matrix(h, rows, width) || !matrix(fn, mix, width) || fn.dtype != RAD_F32 ||
-        !matrix(part, rows, count * S) || part.dtype != RAD_F32)
+        !matrix(part, rows, countS) || part.dtype != RAD_F32)
         return RAD_E_SHAPE;
 #pragma omp parallel for schedule(static)
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t hb = rowoff(&h, r, width), hs = laststride(&h);
-        const int64_t pb = rowoff(&part, r, count * S), ps = laststride(&part);
+        const int64_t pb = rowoff(&part, r, countS), ps = laststride(&part);
         for (int64_t c = 0; c < count; ++c) {
             const int64_t lo = (first + c) * chunk;
             for (int64_t j = 0; j < S; ++j) {
@@ -175,19 +182,21 @@ int ref_mhc_pre_finish(const RadArgs* a, RadStream) {
     float eps, heps;
     if (!pre_params(a, &n, &hc, &iters, &eps, &heps)) return RAD_E_SHAPE;
     const int64_t chunk = p_int(a, "chunk", 0);
-    if (chunk <= 0 || (hc * n) % chunk) return RAD_E_SHAPE;
+    int64_t width = 0, chunksS = 0;
+    if (chunk <= 0 || !mul2_ok(hc, n, &width) || width % chunk) return RAD_E_SHAPE;
     const auto &part = a->t[0], &h = a->t[1], &scale = a->t[2], &base = a->t[3];
     const auto &x = a->t[4], &post = a->t[5], &comb = a->t[6];
-    const int64_t width = hc * n, mix = hc * (hc + 2), S = part_stride(hc), chunks = width / chunk;
+    const int64_t mix = hc * (hc + 2), S = part_stride(hc), chunks = width / chunk;
+    if (!mul2_ok(chunks, S, &chunksS)) return RAD_E_SHAPE;
     if (h.rank != 2) return RAD_E_SHAPE;
     const int64_t rows = h.shape[0];
-    if (rows < 1 || !matrix(part, rows, chunks * S) || part.dtype != RAD_F32 ||
+    if (rows < 1 || !matrix(part, rows, chunksS) || part.dtype != RAD_F32 ||
         !pre_outputs(h, scale, base, x, post, comb, rows, n, hc))
         return RAD_E_SHAPE;
 #pragma omp parallel for schedule(static)
     for (int64_t r = 0; r < rows; ++r) {
         float coeff[80];
-        const int64_t pb = rowoff(&part, r, chunks * S), ps = laststride(&part);
+        const int64_t pb = rowoff(&part, r, chunksS), ps = laststride(&part);
         float sq = 0;
         for (int64_t c = 0; c < chunks; ++c) sq += ldt(&part, pb + (c * S + mix) * ps);
         const float inv = 1.0f / std::sqrt(sq / (float)width + eps);
@@ -204,19 +213,20 @@ int ref_mhc_pre_finish(const RadArgs* a, RadStream) {
 int ref_mhc_post(const RadArgs* a, RadStream) {
     if (!have(a, 5)) return RAD_E_INVAL;
     const int64_t n = p_int(a, "n", 0), hc = p_int(a, "hc", 0);
-    if (n <= 0 || hc < 2 || hc > 8) return RAD_E_SHAPE;
+    int64_t width = 0;
+    if (n <= 0 || hc < 2 || hc > 8 || !mul2_ok(hc, n, &width)) return RAD_E_SHAPE;
     const auto &x = a->t[0], &h = a->t[1], &post = a->t[2], &comb = a->t[3], &out = a->t[4];
     if (x.rank != 2) return RAD_E_SHAPE;
     const int64_t rows = x.shape[0];
-    if (rows < 1 || !matrix(x, rows, n) || !matrix(h, rows, hc * n) || !matrix(post, rows, hc) ||
-        !matrix(comb, rows, hc * hc) || !matrix(out, rows, hc * n) || out.data == h.data ||
+    if (rows < 1 || !matrix(x, rows, n) || !matrix(h, rows, width) || !matrix(post, rows, hc) ||
+        !matrix(comb, rows, hc * hc) || !matrix(out, rows, width) || out.data == h.data ||
         post.dtype != RAD_F32 || comb.dtype != RAD_F32)
         return RAD_E_SHAPE;
 #pragma omp parallel for schedule(static)
     for (int64_t r = 0; r < rows; ++r) {
-        const int64_t hb = rowoff(&h, r, hc * n), cb = rowoff(&comb, r, hc * hc);
+        const int64_t hb = rowoff(&h, r, width), cb = rowoff(&comb, r, hc * hc);
         const int64_t pb = rowoff(&post, r, hc), xb = rowoff(&x, r, n);
-        const int64_t ob = rowoff(&out, r, hc * n);
+        const int64_t ob = rowoff(&out, r, width);
         for (int64_t k = 0; k < hc; ++k)
             for (int64_t i = 0; i < n; ++i) {
                 float v = 0;
@@ -233,9 +243,10 @@ int ref_mhc_post(const RadArgs* a, RadStream) {
 int ref_mhc_contract(const RadArgs* a, RadStream) {
     if (!have(a, 2)) return RAD_E_INVAL;
     const int64_t n = p_int(a, "n", 0), hc = p_int(a, "hc", 0);
-    if (n <= 0 || hc < 2 || hc > 8) return RAD_E_SHAPE;
+    int64_t width = 0;
+    if (n <= 0 || hc < 2 || hc > 8 || !mul2_ok(hc, n, &width)) return RAD_E_SHAPE;
     const auto &h = a->t[0], &x = a->t[1];
-    if (h.rank != 2 || h.shape[0] < 1 || !matrix(h, h.shape[0], hc * n) ||
+    if (h.rank != 2 || h.shape[0] < 1 || !matrix(h, h.shape[0], width) ||
         !matrix(x, h.shape[0], n))
         return RAD_E_SHAPE;
 #pragma omp parallel for schedule(static)
@@ -243,7 +254,7 @@ int ref_mhc_contract(const RadArgs* a, RadStream) {
         for (int64_t i = 0; i < n; ++i) {
             float v = 0;
             for (int64_t j = 0; j < hc; ++j)
-                v += ldt(&h, rowoff(&h, r, hc * n) + (j * n + i) * laststride(&h));
+                v += ldt(&h, rowoff(&h, r, width) + (j * n + i) * laststride(&h));
             stt(&x, rowoff(&x, r, n) + i * laststride(&x), v / (float)hc);
         }
     return RAD_OK;

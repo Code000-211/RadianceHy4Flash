@@ -1267,6 +1267,10 @@ extern "C" int r4d_rad_qsa_select(const RadArgs* a, RadStream stream) {
     const RadTensor* ns = r4d_opt(a, QL_NSEL);
     const RadTensor* su = r4d_opt(a, QL_SEQ);
     if (!sc || !bt || !nc || !po || !cu || !se || !ns || !su) return R4D_NO(RAD_E_INVAL);
+    if (sc->dtype != RAD_F32 || bt->dtype != RAD_I32 || nc->dtype != RAD_I32 ||
+        po->dtype != RAD_I32 || cu->dtype != RAD_I32 || se->dtype != RAD_I32 ||
+        ns->dtype != RAD_I32 || su->dtype != RAD_I32)
+        return R4D_NO(RAD_E_DTYPE);
     if (sc->rank != 2 || bt->rank != 2 || se->rank != 2) return R4D_NO(RAD_E_SHAPE);
     const long long topk  = r4d_geti_or(a, "topk", 0);
     const long long ratio = r4d_geti_or(a, "ratio", 0);
@@ -1290,8 +1294,15 @@ extern "C" int r4d_rad_qsa_select(const RadArgs* a, RadStream stream) {
     if (se->shape[0] != M || se->shape[1] != topk + 1) return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(ns) < M) return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(po) < M || r4d_numel(su) < M) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_contig(nc) || !r4d_contig(po) || !r4d_contig(cu) || !r4d_contig(ns) ||
+        !r4d_contig(su))
+        return R4D_NO(RAD_E_STRIDE);
     const long long sp = r4d_row_pitch(sc), tp = r4d_row_pitch(bt), op = r4d_row_pitch(se);
     if (sp < 0 || tp < 0 || op < 0) return R4D_NO(RAD_E_STRIDE);
+    if (!r4d_i32_ok(M) || !r4d_i32_ok(nb) || !r4d_i32_ok(topk) || !r4d_i32_ok(ratio) ||
+        !r4d_i32_ok(nseq) || !r4d_i32_ok(sp) || !r4d_i32_ok(tp) || !r4d_i32_ok(op) ||
+        !r4d_i32_ok(bt->shape[1]))
+        return R4D_NO(RAD_E_SHAPE);
     /* Scratch is optional: without enough, the non-split kernels run. */
     auto* const emit = sgn ? r4d_qsa_select_bf16_emit<true> : r4d_qsa_select_bf16_emit<false>;
     return emit(r4d_addr(sc), r4d_addr(bt), r4d_addr(nc), r4d_addr(po),

@@ -24,21 +24,23 @@ AVX_KERNEL(lili_cand) {
     const int64_t n = p_int(a, "n", 0);
     const float eps = p_f32(a, "eps", 1e-5f);
     const int64_t rk = p_int(a, "row_k", k);
+    int64_t ww = 0, n5 = 0, mk = 0;
     if (k < 2 || k > 64 || rk < k || world < 1 || world > 16 || steps < 1 || n <= 0)
         return RAD_E_SHAPE;
     const int64_t w = 2 + 2 * rk;
-    const int64_t M = rows_of(st, world * w);
-    if (M <= 0 || rows_of(pas, n) < M || numel(cand) < M * k || rows_of(fo, n) < M * k ||
-        rows_of(bo, n) < M * k)
+    if (!mul2_ok(world, w, &ww) || !mul2_ok(n, 5, &n5)) return RAD_E_SHAPE;
+    const int64_t M = rows_of(st, ww);
+    if (M <= 0 || !mul2_ok(M, k, &mk) || rows_of(pas, n) < M || numel(cand) < mk ||
+        rows_of(fo, n) < mk || rows_of(bo, n) < mk)
         return RAD_E_SHAPE;
-    if (numel(lnw) < 5 || numel(lnb) < 5 || numel(upw) < n * 5 || numel(upb) < n ||
+    if (numel(lnw) < 5 || numel(lnb) < 5 || numel(upw) < n5 || numel(upb) < n ||
         rows_of(slot, n) < steps || rows_of(rank, n) < k)
         return RAD_E_SHAPE;
     if (cand->dtype != RAD_I32) return RAD_E_DTYPE;
 
     /* The up projection widened once: [n, 5] and its bias. */
-    std::vector<float> uw((size_t)(n * 5)), ub((size_t)n);
-    for (int64_t i = 0; i < n * 5; ++i) uw[(size_t)i] = ldt(upw, i);
+    std::vector<float> uw((size_t)n5), ub((size_t)n);
+    for (int64_t i = 0; i < n5; ++i) uw[(size_t)i] = ldt(upw, i);
     for (int64_t i = 0; i < n; ++i) ub[(size_t)i] = ldt(upb, i);
     float lw[5], lb[5];
     for (int i = 0; i < 5; ++i) { lw[i] = ldt(lnw, i); lb[i] = ldt(lnb, i); }
@@ -110,15 +112,17 @@ AVX_KERNEL(lili_attn) {
     const RadTensor *qkv = &a->t[0], *rel = &a->t[1], *same = &a->t[2], *o = &a->t[3];
     const int64_t steps = p_int(a, "steps", 0), k = p_int(a, "k", 0);
     const int64_t nh = p_int(a, "n_head", 0), hd = p_int(a, "head_dim", 0);
-    if (steps < 1 || k < 1 || nh < 1 || hd < 1) return RAD_E_SHAPE;
-    const int64_t L = steps * k, n = nh * hd;
-    const int64_t M = rows_of(qkv, 3 * n);
-    if (M <= 0 || M % L || rows_of(o, n) < M) return RAD_E_SHAPE;
+    int64_t L = 0, n = 0, n3 = 0, s2 = 0, units = 0;
+    if (steps < 1 || k < 1 || nh < 1 || hd < 1 ||
+        !mul2_ok(steps, k, &L) || !mul2_ok(nh, hd, &n) || !mul2_ok(3, n, &n3) ||
+        !mul2_ok(2, steps, &s2))
+        return RAD_E_SHAPE;
+    const int64_t M = rows_of(qkv, n3);
+    if (M <= 0 || M % L || rows_of(o, n) < M || !mul2_ok(M / L, nh, &units)) return RAD_E_SHAPE;
     const int64_t rw = rel->rank ? rel->shape[rel->rank - 1] : 0;
-    if (rw < 2 * steps - 1 || rows_of(rel, rw) < nh || numel(same) < nh) return RAD_E_SHAPE;
+    if (rw < s2 || rows_of(rel, rw) < nh || numel(same) < nh) return RAD_E_SHAPE;
     const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)hd));
     const int64_t qs = laststride(qkv), os = laststride(o);
-    const int64_t units = (M / L) * nh;
 
     AVX_PARALLEL_FOR_IF(units >= 2)
     for (int64_t u = 0; u < units; ++u) {
@@ -166,9 +170,10 @@ AVX_KERNEL(lili_factor) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const RadTensor *h = &a->t[0], *an = &a->t[1], *y = &a->t[2];
     const int64_t L = p_int(a, "L", 0), n = p_int(a, "n", 0);
-    if (L < 1 || n < 1) return RAD_E_SHAPE;
+    int64_t n3 = 0;
+    if (L < 1 || n < 1 || !mul2_ok(3, n, &n3)) return RAD_E_SHAPE;
     const int64_t M = rows_of(h, n);
-    if (M <= 0 || M % L || rows_of(an, n) < M / L || rows_of(y, 3 * n) < M) return RAD_E_SHAPE;
+    if (M <= 0 || M % L || rows_of(an, n) < M / L || rows_of(y, n3) < M) return RAD_E_SHAPE;
     AVX_PARALLEL_FOR_IF(M >= 8)
     for (int64_t i = 0; i < M; ++i) {
         const int64_t hb = rowoff(h, i, n), ab = rowoff(an, i / L, n), yb = rowoff(y, i, 3 * n);
@@ -192,11 +197,12 @@ AVX_KERNEL(lili_walk) {
     const float eps = p_f32(a, "eps", 1e-4f), scale = p_f32(a, "scale", 1.0f);
     if (steps < 1 || k < 1 || n < 1) return RAD_E_SHAPE;
     const int64_t M = rows_of(ao, n);
-    if (M <= 0 || rows_of(ed, 2 * n) < M * steps * k || numel(cd) < M * steps * k ||
-        numel(tk) < M * steps)
+    int64_t n2 = 0, ms = 0, msk = 0, mskk = 0;
+    if (M <= 0 || !mul2_ok(2, n, &n2) || !mul2_ok(M, steps, &ms) || !mul2_ok(ms, k, &msk) ||
+        rows_of(ed, n2) < msk || numel(cd) < msk || numel(tk) < ms)
         return RAD_E_SHAPE;
     if (cd->dtype != RAD_I32 || tk->dtype != RAD_I32) return RAD_E_DTYPE;
-    if (sco && numel(sco) < M * steps * k * k) return RAD_E_SHAPE;
+    if (sco && (!mul2_ok(msk, k, &mskk) || numel(sco) < mskk)) return RAD_E_SHAPE;
 
     AVX_PARALLEL_FOR_IF(M >= 2)
     for (int64_t m = 0; m < M; ++m) {

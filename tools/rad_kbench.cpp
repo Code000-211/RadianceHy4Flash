@@ -2929,15 +2929,14 @@ int main(int argc, char** argv) {
                 }
 
                 /* Skip by name a case over the budget before allocating: every operand is built
-                 * for kernel and oracle, a re-laid weight a third time (Qwen4-Exp's 51.2 GB
-                 * n-gram table would need ~150 GB). */
+                 * for kernel and oracle, a re-laid weight a third time (Hy4-flash's large
+                 * n-gram tables would otherwise blow the host memory budget). */
                 {
-                    int64_t want = 0;
-                    for (size_t k = 0; k < sh.size(); ++k)
-                        if (!sh[k].absent)
-                            want += 3 * rad_dtype_bytes(sh[k].dtype, rad_numel(sh[k].shape));
-                    if (want > max_case_bytes) {
-                        skipped_ops[o.op + "  (one case needs " + humanb(want) +
+                    const int64_t want = kb::case_bytes(kop);
+                    if (want < 0 || want > max_case_bytes) {
+                        skipped_ops[o.op + "  (one case needs " +
+                                    (want < 0 ? std::string("invalid/unknown dtype or > int64")
+                                              : humanb(want)) +
                                     ", over the " + humanb(max_case_bytes) +
                                     " budget -- raise --max-bytes to check it)"]++;
                         ++st.skipped;

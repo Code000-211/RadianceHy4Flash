@@ -23,6 +23,7 @@
 #include "rad_sample.h"
 #include "rad_spechub.h"
 #include "rad_types.h"
+#include "rad_w2.h"
 #include "rad_yarn.h"
 
 #include <stddef.h>

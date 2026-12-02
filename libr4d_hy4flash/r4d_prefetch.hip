@@ -60,15 +60,17 @@ extern "C" int r4d_rad_layout_any(const RadParam*, int, int, const RadEncoding*,
 extern "C" int r4d_rad_prefetch(const RadArgs* a, RadStream stream) {
     const RadTensor* w = r4d_opt(a, 0);
     if (!w || !w->data) return R4D_NO(RAD_E_INVAL);
+    if (w->rank > RAD_MAX_RANK) return R4D_NO(RAD_E_SHAPE);
     long long bytes = r4d_geti_or(a, "bytes", 0);
     if (bytes <= 0) return RAD_OK;
     // Never past what the tensor says it holds, where its dtype says how wide an element is.
     const int bits = rad_dtype_bits(w->dtype);
     if (bits > 0) {
-        long long n = 1;
-        for (uint32_t i = 0; i < w->rank; ++i) n *= w->shape[i];
-        const long long have = n * bits / 8;
-        if (have > 0 && bytes > have) bytes = have;
+        long long n = 0, nbits = 0;
+        if (r4d_numel_ok(w, &n) && r4d_mul_ok(n, (long long)bits, &nbits)) {
+            const long long have = nbits / 8;
+            if (have > 0 && bytes > have) bytes = have;
+        }
     }
     if ((uintptr_t)w->data % 16) return R4D_NO(RAD_E_ALIGN);
     int nb = r4d_cfg_prefetch_nb(a);

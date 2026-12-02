@@ -51,10 +51,11 @@ int ref_pixtral_merge(const RadArgs* a, RadStream) {
     const RadTensor *x = &a->t[0], *rc = &a->t[1], *y = &a->t[2];
     const int64_t M = x->rank == 2 ? x->shape[0] : 0;
     const int64_t N = p_int(a, "n", 0), K = p_int(a, "merge", 0);
-    if (M <= 0 || M > p_int(a, "M", 0) || N <= 0 || K <= 0 || K > M || M / K < K || M % (K * K) ||
-        x->rank != 2 || x->shape[0] != M || x->shape[1] != N || rc->rank != 2 ||
-        rc->shape[0] != 4 || rc->shape[1] != M || y->rank != 2 || y->shape[0] != M / (K * K) ||
-        y->shape[1] != N * K * K)
+    int64_t kk = 0, nkk = 0;
+    if (M <= 0 || M > p_int(a, "M", 0) || N <= 0 || K <= 0 || K > M || M / K < K ||
+        !mul2_ok(K, K, &kk) || M % kk || !mul2_ok(N, kk, &nkk) || x->rank != 2 ||
+        x->shape[0] != M || x->shape[1] != N || rc->rank != 2 || rc->shape[0] != 4 ||
+        rc->shape[1] != M || y->rank != 2 || y->shape[0] != M / kk || y->shape[1] != nkk)
         return RAD_E_SHAPE;
     if (rc->dtype != RAD_I32 || x->dtype != y->dtype ||
         (x->dtype != RAD_BF16 && x->dtype != RAD_F32))

@@ -54,8 +54,9 @@ static inline int fp8_ops(const RadArgs* a, Fp8Ops* g, int want_ascale,
      * that follows; to the GEMM its N is heads*2*head_dim, so rank > 2 must be accepted. */
     if (g->y->rank < 2) return R4D_NO(RAD_E_SHAPE);
     g->M = g->y->shape[0];
-    if (g->M < 1 || r4d_numel(g->y) % g->M) return R4D_NO(RAD_E_SHAPE);
-    g->N = r4d_numel(g->y) / g->M;
+    const long long y_nel = r4d_numel(g->y);
+    if (g->M < 1 || y_nel < 1 || y_nel % g->M) return R4D_NO(RAD_E_SHAPE);
+    g->N = y_nel / g->M;
     g->K = g->b->shape[1];
     if (g->b->shape[0] != g->N) return R4D_NO(RAD_E_SHAPE);
     if (g->N < 1 || g->K < 1) return R4D_NO(RAD_E_SHAPE);
@@ -67,7 +68,7 @@ static inline int fp8_ops(const RadArgs* a, Fp8Ops* g, int want_ascale,
     g->group = wscale == FP8_OPS_ROW_SCALE ? r4d_geti_or(a, "group", blk) : blk;
     if (g->group != blk && g->group != R4D_I8_GROUP_WIDE) return R4D_NO(RAD_E_SHAPE);
     if (g->group != blk && g->K % g->group) return R4D_NO(RAD_E_SHAPE);
-    g->nkb = (g->K + g->group - 1) / g->group;
+    g->nkb = 1 + (g->K - 1) / g->group;
     /* Check the scale plane's extents: a wrong grid still reads plausible numbers. A trellis
      * weight's two-level scale (E4M3 per row per 128 K under a second level) is a view of two
      * planes, declared at the weight's logical extents [N][K] (which no one-level scale is); its
@@ -75,11 +76,13 @@ static inline int fp8_ops(const RadArgs* a, Fp8Ops* g, int want_ascale,
     const bool two = wscale == FP8_OPS_ROW_SCALE && g->bscale->shape[0] == g->N &&
                      g->bscale->shape[1] == g->K;
     if (!two) {
-        if (g->bscale->shape[0] != (wscale == FP8_OPS_ROW_SCALE ? g->N : (g->N + blk - 1) / blk))
+        if (g->bscale->shape[0] != (wscale == FP8_OPS_ROW_SCALE ? g->N : 1 + (g->N - 1) / blk))
             return R4D_NO(RAD_E_SHAPE);
         if (g->bscale->shape[1] != g->nkb) return R4D_NO(RAD_E_SHAPE);
     }
 
+    if (two && (g->bscale->stride[1] != 1 || g->bscale->stride[0] < g->nkb))
+        return R4D_NO(RAD_E_STRIDE);
     const long long wp = r4d_row_pitch(g->b), sp = two ? g->nkb : r4d_row_pitch(g->bscale);
     const long long yp = r4d_row_pitch(g->y);
     if (wp < 0 || sp < 0 || yp < 0) return R4D_NO(RAD_E_STRIDE);
@@ -89,7 +92,10 @@ static inline int fp8_ops(const RadArgs* a, Fp8Ops* g, int want_ascale,
     g->sw_ld = sp;
 
     if (g->a->rank < 2) return R4D_NO(RAD_E_SHAPE);
-    if (g->a->shape[0] != g->M || r4d_numel(g->a) != g->M * g->K) return R4D_NO(RAD_E_SHAPE);
+    long long mk = 0;
+    const long long a_nel = r4d_numel(g->a);
+    if (g->a->shape[0] != g->M || a_nel < 1 || !r4d_mul_ok(g->M, g->K, &mk) || a_nel != mk)
+        return R4D_NO(RAD_E_SHAPE);
     const long long ap = r4d_row_pitch(g->a);
     if (ap < 0) return R4D_NO(RAD_E_STRIDE);
     g->a_ld = ap;
@@ -101,8 +107,11 @@ static inline int fp8_ops(const RadArgs* a, Fp8Ops* g, int want_ascale,
         g->sa_ld = asp;
     }
     /* 16 bytes: the widest weight load in the family is a uint4 (matvec) or a 32-byte staged pair
-     * (GEMM), both at a 16-byte offset from the row base. */
-    if (!r4d_aligned(g->a->data, 16) || !r4d_aligned(g->b->data, 16)) return R4D_NO(RAD_E_ALIGN);
+     * (GEMM), both at a 16-byte offset from the row base. Row-scale i8 tables are loaded as
+     * uint32_t/uint4, so require at least 4-byte alignment on bscale. */
+    if (!r4d_aligned(g->a->data, 16) || !r4d_aligned(g->b->data, 16) ||
+        (wscale == FP8_OPS_ROW_SCALE && !r4d_aligned(g->bscale->data, 4)))
+        return R4D_NO(RAD_E_ALIGN);
     return RAD_OK;
 }
 

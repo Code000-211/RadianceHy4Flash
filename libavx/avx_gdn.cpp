@@ -261,24 +261,34 @@ AVX_KERNEL(gdn_conv_prep) {
     if (N <= 0) return RAD_E_SHAPE;
     const int64_t T = cu_at(cu, N);
     if (T <= 0) return RAD_E_SHAPE;                  /* zero rows is not a call (docs/OPS.md) */
-    const int64_t Hg = numel(q) / (T * K);
-    const int64_t H = numel(v) / (T * V);
+    int64_t tk = 0, tv = 0, q_nel = 0, v_nel = 0;
+    if (!mul2_ok(T, K, &tk) || !mul2_ok(T, V, &tv) ||
+        !numel_ok(q, &q_nel) || !numel_ok(v, &v_nel))
+        return RAD_E_SHAPE;
+    const int64_t Hg = q_nel / tk;
+    const int64_t H = v_nel / tv;
     if (Hg <= 0 || H <= 0 || H % Hg != 0) return RAD_E_SHAPE;
-    const int64_t conv_dim = 2 * Hg * K + H * V;
-    if (numel(w) < conv_dim * width) return RAD_E_SHAPE;
-    if (numel(g) < T * H || numel(beta) < T * H) return RAD_E_SHAPE;
+    int64_t hgk2 = 0, hv = 0, conv_dim = 0, cw = 0, th = 0, h2 = 0, xneed = 0, ncd = 0;
+    if (!mul3_ok(2, Hg, K, &hgk2) || !mul2_ok(H, V, &hv) || !add2_ok(hgk2, hv, &conv_dim) ||
+        !mul2_ok(conv_dim, width, &cw) || !mul2_ok(T, H, &th) || !mul2_ok(2, H, &h2) ||
+        !add2_ok(conv_dim, ta ? 0 : h2, &xneed) || !mul2_ok(N, conv_dim, &ncd))
+        return RAD_E_SHAPE;
+    if (numel(w) < cw) return RAD_E_SHAPE;
+    if (numel(g) < th || numel(beta) < th) return RAD_E_SHAPE;
 
-    const int64_t xrow = x->rank >= 2 ? x->stride[x->rank - 2] : (conv_dim + (ta ? 0 : 2 * H));
+    const int64_t xrow = x->rank >= 2 ? x->stride[x->rank - 2] : xneed;
     const int64_t xcol = laststride(x);
     /* Bound by the view, not numel: `x` may be a column slice of a wider row, whose numel counts
      * only the named elements. At rank >= 2 the shape gives the extent. */
-    const int64_t xneed = conv_dim + (ta ? 0 : 2 * H);
     if (x->rank >= 2) {
         if (x->shape[x->rank - 1] < xneed || x->shape[x->rank - 2] < T) return RAD_E_SHAPE;
-    } else if (numel(x) < (T - 1) * xrow + xneed) {
-        return RAD_E_SHAPE;
+    } else {
+        int64_t xspan = 0, xtot = xneed;
+        if (T > 1 && (!mul2_ok(T - 1, xrow, &xspan) || !add2_ok(xspan, xneed, &xtot)))
+            return RAD_E_SHAPE;
+        if (numel(x) < xtot) return RAD_E_SHAPE;
     }
-    if (ta && (numel(ta) < T * H || numel(tb) < T * H)) return RAD_E_SHAPE;
+    if (ta && (numel(ta) < th || numel(tb) < th)) return RAD_E_SHAPE;
 
     int64_t state_len = 0;
     const V3 cvs = conv_state_view(cs, conv_dim, width, &state_len);
@@ -297,8 +307,10 @@ AVX_KERNEL(gdn_conv_prep) {
      * keep the reference's roundings. vf_silu is ~1 ulp from libm, below what the bf16 store
      * keeps. Panels are 1024 channels; store_pieces handles edges inside a head. */
     const int64_t CB = 1024;
-    const int64_t npan = (conv_dim + CB - 1) / CB;
-    AVX_PARALLEL_FOR_IF(N * npan >= 4)
+    const int64_t npan = (conv_dim - 1) / CB + 1;
+    int64_t np_tot = 0;
+    if (!mul2_ok(N, npan, &np_tot)) return RAD_E_SHAPE;
+    AVX_PARALLEL_FOR_IF(np_tot >= 4)
     for (int64_t ncb = 0; ncb < N * npan; ++ncb) {
         const int64_t n = ncb / npan, pan = ncb % npan;
         const int64_t c0 = pan * CB, cbw = (c0 + CB < conv_dim) ? CB : conv_dim - c0;
@@ -481,11 +493,18 @@ AVX_KERNEL(gdn_conv_update) {
     if (N <= 0) return RAD_E_SHAPE;
     const int64_t T = cu_at(cu, N);
     if (T <= 0) return RAD_E_SHAPE;
-    const int64_t Hg = numel(q) / (T * K);
-    const int64_t H = numel(v) / (T * V);
+    int64_t tk = 0, tv = 0, q_nel = 0, v_nel = 0;
+    if (!mul2_ok(T, K, &tk) || !mul2_ok(T, V, &tv) ||
+        !numel_ok(q, &q_nel) || !numel_ok(v, &v_nel))
+        return RAD_E_SHAPE;
+    const int64_t Hg = q_nel / tk;
+    const int64_t H = v_nel / tv;
     if (Hg <= 0 || H <= 0 || H % Hg != 0) return RAD_E_SHAPE;
-    const int64_t conv_dim = 2 * Hg * K + H * V;
-    if (numel(w) < conv_dim * width) return RAD_E_SHAPE;
+    int64_t hgk2 = 0, hv = 0, conv_dim = 0, cw = 0, ncd = 0;
+    if (!mul3_ok(2, Hg, K, &hgk2) || !mul2_ok(H, V, &hv) || !add2_ok(hgk2, hv, &conv_dim) ||
+        !mul2_ok(conv_dim, width, &cw) || !mul2_ok(N, conv_dim, &ncd))
+        return RAD_E_SHAPE;
+    if (numel(w) < cw) return RAD_E_SHAPE;
 
     const int64_t xrow = x->rank >= 2 ? x->stride[x->rank - 2] : conv_dim;
     const int64_t xcol = laststride(x);
@@ -508,8 +527,10 @@ AVX_KERNEL(gdn_conv_update) {
     /* Tokens outer, channels vectorised, as in gdn_conv_prep (at decode slen is 1 but conv_dim
      * is 10240). */
     const int64_t CB = 1024;
-    const int64_t npan = (conv_dim + CB - 1) / CB;
-    AVX_PARALLEL_FOR_IF(N * npan >= 4)
+    const int64_t npan = (conv_dim - 1) / CB + 1;
+    int64_t np_tot = 0;
+    if (!mul2_ok(N, npan, &np_tot)) return RAD_E_SHAPE;
+    AVX_PARALLEL_FOR_IF(np_tot >= 4)
     for (int64_t ncb = 0; ncb < N * npan; ++ncb) {
         const int64_t n = ncb / npan, pan = ncb % npan;
         const int64_t c0 = pan * CB, cbw = (c0 + CB < conv_dim) ? CB : conv_dim - c0;
@@ -627,16 +648,24 @@ AVX_KERNEL(gdn_kkt_solve) {
     if (N <= 0) return RAD_E_SHAPE;
     const int64_t T = cu_at(cu, N);
     if (T <= 0) return RAD_E_SHAPE;
-    const int64_t H = numel(beta) / T;
-    const int64_t Hg = numel(k) / (T * K);
+    int64_t tk = 0, b_nel = 0, k_nel = 0, thc = 0, nh_chk = 0, c2 = 0, ck = 0, c4 = 0, ws_a = 0,
+            ws_tot = 0;
+    if (!mul2_ok(T, K, &tk) || !numel_ok(beta, &b_nel) || !numel_ok(k, &k_nel))
+        return RAD_E_SHAPE;
+    const int64_t H = b_nel / T;
+    const int64_t Hg = k_nel / tk;
     if (H <= 0 || Hg <= 0 || H % Hg != 0) return RAD_E_SHAPE;
-    if (numel(A) < T * H * chunk) return RAD_E_SHAPE;
+    if (!mul3_ok(T, H, chunk, &thc) || !mul2_ok(N, H, &nh_chk) || numel(A) < thc)
+        return RAD_E_SHAPE;
+    if (!mul2_ok(chunk, chunk, &c2) || !mul2_ok(chunk, K, &ck) || !mul2_ok(4, chunk, &c4) ||
+        !add2_ok(c2, c4, &ws_a) || !add2_ok(ws_a, ck, &ws_tot) || !add2_ok(ws_tot, 16, &ws_tot))
+        return RAD_E_SHAPE;
     const int64_t grp = H / Hg;
 
     const V3 kv = view3(k, Hg, K), Av = view3(A, H, chunk);
     const V2 gv = view2(g, H), bv = view2(beta, H);
 
-    AVX_PARALLEL_FOR_IF(N * H >= 4)
+    AVX_PARALLEL_FOR_IF(nh_chk >= 4)
     for (int64_t nh = 0; nh < N * H; ++nh) {
         const int64_t n = nh / H, h = nh % H, hk = h / grp;
         const int64_t bos = cu_at(cu, n), slen = cu_at(cu, n + 1) - bos;
@@ -720,14 +749,27 @@ AVX_KERNEL(gdn_chunk_scan) {
     if (N <= 0) return RAD_E_SHAPE;
     const int64_t T = cu_at(cu, N);
     if (T <= 0) return RAD_E_SHAPE;
-    const int64_t H = numel(beta) / T;
-    const int64_t Hg = numel(q) / (T * K);
+    int64_t tk = 0, b_nel = 0, q_nel = 0, thv = 0, thc = 0, nhvk = 0, nh_chk = 0;
+    int64_t kv_sz = 0, cv = 0, ck = 0, c2 = 0, ws_need = 0, t_sum = 0;
+    if (!mul2_ok(T, K, &tk) || !numel_ok(beta, &b_nel) || !numel_ok(q, &q_nel))
+        return RAD_E_SHAPE;
+    const int64_t H = b_nel / T;
+    const int64_t Hg = q_nel / tk;
     if (H <= 0 || Hg <= 0 || H % Hg != 0) return RAD_E_SHAPE;
     const int64_t grp = H / Hg;
-    if (numel(o) < T * H * V || numel(A) < T * H * chunk) return RAD_E_SHAPE;
+    if (!mul3_ok(T, H, V, &thv) || !mul3_ok(T, H, chunk, &thc) || !mul2_ok(N, H, &nh_chk))
+        return RAD_E_SHAPE;
+    if (!mul2_ok(K, V, &kv_sz) || !mul2_ok(chunk, V, &cv) || !mul2_ok(chunk, K, &ck) ||
+        !mul2_ok(chunk, chunk, &c2) || !mul2_ok(3, cv, &ws_need) ||
+        !add2_ok(kv_sz, ws_need, &t_sum) || !mul2_ok(2, ck, &ws_need) ||
+        !add2_ok(t_sum, ws_need, &t_sum) || !add2_ok(t_sum, c2, &t_sum) ||
+        !add2_ok(t_sum, kv_sz, &t_sum))
+        return RAD_E_SHAPE;
+    if (numel(o) < thv || numel(A) < thc) return RAD_E_SHAPE;
     if (!sidx) {
-        if (ht->data && numel(ht) < N * H * V * K) return RAD_E_SHAPE;
-        if (h0 && numel(h0) < N * H * V * K) return RAD_E_SHAPE;
+        if ((ht->data || h0) && !mul4_ok(N, H, V, K, &nhvk)) return RAD_E_SHAPE;
+        if (ht->data && numel(ht) < nhvk) return RAD_E_SHAPE;
+        if (h0 && numel(h0) < nhvk) return RAD_E_SHAPE;
     } else if (sidx->rank < 1 || sidx->shape[0] < N) {
         return RAD_E_SHAPE;
     }
@@ -738,7 +780,7 @@ AVX_KERNEL(gdn_chunk_scan) {
     const V4 h0v = h0 ? view4(h0, H, V, K) : V4{ nullptr, 0, 0, 0, 0 };
     const V4 htv = ht->data ? view4(ht, H, V, K) : V4{ nullptr, 0, 0, 0, 0 };
 
-    AVX_PARALLEL_FOR_IF(N * H >= 4)
+    AVX_PARALLEL_FOR_IF(nh_chk >= 4)
     for (int64_t nh = 0; nh < N * H; ++nh) {
         const int64_t n = nh / H, h = nh % H, hk = h / grp;
         const int64_t bos = cu_at(cu, n), slen = cu_at(cu, n + 1) - bos;
@@ -921,11 +963,18 @@ AVX_KERNEL(gdn_chunk_scan) {
 namespace {
 struct AnchorLayout {
     static constexpr int64_t kTmax = 16;
-    int64_t groups, fstr, vb, gb, tmax, mark;
-    AnchorLayout(int64_t K, int64_t V)
-        : groups((V + 31) / 32), fstr(groups * K + V + 2 * groups), vb(groups * K),
-          gb(groups * K + V), tmax(std::min<int64_t>(kTmax, (V * K - 1) / fstr)),
-          mark(tmax * fstr) {}
+    int64_t groups = 0, fstr = 0, vb = 0, gb = 0, tmax = 0, mark = 0;
+    bool init(int64_t K, int64_t V) {
+        int64_t vk = 0, gk = 0, g2 = 0, gkv = 0;
+        groups = (V - 1) / 32 + 1;
+        if (!mul2_ok(V, K, &vk) || !mul2_ok(groups, K, &gk) || !mul2_ok(2, groups, &g2) ||
+            !add2_ok(gk, V, &gkv) || !add2_ok(gkv, g2, &fstr))
+            return false;
+        vb = gk;
+        gb = gkv;
+        tmax = std::min<int64_t>(kTmax, (vk - 1) / fstr);
+        return mul2_ok(tmax, fstr, &mark);
+    }
     /* The anchor's column, from the stamp at the factor block `fb`'s `mark`. */
     int anchor_col(const RadTensor* st, int64_t fb) const {
         const int m = (int)(ldt(st, fb + mark) + 0.5f) - 1;
@@ -974,16 +1023,21 @@ AVX_KERNEL(gdn_recurrent_update) {
      * flattened view. */
     int64_t Hv = p_int(a, "n_head_v", 0);
     if (Hv <= 0) Hv = v->rank >= 3 ? v->shape[v->rank - 2] : 0;
-    if (Hv <= 0) return RAD_E_SHAPE;
-    const int64_t Tk = numel(v) / (Hv * V);
-    if (Tk <= 0) return RAD_E_SHAPE;
-    const int64_t Hg = numel(q) / (Tk * K);
+    int64_t hvv = 0, v_nel = 0, q_nel = 0, tkk = 0;
+    if (Hv <= 0 || !mul2_ok(Hv, V, &hvv) || !numel_ok(v, &v_nel) || !numel_ok(q, &q_nel))
+        return RAD_E_SHAPE;
+    const int64_t Tk = v_nel / hvv;
+    if (Tk <= 0 || !mul2_ok(Tk, K, &tkk)) return RAD_E_SHAPE;
+    const int64_t Hg = q_nel / tkk;
     if (Hg <= 0 || Hv % Hg != 0) return RAD_E_SHAPE;
     const int64_t grp = Hv / Hg;
 
     /* The sequence count comes from cu ([N+1]) only. */
     const int64_t n_seq = numel(cu) - 1;
-    if (n_seq <= 0) return RAD_E_SHAPE;
+    int64_t nhv_chk = 0, vk_chk = 0, hvk_chk = 0;
+    if (n_seq <= 0 || !mul2_ok(n_seq, Hv, &nhv_chk) ||
+        (state->rank < 4 && (!mul2_ok(V, K, &vk_chk) || !mul2_ok(Hv, vk_chk, &hvk_chk))))
+        return RAD_E_SHAPE;
     if (cu_at(cu, n_seq) != Tk) return RAD_E_SHAPE;
     const int64_t sw = sidx ? (sidx->rank >= 2 ? sidx->shape[sidx->rank - 1]
                                                : (numel(sidx) / n_seq > 0 ? numel(sidx) / n_seq
@@ -996,19 +1050,19 @@ AVX_KERNEL(gdn_recurrent_update) {
     const V2 si = sidx ? view2(sidx, sw) : V2{ nullptr, 0, 0 };
     /* The anchor form keeps its factors inside a head's [V, K] block of a state slot, at libr4d's
      * offsets, so the block must be dense and large enough. Checked before any write. */
-    const AnchorLayout al(K, V);
+    AnchorLayout al;
     if (anchor) {
         if (!sidx || sw < 6) return RAD_E_SHAPE;
         if (state->rank >= 4 && (state->stride[3] != 1 || state->stride[2] != K))
             return RAD_E_STRIDE;
-        if (al.tmax < 1) return RAD_E_SHAPE;
+        if (!al.init(K, V) || al.tmax < 1) return RAD_E_SHAPE;
         for (int64_t n = 0; n < n_seq; ++n) {
             const int64_t na = nacc ? ldi(nacc, offlin(nacc, n)) : 1;
             if (cu_at(cu, n + 1) - cu_at(cu, n) > al.tmax || na > al.tmax) return RAD_E_SHAPE;
         }
     }
 
-    AVX_PARALLEL_FOR_IF(n_seq * Hv >= 4)
+    AVX_PARALLEL_FOR_IF(nhv_chk >= 4)
     for (int64_t nh = 0; nh < n_seq * Hv; ++nh) {
         const int64_t n = nh / Hv, h = nh % Hv, hk = h / grp;
         const int64_t bos = cu_at(cu, n), q_len = cu_at(cu, n + 1) - bos;
@@ -1266,14 +1320,18 @@ AVX_KERNEL(gdn_conv_recurrent_update) {
     const int64_t T = o->shape[0], Hv = o->shape[1];
     if (K <= 0 || V <= 0 || T <= 0 || Hv <= 0 || o->shape[2] != V) return RAD_E_SHAPE;
     const int64_t conv_dim = x->shape[x->rank - 1];
-    if (conv_dim <= Hv * V || (conv_dim - Hv * V) % (2 * K)) return RAD_E_SHAPE;
-    const int64_t Hg = (conv_dim - Hv * V) / (2 * K);
+    int64_t hvv = 0, k2 = 0, hgk = 0, nq = 0, nv = 0, nq2 = 0, tot = 0, tot_bytes = 0;
+    if (!mul2_ok(Hv, V, &hvv) || !mul2_ok(2, K, &k2)) return RAD_E_SHAPE;
+    if (conv_dim <= hvv || (conv_dim - hvv) % k2) return RAD_E_SHAPE;
+    const int64_t Hg = (conv_dim - hvv) / k2;
     const int64_t eb = (int64_t)rad_dtype_bits(x->dtype) / 8;
     if (eb <= 0 || (int64_t)rad_dtype_bits(x->dtype) % 8) return RAD_E_DTYPE;
+    if (!mul2_ok(Hg, K, &hgk) || !mul2_ok(T, hgk, &nq) || !mul2_ok(T, hvv, &nv) ||
+        !mul2_ok(2, nq, &nq2) || !add2_ok(nq2, nv, &tot) || !mul2_ok(tot, eb, &tot_bytes))
+        return RAD_E_SHAPE;
 
     static thread_local std::vector<uint8_t> stage;
-    const int64_t nq = T * Hg * K, nv = T * Hv * V;
-    if (stage.size() < (size_t)((2 * nq + nv) * eb)) stage.resize((size_t)((2 * nq + nv) * eb));
+    if (stage.size() < (size_t)tot_bytes) stage.resize((size_t)tot_bytes);
     auto staged = [&](int64_t off, int64_t h, int64_t w) {
         RadTensor t{};
         t.data = stage.data() + off * eb;
@@ -1334,8 +1392,10 @@ AVX_KERNEL(gdn_gated_rmsnorm) {
     const int act = p_enum(a, "act", kActs, 2, 0);
     if (act != 0 && act != 1) return RAD_E_INVAL;
     if (ch <= 0) return RAD_E_SHAPE;
-    const int64_t rows = numel(x) / ch;
-    if (rows <= 0 || numel(o) < rows * ch || numel(z) < rows * ch || numel(w) < ch)
+    int64_t x_nel = 0, rc = 0;
+    if (!numel_ok(x, &x_nel)) return RAD_E_SHAPE;
+    const int64_t rows = x_nel / ch;
+    if (rows <= 0 || !mul2_ok(rows, ch, &rc) || numel(o) < rc || numel(z) < rc || numel(w) < ch)
         return RAD_E_SHAPE;
 
     float* gain = (float*)scratch_raw((size_t)ch * sizeof(float) + 64);
@@ -1345,7 +1405,7 @@ AVX_KERNEL(gdn_gated_rmsnorm) {
         else for (int64_t i = 0; i < ch; ++i) gain[i] = ldt(w, i * ws);
     }
 
-    AVX_PARALLEL_FOR_IF(rows * ch >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(rc >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t xb = rowoff(x, r, ch), zb = gate_rowoff(z, r, ch), ob = rowoff(o, r, ch);
         const int64_t zs = laststride(z), os = laststride(o);

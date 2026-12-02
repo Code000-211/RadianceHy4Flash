@@ -1682,7 +1682,7 @@ int Engine::declare() {
         const char* mode_name = cvec_.mode == RAD_CVEC_MODE_CAST ? "cast"
                               : cvec_.mode == RAD_CVEC_MODE_ADD  ? "add"
                                                                  : "project";
-        cvec_set_cast_mode(cvec_.is_cast(), cvec_.cast_think_after);
+        cvec_set_cast_mode(&cvec_cast_, cvec_.is_cast(), cvec_.cast_think_after);
         RAD_INFO("control vectors: %s: mode=%s, %lld directions of %lld%s, layers %d..%d, scale %.3f -- "
                  "default %s%s",
                  cvec_.path.c_str(), mode_name, (long long) cvec_.n_dirs,
@@ -1697,7 +1697,7 @@ int Engine::declare() {
                "requests opt in");
     } else {
         cvec_default_.store(false);
-        cvec_set_cast_mode(false, 24);
+        cvec_set_cast_mode(&cvec_cast_, false, 24);
     }
 
     /* Declare once per rank (rank and world_size in RadBuildCtx; the plugin declares dimensions

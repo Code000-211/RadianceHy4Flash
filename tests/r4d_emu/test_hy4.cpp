@@ -135,9 +135,8 @@ static RadParam pf(const char* k, double v) { RadParam p{}; p.key = k; p.kind = 
 static RadParam ps(const char* k, const char* v) { RadParam p{}; p.key = k; p.kind = RAD_P_STR; p.sval = v; return p; }
 
 static int g_fails = 0, g_cases = 0;
-/* g_quiet: no line for a passing case. g_ref_shape: libref's RAD_E_SHAPE still compares (dfly_sel's
- * failed rows, which a debug libref also reports; the outputs are written either way). */
-static bool g_quiet = false, g_ref_shape = false;
+/* g_quiet: no line for a passing case. */
+static bool g_quiet = false;
 
 static void check(const char* op, RadLaunchFn kernel, const std::string& what, std::vector<RadParam> p,
                   std::vector<Opd>& ops) {
@@ -160,7 +159,7 @@ static void check(const char* op, RadLaunchFn kernel, const std::string& what, s
     ar.t = ta.data(); ar.n_t = (int)n; ar.p = p.data(); ar.n_p = (int)p.size(); ar.world_size = 1;
     ak.t = tb.data(); ak.n_t = (int)n; ak.p = p.data(); ak.n_p = (int)p.size(); ak.world_size = 1;
     const int rr = ref->launch(&ar, nullptr), rk = kernel(&ak, nullptr);
-    if ((rr != RAD_OK && !(g_ref_shape && rr == RAD_E_SHAPE)) || rk != RAD_OK) {
+    if (rr != RAD_OK || rk != RAD_OK) {
         std::printf("FAIL %s: libref rc=%d kernel rc=%d\n", what.c_str(), rr, rk);
         ++g_fails;
         return;
@@ -549,10 +548,8 @@ static void dfly_sel() {
                              : "dfly_sel every G 512 golden case in one call");
     for (uint64_t seed = 1; seed <= 1000; ++seed)
         dfly_sel_case(hy4dfly::random(seed), seed & 1, (seed % 4) == 0 ? 2 : 0, "dfly_sel random geometry");
-    g_ref_shape = true;
     for (uint64_t seed = 1; seed <= 100; ++seed)
         dfly_sel_case(hy4dfly::random(5000 + seed, true), true, 0, "dfly_sel random geometry, tables past blocks");
-    g_ref_shape = false;
     g_quiet = false;
     std::printf("dfly_sel: %d case(s), %d failure(s)\n", g_cases - cases, g_fails - before);
 }

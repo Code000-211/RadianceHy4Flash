@@ -245,7 +245,7 @@ __device__ __forceinline__ uint32_t moe_iqr_body(const uint32_t bx, R4D_MOEIQR_P
     /* `mode`: bit 0 `a_sorted`, bits 1-2 the class shift, bit 3 the activation's scale per 256 of
      * K, bits 8+ `parts` (r4d_moe.hip's). */
     const uint32_t a_sorted = mode & 1u, cshift = (mode >> 1) & 3u, ash = (mode >> 3) & 1u;
-    const uint32_t parts = mode >> 8;
+    (void)(mode >> 8);
     /* the waves' transpose tiles, then their partials (8 x 32 floats a wave, in its own tile) */
     __shared__ __attribute__((aligned(16))) uint8_t s_tr[NW * kTrBytes];
     static_assert(8u * kWave * 4u <= kTrBytes, "a wave's partials in its transpose tile");
@@ -982,6 +982,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
          * activation scale groups. */
         if (Kc[q] % a_group || Nc[q] % (16 * parts) || (Nc[q] / parts) % run)
             return R4D_NO(RAD_E_SHAPE);
+        if (!r4d_u32_ok(Nc[q]) || !r4d_u32_ok(Kc[q])) return R4D_NO(RAD_E_SHAPE);
         g.c[q].w = (const void* const*)Wc[q]->data;
         g.c[q].s = (const void* const*)Wsc[q]->data;
         g.c[q].n = (uint32_t)Nc[q];
@@ -1003,7 +1004,13 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     if (a_ld < 0 || M <= 0) return R4D_NO(RAD_E_STRIDE);
     const long long as_ld = r4d_rows_pitch(As, K / a_group, &Ms);
     if (as_ld < 0 || Ms < M) return R4D_NO(RAD_E_STRIDE);
+    if (!r4d_contig(sorted) || !r4d_contig(off)) return R4D_NO(RAD_E_STRIDE);
     if (r4d_numel(sorted) < T || r4d_numel(off) < n_expert + 1) return R4D_NO(RAD_E_SHAPE);
+    long long tk_T = 0;
+    if (!r4d_u32_ok(T) || !r4d_u32_ok(N) || !r4d_u32_ok(n_expert) || !r4d_u32_ok(a_ld) ||
+        !r4d_u32_ok(as_ld) || !r4d_u32_ok(y_ld) || !r4d_mul_ok(top_k, T, &tk_T) ||
+        tk_T > (long long)1 << 31)
+        return R4D_NO(RAD_E_SHAPE);
     const char* ord = r4d_gets(a, "a_order");
     const bool a_sorted = ord && !std::strcmp(ord, "sorted");
     if (ord && !a_sorted && std::strcmp(ord, "token")) return R4D_NO(RAD_E_UNSUPPORTED);
@@ -1021,7 +1028,6 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     g.T = (uint32_t)T;
     g.N = (uint32_t)N;
     g.n_expert = (uint32_t)n_expert;
-    if (top_k * T > (long long)1 << 31) return R4D_NO(RAD_E_SHAPE);
     g.inv_k = top_k == 1 ? 0u : (uint32_t)(((uint64_t)1 << 32) / (uint64_t)top_k + 1u);
     g.x_ld = (uint32_t)a_ld;
     g.xs_ld = (uint32_t)as_ld;

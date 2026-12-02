@@ -3491,12 +3491,16 @@ TEST(the_engram_table_takes_a_bf16_or_an_f32_row_scale) {
     auto bf = [](RadBuilder* b) {
         bf16_encs(b);
         b->encs.insert(b->encs.begin(), { { "engram_table", rad_enc_affine(RAD_F8E4M3, RAD_BF16, 1, 0) },
-                                          { "engram_mult", rad_enc_plain(RAD_I64) } });
+                                          { "engram_mult", rad_enc_plain(RAD_I64) },
+                                          { "engram_vocab_sizes", rad_enc_plain(RAD_I64) },
+                                          { "engram_offsets", rad_enc_plain(RAD_I64) } });
     };
     auto f32 = [](RadBuilder* b) {
         bf16_encs(b);
         b->encs.insert(b->encs.begin(), { { "engram_table", rad_enc_affine(RAD_F8E4M3, RAD_F32, 1, 0) },
-                                          { "engram_mult", rad_enc_plain(RAD_I64) } });
+                                          { "engram_mult", rad_enc_plain(RAD_I64) },
+                                          { "engram_vocab_sizes", rad_enc_plain(RAD_I64) },
+                                          { "engram_offsets", rad_enc_plain(RAD_I64) } });
     };
     for (auto encs : { +bf, +f32 }) {
         Declared d(encs);
@@ -5426,7 +5430,9 @@ void served_u3_encs(RadBuilder* b) {
             e.first == "ffn_latent_in" || e.first == "ffn_latent_out")
             e.second = iqr;
     b->encs.insert(b->encs.begin(), { { "engram_table", rad_enc_affine(RAD_F8E4M3, RAD_F32, 1, 0) },
-                                      { "engram_mult", rad_enc_plain(RAD_I64) } });
+                                      { "engram_mult", rad_enc_plain(RAD_I64) },
+                                      { "engram_vocab_sizes", rad_enc_plain(RAD_I64) },
+                                      { "engram_offsets", rad_enc_plain(RAD_I64) } });
 }
 
 }  // namespace
@@ -5524,7 +5530,9 @@ TEST(the_engram_round_trip_declares_its_planes_only_when_it_is_taken) {
         bf16_encs(b);
         b->encs.insert(b->encs.begin(),
                        { { "engram_table", rad_enc_affine(RAD_F8E4M3, RAD_F32, 1, 0) },
-                         { "engram_mult", rad_enc_plain(RAD_I64) } });
+                         { "engram_mult", rad_enc_plain(RAD_I64) },
+                         { "engram_vocab_sizes", rad_enc_plain(RAD_I64) },
+                         { "engram_offsets", rad_enc_plain(RAD_I64) } });
     }, 1, 0, false, 128, 0, 0, 0, two_engram_layers);
     REQUIRE_EQ(e4m3.rc, RAD_OK);
     steps_clean_at(e4m3.b, 0, 1);

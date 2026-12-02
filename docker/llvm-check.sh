@@ -12,17 +12,17 @@ B=$1
 STOCK=/opt/rocm/lib/llvm/bin/clang++
 IMAGE=/opt/rocm-repeatable/lib/llvm/bin/clang++
 OBJCOPY=/opt/rocm/lib/llvm/bin/llvm-objcopy
-O=libr4d/CMakeFiles/libr4d.dir/r4d_hc_bf16.hip.o
+O=libr4d_hy4flash/CMakeFiles/libr4d_hy4flash.dir/r4d_hc_bf16.hip.o
 fail() { echo "llvm-check: $*" >&2; exit 1; }
 
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 cd "$B"
-# A build for one card (`docker/build.sh -t gfx1151`) compiles no libr4d -- that library is
-# another family's -- so there is no compile command to rerun and nothing to check: the
-# pairing this script verifies lives in device code this build does not contain.
-cmds=$(ninja -t commands libr4d 2>/dev/null) || {
-    echo "llvm-check: this build has no libr4d (its GPU targets are filtered); skipped"
+# A build whose GPU targets filter out RDNA4 compiles no libr4d_hy4flash, so there is no compile
+# command to rerun and nothing to check: the pairing this script verifies lives in device code
+# this build does not contain.
+cmds=$(ninja -t commands libr4d_hy4flash 2>/dev/null) || {
+    echo "llvm-check: this build has no libr4d_hy4flash (its GPU targets are filtered); skipped"
     exit 0
 }
 line=$(grep -m1 -F -- "-o $O " <<< "$cmds") || fail "no compile command for $O"

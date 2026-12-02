@@ -164,9 +164,9 @@ int score_body(const RadArgs* a, RadStream stream) {
     RadTensor k = a->t[3], ks = a->t[4];
     const bool packed = k.dtype == RAD_U8;
     if (packed) {
-        if (ks.data || k.rank != 4 || k.shape[1] != 1 || k.shape[2] != 4 || k.shape[3] != 34 ||
-            k.stride[3] != 1 || k.stride[2] != 34 || k.stride[0] < 136 || k.stride[0] % 4 ||
-            ((uintptr_t)k.data & 3))
+        if (ks.data || k.rank != 4 || k.shape[0] < 1 || k.shape[1] != 1 || k.shape[2] != 4 ||
+            k.shape[3] != 34 || k.stride[3] != 1 || k.stride[2] != 34 || k.stride[0] < 136 ||
+            k.stride[0] % 4 || ((uintptr_t)k.data & 3))
             return RAD_E_SHAPE;
         ks = {};
         ks.data = k.data ? (uint8_t*)k.data + 128 : nullptr;
@@ -181,35 +181,56 @@ int score_body(const RadArgs* a, RadStream stream) {
     }
     const auto &bt = a->t[5], &cu = a->t[6], &nc = a->t[7], &o = a->t[8];
     const RadTensor* cu_part = rad_arg_in(a, 9);
+    for (int i = 0; i < 9; ++i)
+        if (!(packed && i == 4) && !a->t[i].data) return RAD_E_INVAL;
+    const auto qk = i8 ? RAD_I8 : RAD_F8E4M3;
+    if (q.dtype != qk || k.dtype != qk || qs.dtype != RAD_F32 ||
+        g.dtype != RAD_F32 || ks.dtype != RAD_F32 || o.dtype != RAD_F32 || bt.dtype != RAD_I32 ||
+        cu.dtype != RAD_I32 || nc.dtype != RAD_I32)
+        return RAD_E_DTYPE;
     const long long part = r4d_geti_or(a, "row_part", -1);
     /* 32 heads (GLM) or 16 (Hy4-flash); the rows say which they serve. */
     const long long H = r4d_geti_or(a, "heads", 0);
     if (H != 16 && H != 32) return RAD_E_SHAPE;
+    long long gh = 0;
     if (q.rank == 2 && qs.rank == 2 && qs.shape[1] == 1 && g.rank == 2 &&
-        q.shape[0] == g.shape[0] * H && qs.shape[0] == q.shape[0]) {
+        g.shape[0] >= 1 && r4d_mul_ok(g.shape[0], H, &gh) &&
+        q.shape[0] == gh && qs.shape[0] == gh) {
+        if (q.stride[0] < 128 || qs.stride[0] < 1) return RAD_E_STRIDE;
+        long long qs0 = 0, qss0 = 0;
+        if (!r4d_mul_ok(q.stride[0], H, &qs0) || !r4d_mul_ok(qs.stride[0], H, &qss0))
+            return RAD_E_SHAPE;
         q.rank = 3;
         q.shape[0] = g.shape[0];
         q.shape[2] = q.shape[1];
         q.shape[1] = H;
         q.stride[2] = q.stride[1];
         q.stride[1] = q.stride[0];
-        q.stride[0] *= H;
+        q.stride[0] = qs0;
         qs.shape[0] = g.shape[0];
         qs.shape[1] = H;
         qs.stride[1] = qs.stride[0];
-        qs.stride[0] *= H;
+        qs.stride[0] = qss0;
     }
     /* A part scores o's rows from step row part * rows; the query operands span the step. */
-    const long long rows = o.rank == 2 ? o.shape[0] : 0, row0 = part > 0 ? part * rows : 0;
+    const long long rows = o.rank == 2 ? o.shape[0] : 0;
+    long long row0 = 0, row_end = 0;
     if (part >= 0) {
-        if (q.rank != 3 || qs.rank != 2 || g.rank != 2 || rows < 1 || part > INT_MAX / rows ||
-            q.shape[0] < row0 + rows || qs.shape[0] != q.shape[0] || g.shape[0] != q.shape[0])
+        if (rows < 1 || rows > INT_MAX || (part > 0 && !r4d_mul_ok(part, rows, &row0)) ||
+            row0 > INT_MAX || !r4d_add_ok(row0, rows, &row_end))
             return RAD_E_SHAPE;
-        if (q.data && qs.data && g.data) {
-            q.data = (uint8_t*)q.data + row0 * q.stride[0];
-            qs.data = (float*)qs.data + row0 * qs.stride[0];
-            g.data = (float*)g.data + row0 * g.stride[0];
-        }
+        if (q.rank != 3 || qs.rank != 2 || g.rank != 2 ||
+            q.shape[0] < row_end || qs.shape[0] != q.shape[0] || g.shape[0] != q.shape[0])
+            return RAD_E_SHAPE;
+        if (q.stride[0] < 0 || qs.stride[0] < 0 || g.stride[0] < 0) return RAD_E_STRIDE;
+        long long q_off = 0, qs_off = 0, g_off = 0;
+        if ((row0 > 0 && (!r4d_mul_ok(row0, q.stride[0], &q_off) ||
+                          !r4d_mul_ok(row0, qs.stride[0], &qs_off) ||
+                          !r4d_mul_ok(row0, g.stride[0], &g_off))))
+            return RAD_E_SHAPE;
+        q.data = (uint8_t*)q.data + q_off;
+        qs.data = (float*)qs.data + qs_off;
+        g.data = (float*)g.data + g_off;
         q.shape[0] = qs.shape[0] = g.shape[0] = rows;
     }
     if (cu_part) {
@@ -218,27 +239,23 @@ int score_body(const RadArgs* a, RadStream stream) {
         if (cu_part->rank != 1 || cu_part->shape[0] != cu.shape[0] || cu_part->stride[0] < 1)
             return RAD_E_SHAPE;
     }
-    const auto qk = i8 ? RAD_I8 : RAD_F8E4M3;
-    if (q.dtype != qk || k.dtype != qk || qs.dtype != RAD_F32 ||
-        g.dtype != RAD_F32 || ks.dtype != RAD_F32 || o.dtype != RAD_F32 || bt.dtype != RAD_I32 ||
-        cu.dtype != RAD_I32 || nc.dtype != RAD_I32)
-        return RAD_E_DTYPE;
-    for (int i = 0; i < 9; ++i)
-        if (!(packed && i == 4) && !a->t[i].data) return RAD_E_INVAL;
+    long long h_q1 = 0, h_qs1 = 0, h_g1 = 0, bt_span = 0;
     if (r4d_geti_or(a, "n", 0) != 128 || q.rank != 3 ||
         q.shape[0] < 1 || q.shape[0] > 65535 || q.shape[1] != H || q.shape[2] != 128 ||
-        q.stride[2] != 1 || q.stride[1] < 128 || q.stride[0] < H * q.stride[1] || qs.rank != 2 ||
-        g.rank != 2 || qs.shape[0] != q.shape[0] || g.shape[0] != q.shape[0] || qs.shape[1] != H ||
+        q.stride[2] != 1 || q.stride[1] < 128 || !r4d_mul_ok(H, q.stride[1], &h_q1) ||
+        q.stride[0] < h_q1 || qs.rank != 2 || g.rank != 2 ||
+        qs.shape[0] != q.shape[0] || g.shape[0] != q.shape[0] || qs.shape[1] != H ||
         g.shape[1] != H || qs.stride[1] < 1 || g.stride[1] < 1 ||
-        qs.stride[0] < H * qs.stride[1] || g.stride[0] < H * g.stride[1] || k.rank != 2 ||
+        !r4d_mul_ok(H, qs.stride[1], &h_qs1) || !r4d_mul_ok(H, g.stride[1], &h_g1) ||
+        qs.stride[0] < h_qs1 || g.stride[0] < h_g1 || k.rank != 2 ||
         k.shape[0] < 1 || k.shape[0] > INT_MAX || k.shape[1] != 128 || k.stride[1] != 1 ||
         k.stride[0] < 128 || ks.rank != 1 || ks.shape[0] != k.shape[0] || ks.stride[0] < 1 ||
-        bt.rank != 2 || bt.shape[0] < 1 || bt.shape[0] > INT_MAX || bt.stride[1] < 1 ||
-        cu.rank != 1 || cu.shape[0] != bt.shape[0] + 1 || nc.rank != 1 ||
-        nc.shape[0] != bt.shape[0] || cu.stride[0] < 1 || nc.stride[0] < 1 || o.rank != 2 ||
-        o.shape[0] != q.shape[0] || o.shape[1] < 1 || o.shape[1] > INT_MAX - 15 ||
-        o.shape[1] > bt.shape[1] || o.stride[1] != 1 || o.stride[0] < o.shape[1] ||
-        bt.stride[0] < bt.shape[1] * bt.stride[1])
+        bt.rank != 2 || bt.shape[0] < 1 || bt.shape[0] > INT_MAX || bt.shape[1] < 1 ||
+        bt.stride[1] < 1 || !r4d_mul_ok(bt.shape[1], bt.stride[1], &bt_span) ||
+        bt.stride[0] < bt_span || cu.rank != 1 || cu.shape[0] != bt.shape[0] + 1 ||
+        nc.rank != 1 || nc.shape[0] != bt.shape[0] || cu.stride[0] < 1 || nc.stride[0] < 1 ||
+        o.rank != 2 || o.shape[0] != q.shape[0] || o.shape[1] < 1 || o.shape[1] > INT_MAX - 32 ||
+        o.shape[1] > bt.shape[1] || o.stride[1] != 1 || o.stride[0] < o.shape[1])
         return RAD_E_SHAPE;
     ScoreMeta m{ q.stride[0],      q.stride[1],    qs.stride[0], qs.stride[1],    g.stride[0],
                  g.stride[1],      k.stride[0],    ks.stride[0], bt.stride[0],    bt.stride[1],

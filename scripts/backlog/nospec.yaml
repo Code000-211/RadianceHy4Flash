@@ -1,7 +1,7 @@
 server:
   host: 127.0.0.1
   port: 8041
-  kernels: libr4d,libavx
+  kernels: libr4d_hy4flash,libavx
 memory:
   gpu-headroom-mib: 128
 models:

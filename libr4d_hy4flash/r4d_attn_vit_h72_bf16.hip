@@ -449,6 +449,9 @@ extern "C" int r4d_rad_attn_vit(const RadArgs* a, RadStream s) {
     const RadTensor* cu = r4d_opt(a, AD_CU);
     const RadTensor* o  = r4d_opt(a, AD_OUT);
     if (!q || !k || !v || !cu || !o) return R4D_NO(RAD_E_INVAL);
+    if (q->dtype != RAD_BF16 || k->dtype != RAD_BF16 || v->dtype != RAD_BF16 ||
+        o->dtype != RAD_BF16 || cu->dtype != RAD_I32)
+        return R4D_NO(RAD_E_DTYPE);
     if (!r4d_contig(cu)) return R4D_NO(RAD_E_STRIDE);
 
     /* [tokens, heads, 72] dense, or [tokens, heads * 72] at its own row pitch (a column slice of
@@ -469,7 +472,8 @@ extern "C" int r4d_rad_attn_vit(const RadArgs* a, RadStream s) {
         return R4D_NO(RAD_E_STRIDE);
     if (hk != heads || hv != heads || ho != heads) return R4D_NO(RAD_E_SHAPE);
     if (tk < total || tv < total || to < total) return R4D_NO(RAD_E_SHAPE);
-    if (cu->rank != 1 || cu->shape[0] < 2) return R4D_NO(RAD_E_SHAPE);
+    if (cu->rank != 1 || cu->shape[0] < 2 || cu->shape[0] - 1 > INT32_MAX)
+        return R4D_NO(RAD_E_SHAPE);
 
     const int num_seqs = (int)(cu->shape[0] - 1);
 
@@ -477,6 +481,13 @@ extern "C" int r4d_rad_attn_vit(const RadArgs* a, RadStream s) {
      * device-side cu_seqlens. Defaults to the total token count. */
     long long msl = r4d_geti_or(a, "max_seqlen", 0);
     if (msl <= 0) msl = total;
+    if (msl > INT32_MAX || heads > INT32_MAX ||
+        q_ld > INT32_MAX || k_ld > INT32_MAX || v_ld > INT32_MAX || o_ld > INT32_MAX)
+        return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_aligned(q->data, 16) || !r4d_aligned(k->data, 16) ||
+        !r4d_aligned(v->data, 16) || !r4d_aligned(o->data, 16))
+        return R4D_NO(RAD_E_ALIGN);
+    if ((q_ld | k_ld | v_ld | o_ld) & 7) return R4D_NO(RAD_E_STRIDE);
 
     const float scale = (float)r4d_getf(a, "scale", 1.0 / std::sqrt((double)head_dim));
 

@@ -2175,8 +2175,8 @@ TEST(paced_promotions_go_out_at_the_marks_and_land_the_pool_bytes) {
     CHECK_OK(m.publish_landed(&h));
     CHECK(h.tier(a) != Tier::VRAM);
     m.pace_begin(8);
-    work.run(compute);
     CHECK_OK(m.pace_mark(compute));
+    work.run(compute);
     CHECK_EQ(m.pace_held(), (size_t)0);
     CHECK_EQ(m.stats().paced_units, (uint64_t)1);
     CHECK_EQ(m.stats().paced_marks, (uint64_t)1);

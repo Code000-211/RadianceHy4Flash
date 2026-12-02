@@ -26,7 +26,6 @@
 #include "rad_quant.h"
 
 #include <dlfcn.h>
-#include "util/json.h"
 
 #include <sys/stat.h>
 
@@ -53,203 +52,6 @@ using namespace rad;
 namespace {
 
 bool file_exists(const std::string& p) { std::ifstream f(p); return (bool)f; }
-
-/* clef (decision.type=clef): the head's geometry from joint_head_config.json beside the
- * checkpoint, and its three learned scalars from the head's own tensors (joint_head.safetensors,
- * merged with --add), into the header. The plugin declares the head from the geometry
- * (arch/common/rad_block_clef.h) and the server applies the scalars (core/server/clef.h). */
-int clef_metadata(const std::string& in, const std::string& config_dir, const Checkpoint& ck,
-                  MetaOwn& meta) {
-    /* The head lives in the clef plugins, selected by the architecture id. A container that
-     * says decision.type=clef but keeps its qwen35 id would load the trunk alone and answer
-     * /v1/systemone from a head that never ran. */
-    if (meta.arch != "clef") {
-        RAD_ERR("%s: decision.type=clef needs the clef plugins: convert with --arch clef (the "
-                "container's architecture is '%s')", in.c_str(), meta.arch.c_str());
-        return -1;
-    }
-    std::string dir = config_dir;
-    if (dir.empty()) {
-        struct stat st{};
-        if (stat(in.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) dir = in;
-        else {
-            const size_t slash = in.find_last_of('/');
-            dir = slash == std::string::npos ? "." : in.substr(0, slash);
-        }
-    }
-    const std::string path = dir + "/joint_head_config.json";
-    std::ifstream f(path);
-    if (!f) {
-        RAD_ERR("%s: decision.type=clef needs the head's joint_head_config.json beside the "
-                "checkpoint (or under --config)", path.c_str());
-        return -1;
-    }
-    Json c;
-    try { f >> c; } catch (const std::exception& e) {
-        RAD_ERR("%s: %s", path.c_str(), e.what());
-        return -1;
-    }
-    for (const char* k : { "hidden_size", "width", "routing_layers", "layers", "heads", "feedforward" }) {
-        if (!c.contains(k) || !c[k].is_number_integer() || c[k].get<long long>() <= 0) {
-            RAD_ERR("%s: `%s` is missing or not a positive integer", path.c_str(), k);
-            return -1;
-        }
-        meta.set(std::string("decision.clef.") + k, std::to_string(c[k].get<long long>()));
-    }
-    for (const char* k : { "prior_logit_scale", "joint_logit_scale", "residual_gate" }) {
-        const SrcTensor* t = ck.find(k);
-        if (!t || !t->data || t->bytes < 2) {
-            RAD_ERR("the head's `%s` is not in the checkpoint: add joint_head.safetensors with "
-                    "--add", k);
-            return -1;
-        }
-        float v = 0.0f;
-        if (t->rad_dtype == RAD_BF16) {
-            uint16_t h = 0;
-            std::memcpy(&h, t->data, 2);
-            const uint32_t u = (uint32_t)h << 16;
-            std::memcpy(&v, &u, 4);
-        } else if (t->rad_dtype == RAD_F32 && t->bytes >= 4) {
-            std::memcpy(&v, t->data, 4);
-        } else {
-            RAD_ERR("the head's `%s` is %s; bf16 or f32 is read", k, rad_dtype_name(t->rad_dtype));
-            return -1;
-        }
-        char s[32];
-        std::snprintf(s, sizeof s, "%.9g", (double)v);
-        meta.set(std::string("decision.clef.") + k, s);
-    }
-    RAD_INFO("clef     head %s x %s, %s routing + %s decoder layers; scalars from the checkpoint",
-             meta.get("decision.clef.width"), meta.get("decision.clef.heads"),
-             meta.get("decision.clef.routing_layers"), meta.get("decision.clef.layers"));
-    return 0;
-}
-
-/* The rounding every Laya checkpoint needs: the release ships f16 (laya.train saves .half()), and
- * the laya plugin reads its linears and tables in bf16, as the release computes them on a card.
- * Norms and biases are declared f32, an exact widening of f16, so no rule names them. */
-const char* const kLayaBf16 =
-    "token_embd.weight          cast dtype=bf16\n"
-    "type_emb.weight            cast dtype=bf16\n"
-    "scorer.fc1.weight          cast dtype=bf16\n"
-    "scorer.fc2.weight          cast dtype=bf16\n"
-    "blk.*.attn_qkv.weight      cast dtype=bf16\n"
-    "blk.*.attn_out.weight      cast dtype=bf16\n"
-    "blk.*.ffn_in_gate.weight   cast dtype=bf16\n"
-    "blk.*.ffn_down.weight      cast dtype=bf16\n"
-    "head.*.attn_qkv.weight     cast dtype=bf16\n"
-    "head.*.attn_out.weight     cast dtype=bf16\n"
-    "head.*.ffn_up.weight       cast dtype=bf16\n"
-    "head.*.ffn_down.weight     cast dtype=bf16\n";
-
-/* Laya (a checkpoint whose config.json says model_type laya, or --set decision.type=laya): the
- * release keeps its parts in folders, so the encoder's geometry comes from encoder/config.json,
- * the head's settings from rl_agent_config.json and the vocabulary from tokenizer/. The plugin
- * declares from the geometry (arch/laya); the server builds each question's sequence from the
- * special tokens and lengths and applies the fitted temperatures (core/server/laya.h). */
-int laya_metadata(const std::string& in, const std::string& config_dir, MetaOwn& meta,
-                  std::string* tokjson) {
-    if (meta.arch != "laya") {
-        RAD_ERR("%s: decision.type=laya needs a Laya checkpoint directory, whose config.json says "
-                "model_type laya (this one's architecture is '%s')", in.c_str(), meta.arch.c_str());
-        return -1;
-    }
-    std::string dir = config_dir;
-    if (dir.empty()) {
-        struct stat st{};
-        if (stat(in.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) dir = in;
-        else {
-            const size_t slash = in.find_last_of('/');
-            dir = slash == std::string::npos ? "." : in.substr(0, slash);
-        }
-    }
-    auto read_json = [](const std::string& path, Json* j) {
-        std::ifstream f(path);
-        if (!f) { RAD_ERR("%s: a Laya checkpoint carries it; cannot read it", path.c_str()); return -1; }
-        try { f >> *j; } catch (const std::exception& e) {
-            RAD_ERR("%s: %s", path.c_str(), e.what());
-            return -1;
-        }
-        return j->is_object() ? 0 : -1;
-    };
-
-    /* The encoder's own config: its geometry and free-form keys (layer_types, local_attention,
-     * the rotary thetas), keeping the checkpoint's model_type, which named the plugin. */
-    MetaOwn enc;
-    if (meta_from_config_json(dir + "/encoder", &enc) != RAD_OK) return -1;
-    for (size_t i = 0; i < enc.keys.size(); ++i)
-        if (enc.keys[i] != "model_type" && enc.keys[i] != "architectures") meta.set(enc.keys[i], enc.vals[i]);
-    meta.m = enc.m;
-
-    Json rl;
-    if (read_json(dir + "/rl_agent_config.json", &rl) < 0) return -1;
-    const std::pair<const char*, long long> counts[] = { { "max_len", 1 }, { "head_max_len", 1 },
-                                                         { "head_layers", 0 } };
-    for (const auto& [k, least] : counts) {
-        if (!rl.contains(k) || !rl[k].is_number_integer() || rl[k].get<long long>() < least) {
-            RAD_ERR("%s/rl_agent_config.json: `%s` is missing or not a count", dir.c_str(), k);
-            return -1;
-        }
-        meta.set(std::string("decision.laya.") + k, std::to_string(rl[k].get<long long>()));
-    }
-    if (rl.contains("option_layout") && rl["option_layout"] != "sequential") {
-        RAD_ERR("%s/rl_agent_config.json: option_layout '%s'; the sequential layout every "
-                "published checkpoint uses is served", dir.c_str(), rl["option_layout"].dump().c_str());
-        return -1;
-    }
-    auto num = [](double v) { char s[32]; std::snprintf(s, sizeof s, "%.9g", v); return std::string(s); };
-    std::string temps = "1 1 1";
-    if (rl.contains("temperature")) {
-        const Json& t = rl["temperature"];
-        if (!t.is_array() || t.size() != 3 || !t[0].is_number() || !t[1].is_number() || !t[2].is_number()) {
-            RAD_ERR("%s/rl_agent_config.json: `temperature` is not three numbers (choice, score, "
-                    "noul)", dir.c_str());
-            return -1;
-        }
-        temps = num(t[0].get<double>()) + " " + num(t[1].get<double>()) + " " + num(t[2].get<double>());
-    }
-    meta.set("decision.laya.temperature", temps);
-    if (rl.contains("temperature_by_options") && rl["temperature_by_options"].is_object())
-        for (const auto& kv : rl["temperature_by_options"].items())
-            if (kv.value().is_number())
-                meta.set("decision.laya.temperature_by_options." + kv.key(), num(kv.value().get<double>()));
-
-    /* The special tokens by name (tokenizer_config.json), their ids from tokenizer.json. */
-    const std::string tdir = dir + "/tokenizer";
-    if (tokjson->empty()) *tokjson = tdir + "/tokenizer.json";
-    Json tc, tj;
-    if (read_json(tdir + "/tokenizer_config.json", &tc) < 0 || read_json(*tokjson, &tj) < 0) return -1;
-    for (const char* which : { "cls_token", "sep_token", "mask_token" }) {
-        const Json* v = tc.contains(which) ? &tc[which] : nullptr;
-        if (v && v->is_object() && v->contains("content")) v = &(*v)["content"];
-        if (!v || !v->is_string()) {
-            RAD_ERR("%s/tokenizer_config.json: no `%s`", tdir.c_str(), which);
-            return -1;
-        }
-        const std::string tok = v->get<std::string>();
-        long long id = -1;
-        if (tj.contains("added_tokens"))
-            for (const auto& a : tj["added_tokens"])
-                if (a.contains("content") && a["content"] == tok && a.contains("id")) id = a["id"].get<long long>();
-        if (id < 0 && tj.contains("model") && tj["model"].contains("vocab") && tj["model"]["vocab"].is_object() &&
-            tj["model"]["vocab"].contains(tok))
-            id = tj["model"]["vocab"][tok].get<long long>();
-        if (id < 0) {
-            RAD_ERR("%s: the %s '%s' is not in the vocabulary", tokjson->c_str(), which, tok.c_str());
-            return -1;
-        }
-        const std::string base = std::string(which).substr(0, std::strlen(which) - 6);
-        meta.set("decision.laya." + base, std::to_string(id));
-        if (base == "mask") meta.set("decision.laya.mask_token", tok);
-    }
-    meta.set("decision.type", "laya");
-    meta.finish();
-    RAD_INFO("laya     %s: encoder %lld x %lld, head %s layers, max_len %s, head_max_len %s",
-             dir.c_str(), (long long)meta.m.n_layers, (long long)meta.m.n_embd,
-             meta.get("decision.laya.head_layers"), meta.get("decision.laya.max_len"),
-             meta.get("decision.laya.head_max_len"));
-    return 0;
-}
 
 /* `blk.12.attn_q.weight` -> 12; -1 for a model-level name (GGUF naming, as in an imatrix). */
 int32_t layer_from_name(const std::string& n) {
@@ -356,10 +158,6 @@ void usage() {
         "                       the first is searched first). A weight\n"
         "                       it holds with the same encoding, quantiser, options and shape is\n"
         "                       copied from it instead of quantised again\n"
-        "      --add-vision BASE.rad   add a Gemma 4 MoE vision tower to a text-only container.\n"
-        "                       Input is the vision safetensors with its source config. Copy all\n"
-        "                       base weight planes, vocab and metadata to a new output.\n"
-        "                       Supports --config, --home, --kernels and --plan-only.\n"
         "      --changed FILE   with --reuse: checkpoint tensors (one name a line) that differ from\n"
         "                       the checkpoint the --reuse container was converted from. Every\n"
         "                       weight that reads one is converted; the rest are copied\n"
@@ -446,7 +244,7 @@ int main(int argc, char** argv) {
     bool     max_spec_given = false;
     int      report_n = 20;
     bool     verbose = false, plan_only = false, list_quant = false, skeleton = false;
-    std::string reuse_path, changed_path, vision_base;
+    std::string reuse_path, changed_path;
     std::vector<std::string> reuse_more;   /* --reuse given again: more containers to copy from */
     std::vector<std::string> defer;        /* --defer: globs of the weights this run leaves out */
     std::vector<std::string> replace;      /* --replace: globs of the weights --in-place may rewrite */
@@ -496,14 +294,6 @@ int main(int argc, char** argv) {
         else if (a == "--max-spec")  { max_spec = (int)num("--max-spec", 0, INT32_MAX);
                                        max_spec_given = true; }
         else if (a == "--draft-model") draft_dir = next("--draft-model");
-        else if (a == "--add-vision") {
-            const char* path = next("--add-vision");
-            if (!*path || !vision_base.empty()) {
-                RAD_ERR("--add-vision takes one nonempty base container path");
-                return 2;
-            }
-            vision_base = path;
-        }
         else if (a == "--plan-only") plan_only = true;
         else if (a == "--skeleton")  skeleton = true;
         else if (a == "--report")    report_n = (int)num("--report", 0, INT32_MAX);
@@ -547,22 +337,6 @@ int main(int argc, char** argv) {
             return 2;
         } else if (in.empty()) in = a;
         else { std::fprintf(stderr, "rad-convert: more than one input given\n"); return 2; }
-    }
-
-    if (!vision_base.empty()) {
-        if (in.empty() || out.empty() || in_place || list_quant || !reuse_path.empty() ||
-            !recipe_files.empty() || !quant_flags.empty() || !set_kv.empty() ||
-            !arch_override.empty() || !tokjson.empty() || !tokjson2.empty() || !chat_tmpl.empty() ||
-            !add_files.empty() || !draft_dir.empty() || !imat_path.empty() || !lora_paths.empty() ||
-            !lora_map.empty() || lora_strength != 1.0 || !changed_path.empty() || !gpus.empty() ||
-            max_tok_given || max_ctx != 0 || max_spec_given || kv_dtype != RAD_DT_INVALID ||
-            report_n != 20) {
-            RAD_ERR("--add-vision needs an input, a new -o path, and only its supported options "
-                    "(see --help)");
-            return 2;
-        }
-        RAD_ERR("--add-vision (Gemma4) was removed in hy4flash-only");
-        return 2;
     }
 
     /* ---------------------------------------------------------------- --list-quantizers */
@@ -666,16 +440,7 @@ int main(int argc, char** argv) {
     /* ---------------------------------------------------------------- source */
     Checkpoint ck;
     if (!config_dir.empty()) ck.set_meta_dir(config_dir);
-    /* A Laya checkpoint as laya's own loader downloads it carries no config.json of its own, only
-     * encoder/config.json beside rl_agent_config.json: the geometry is the encoder's, the
-     * architecture laya (laya_metadata reads the rest). */
-    struct stat in_st{};
-    const bool laya_dir = config_dir.empty() && stat(in.c_str(), &in_st) == 0 && S_ISDIR(in_st.st_mode) &&
-                          !file_exists(in + "/config.json") && file_exists(in + "/rl_agent_config.json") &&
-                          file_exists(in + "/encoder/config.json");
-    if (laya_dir) ck.set_meta_dir(in + "/encoder");
     if (ck.open(in) < 0) return 1;
-    if (laya_dir) ck.meta().arch = "laya";
     for (const std::string& f : add_files) {
         if (ck.add_file(f) < 0) return 1;
         RAD_INFO("added    %s", f.c_str());
@@ -693,22 +458,6 @@ int main(int argc, char** argv) {
      * and in the engine both read RadModelMeta from the container header, so the value holds for
      * both. */
     for (const auto& kv : set_kv) meta.set(kv.first, kv.second);
-    if (const char* dt = meta.get("decision.type"); dt && !std::strcmp(dt, "clef") &&
-                                                     clef_metadata(in, config_dir, ck, meta) < 0)
-        return 1;
-    if (const char* dt = meta.get("decision.type");
-        (meta.arch == "laya" || (dt && !std::strcmp(dt, "laya"))) &&
-        laya_metadata(in, config_dir, meta, &tokjson) < 0)
-        return 1;
-    /* f16 to bf16 rounds, so it is a recipe's rule (spec §4.4). Every Laya checkpoint needs the same
-     * rules, so they follow any the caller gave, and the container records them with the rest. */
-    if (meta.arch == "laya") {
-        std::string why;
-        if (recipe.add_text(kLayaBf16, "laya's f16 to bf16 (built in)", &why) < 0) {
-            RAD_ERR("%s", why.c_str());
-            return 1;
-        }
-    }
     /* The quantisation descriptor (which selects the plugin pair) is derived from
      * quantization_config, so a --set of it re-derives the descriptor. E.g. a bf16 checkpoint
      * whose recipe writes Qwen's block fp8 targets qwen35_fp8 by setting what that release

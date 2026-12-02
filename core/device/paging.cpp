@@ -226,8 +226,12 @@ int map_dev(Page& pg, char* at, size_t i) {
     const DeviceBackend* d = be();
     const int rc = d->vmem_commit(at, pg.len(i));
     if (rc < 0) return rc;
-    if (d->vmem_protect)
-        if (const int prc = d->vmem_protect(at, pg.len(i)); prc < 0) return prc;
+    if (d->vmem_protect) {
+        if (const int prc = d->vmem_protect(at, pg.len(i)); prc < 0) {
+            (void)d->vmem_decommit(at, pg.len(i));
+            return prc;
+        }
+    }
     return rc;
 }
 
@@ -647,6 +651,7 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
             return undo(err.load());
         }
         bool swapped = false;
+        int fail_rc = RAD_OK;
         for (Job& j : batch) {
             char* addr = j.p.base + j.p.pg->off(j.p.i);
             const int64_t n = j.p.pg->len(j.p.i);
@@ -655,19 +660,24 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
                 /* The host copy moves to the chunk's address; the device memory, now at the
                  * shadow, is let go. */
                 char* sh = j.p.pg->shadow + j.p.pg->off(j.p.i);
-                if (const int rc = d->vmem_swap(addr, sh, n); rc < 0) return rc;
-                if (const int rc = d->vmem_decommit(sh, n); rc < 0) return rc;
+                if (const int rc = d->vmem_swap(addr, sh, n); rc < 0) { fail_rc = rc; break; }
                 swapped = true;
-            } else if (const int rc = d->vmem_decommit(addr, n); rc < 0) {
-                return rc;
+                {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    Chunk& c = j.p.pg->ch[j.p.i];
+                    c.out = true;
+                    c.hloc = kAtBase;
+                    c.clear_dirty();
+                }
+                j.committed = false;
+                if (const int rc = d->vmem_decommit(sh, n); rc < 0) { fail_rc = rc; break; }
+                continue;
             }
+            if (const int rc = d->vmem_decommit(addr, n); rc < 0) { fail_rc = rc; break; }
             std::lock_guard<std::mutex> lk(g_mu);
             Chunk& c = j.p.pg->ch[j.p.i];
             c.out = true;
-            if (j.host) {
-                c.hloc = kAtBase;
-                c.clear_dirty();
-            } else if (j.patch) {
+            if (j.patch) {
                 c.clear_dirty();
                 if (j.staged) stage_give(j.buf);
             } else if (j.backed) {
@@ -680,6 +690,25 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
                 if (!j.pieces.empty()) c.nofile = true;   /* checked and differs: not the container's */
                 stage_give(j.buf);
             }
+            j.buf = nullptr;
+            j.staged = false;
+        }
+        if (fail_rc < 0) {
+            for (Job& j : batch) {
+                if (j.committed) {
+                    rad_dev_set(j.p.pg->device);
+                    host_release((char*)j.buf, j.p.pg->len(j.p.i));
+                    j.committed = false;
+                }
+                if (j.staged && j.buf) {
+                    stage_give(j.buf);
+                    j.buf = nullptr;
+                    j.staged = false;
+                }
+            }
+            batch.clear();
+            if (swapped) (void)dev_settle_maps();
+            return fail_rc;
         }
         batch.clear();
         if (swapped)
@@ -1005,16 +1034,36 @@ int page_in_begin(int owner, bool live, int64_t* left, std::vector<PageSpan>* re
     std::vector<Pick> disk;
     /* Host copies and disk reads write whole chunks; the owner's refill writes its tensors only. */
     std::vector<Clear> clear;
+    std::vector<Clear> mapped;
+    const size_t refill0 = refill ? refill->size() : 0;
+    const int64_t refill_last0 = (refill && !refill->empty()) ? refill->back().bytes : 0;
+    auto rollback = [&](int rc) {
+        if (pend->clear_st.sync_all() < 0 || st.sync_all() < 0)
+            fatal("parking: page-in streams did not drain; refusing to unmap destinations");
+        const DeviceBackend* d = be();
+        for (const Clear& m : mapped) {
+            rad_dev_set(m.device);
+            (void)d->vmem_decommit(m.at, m.bytes);
+        }
+        if (refill) {
+            refill->resize(refill0);
+            if (refill0 > 0) refill->back().bytes = refill_last0;
+        }
+        return rc;
+    };
     for (const Pick& p : picks) {
         const Chunk& c = p.pg->ch[p.i];
         rad_dev_set(p.pg->device);
         if (c.hloc == kAtBase) {
-            if (const int rc = map_dev(*p.pg, p.pg->shadow + p.pg->off(p.i), p.i); rc < 0) return rc;
+            char* sh = p.pg->shadow + p.pg->off(p.i);
+            if (const int rc = map_dev(*p.pg, sh, p.i); rc < 0) return rollback(rc);
+            mapped.push_back({ sh, p.pg->len(p.i), p.pg->device });
             host.push_back(p);
             continue;
         }
         const int mrc = map_chunk(*p.pg, p.base, p.i);
-        if (mrc < 0) return mrc;
+        if (mrc < 0) return rollback(mrc);
+        mapped.push_back({ p.base + p.pg->off(p.i), p.pg->len(p.i), p.pg->device });
         if (c.refill) {
             char* at = p.base + p.pg->off(p.i);
             if (mrc == 1) clear.push_back({ at, p.pg->len(p.i), p.pg->device });
@@ -1028,16 +1077,16 @@ int page_in_begin(int owner, bool live, int64_t* left, std::vector<PageSpan>* re
         if ((c.on_disk || c.backed) && !c.dropped) disk.push_back(p);
     }
     if (!picks.empty())
-        if (const int rc = dev_settle_maps(); rc < 0) return rc;
+        if (const int rc = dev_settle_maps(); rc < 0) return rollback(rc);
     /* Only refill chunks are cleared, and the refill writes nothing before its first read lands, so
      * the clears run beside that read (~20-40 ms of a large restore's) instead of ahead of it. */
-    if (const int rc = clear_issue(clear, pend->clear_st); rc < 0) return rc;
+    if (const int rc = clear_issue(clear, pend->clear_st); rc < 0) return rollback(rc);
     for (const Pick& p : host) {
         RadStream s = st.on(p.pg->device);
-        if (!s) return RAD_E_DEVICE;
+        if (!s) return rollback(RAD_E_DEVICE);
         if (const int rc = rad_memcpy_async(p.pg->shadow + p.pg->off(p.i), p.base + p.pg->off(p.i),
                                             p.pg->len(p.i), s); rc < 0)
-            return rc;
+            return rollback(rc);
     }
     /* Round-robin over the cards, so each card's link has a chunk in flight while the drive
      * reads the next. */
@@ -1053,7 +1102,7 @@ int page_in_begin(int owner, bool live, int64_t* left, std::vector<PageSpan>* re
         }
     }
     /* With anything on disk, read_back waits for the stream, the host copies with it. */
-    if (const int rc = read_back(disk, st); rc < 0) return rc;
+    if (const int rc = read_back(disk, st); rc < 0) return rollback(rc);
     std::vector<Gone> gone;
     {
         std::lock_guard<std::mutex> lk(g_mu);

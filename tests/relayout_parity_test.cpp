@@ -18,6 +18,7 @@
 #include "opshapes.h"
 
 #include <array>
+#include <climits>
 #include <dlfcn.h>
 #include <unistd.h>
 
@@ -285,7 +286,7 @@ TEST(dense_int4_symmetric_and_asymmetric) {
         g.s("codes", "i4").i("group", 128).s("scale", "f16");
         golden("w4", stored("w4", nW4, kp, "rtn", g, "blk.0.ffn_up.weight", N, K, w,
                             { { B, { "codes" } }, { BSCALE, { "scale" } } }),
-               0x289633b39d08e864ull);
+               0xbf467c34e3ffe9e4ull);
     }
     for (const char* z : { "u4", "u8" }) {
         Opts kp, g;
@@ -334,10 +335,10 @@ TEST(dense_int8_for_the_f16_and_the_int8_kernel) {
     g.s("codes", "i8").i("group", 128).s("scale", "f16").s("clamp", "sym");
     golden("w8a16", stored("w8a16", nW8a16, kp, "rtn", g, "blk.0.ffn_up.weight", N, K, w,
                            { { B, { "codes" } }, { BSCALE, { "scale" } } }),
-           0x61e5176f24b6d72bull);
+           0x66b4199549eff62bull);
     golden("w8a8", stored("w8a8", nW8a8, kp, "rtn", g, "blk.0.ffn_up.weight", N, K, w,
                           { { B, { "codes" } }, { BSCALE, { "scale" } } }),
-           0x7c2b502335fe84bbull);
+           0xf39b43dde2eb3fbbull);
 }
 
 TEST(two_bit_asymmetric) {
@@ -977,6 +978,302 @@ TEST(a_dense_int_kernel_refuses_a_group_it_does_not_compute) {
     CHECK_EQ(lay(r4d_rad_layout_w4, "w4a8", 128, i4_128), RAD_OK);
     CHECK_EQ(lay(r4d_rad_layout_w8a16, "w8a16", 128, i8_128), RAD_OK);
     CHECK_EQ(lay(r4d_rad_layout_w2a8, "w2a8", 128, u2_128), RAD_OK);
+}
+
+TEST(layout_and_relayout_reject_overflow_and_null_buffers) {
+    const RadEncoding enc_bf16 = rad_enc_plain(RAD_BF16);
+    const RadEncoding enc_f32  = rad_enc_plain(RAD_F32);
+    const int sel0 = 0;
+    uint16_t dummy_u16 = 0;
+    float dummy_f32 = 0.0f;
+    RadLayout L{};
+
+    auto make_2d = [&](void* p, uint32_t dt, int64_t r0, int64_t r1) {
+        RadTensor t{};
+        t.data = p;
+        t.dtype = dt;
+        t.rank = 2;
+        t.shape[0] = r0; t.shape[1] = r1;
+        t.stride[0] = r1; t.stride[1] = 1;
+        return t;
+    };
+
+    /* 1. All 6 conv* families (G5-2): overflowed multi-factor products wrapping to small/zero values
+     * (e.g. cout = 1<<31, cin = 1<<31, k = 2 or k = 1<<32 -> k*k = 0) MUST return RAD_E_SHAPE. */
+    {
+        RadTensor t_zero = make_2d(&dummy_u16, RAD_BF16, 1, 0);
+        Opts p_conv2;
+        p_conv2.i("cout", 1LL << 31).i("cin", 1LL << 31).i("k", 2);
+        CHECK_EQ(r4d_rad_layout_conv_tap(p_conv2.data(), p_conv2.n(), 1, &enc_bf16, &sel0, &t_zero, 1, &L), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_relayout_conv_tap(p_conv2.data(), p_conv2.n(), 1, &enc_bf16, &sel0, &t_zero, 1, &dummy_u16, 0), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_unrelayout_conv_tap(p_conv2.data(), p_conv2.n(), 1, &enc_bf16, &sel0, &dummy_u16, 0, &t_zero, 1), RAD_E_SHAPE);
+
+        Opts p_kk;
+        p_kk.i("cout", 1).i("cin", 1).i("k", 1LL << 32);
+        CHECK_EQ(r4d_rad_layout_conv_tap(p_kk.data(), p_kk.n(), 1, &enc_bf16, &sel0, &t_zero, 1, &L), RAD_E_SHAPE);
+
+        /* Valid tensor whose bytes product overflows int64_t at fill(..., tot * 2) */
+        RadTensor t_huge = make_2d(&dummy_u16, RAD_BF16, 1LL << 31, 1LL << 31);
+        Opts p_fill_ovf;
+        p_fill_ovf.i("cout", 1LL << 31).i("cin", 1LL << 31).i("k", 1);
+        CHECK_EQ(r4d_rad_layout_conv_tap(p_fill_ovf.data(), p_fill_ovf.n(), 1, &enc_bf16, &sel0, &t_huge, 1, &L), RAD_E_SHAPE);
+
+        /* conv3d_tap */
+        Opts p_c3;
+        p_c3.i("cout", 1LL << 31).i("cin", 1LL << 31).i("k", 2).i("kt", 1);
+        CHECK_EQ(r4d_rad_layout_conv3d_tap(p_c3.data(), p_c3.n(), 1, &enc_bf16, &sel0, &t_zero, 1, &L), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_relayout_conv3d_tap(p_c3.data(), p_c3.n(), 1, &enc_bf16, &sel0, &t_zero, 1, &dummy_u16, 0), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_unrelayout_conv3d_tap(p_c3.data(), p_c3.n(), 1, &enc_bf16, &sel0, &dummy_u16, 0, &t_zero, 1), RAD_E_SHAPE);
+
+        /* conv1d_tap */
+        Opts p_c1;
+        p_c1.i("cout", 1LL << 31).i("cin", 1LL << 31).i("k", 4);
+        CHECK_EQ(r4d_rad_layout_conv1d_tap(p_c1.data(), p_c1.n(), 1, &enc_bf16, &sel0, &t_zero, 1, &L), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_relayout_conv1d_tap(p_c1.data(), p_c1.n(), 1, &enc_bf16, &sel0, &t_zero, 1, &dummy_u16, 0), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_unrelayout_conv1d_tap(p_c1.data(), p_c1.n(), 1, &enc_bf16, &sel0, &dummy_u16, 0, &t_zero, 1), RAD_E_SHAPE);
+
+        /* convt_phase (both k overflow and stride * 2 overflow) */
+        Opts p_ct;
+        p_ct.i("cout", 1LL << 31).i("cin", 1LL << 31).i("stride", 2).i("k", 4);
+        CHECK_EQ(r4d_rad_layout_convt_phase(p_ct.data(), p_ct.n(), 1, &enc_bf16, &sel0, &t_zero, 1, &L), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_relayout_convt_phase(p_ct.data(), p_ct.n(), 1, &enc_bf16, &sel0, &t_zero, 1, &dummy_u16, 0), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_unrelayout_convt_phase(p_ct.data(), p_ct.n(), 1, &enc_bf16, &sel0, &dummy_u16, 0, &t_zero, 1), RAD_E_SHAPE);
+
+        Opts p_ct_s;
+        p_ct_s.i("cout", 1).i("cin", 1).i("stride", (LLONG_MAX / 2) + 1);
+        CHECK_EQ(r4d_rad_layout_convt_phase(p_ct_s.data(), p_ct_s.n(), 1, &enc_bf16, &sel0, &t_zero, 1, &L), RAD_E_SHAPE);
+
+        /* conv1d_tap_f32 */
+        RadTensor t_zero_f = make_2d(&dummy_f32, RAD_F32, 1, 0);
+        CHECK_EQ(r4d_rad_layout_conv1d_tap_f32(p_c1.data(), p_c1.n(), 1, &enc_f32, &sel0, &t_zero_f, 1, &L), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_relayout_conv1d_tap_f32(p_c1.data(), p_c1.n(), 1, &enc_f32, &sel0, &t_zero_f, 1, &dummy_f32, 0), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_unrelayout_conv1d_tap_f32(p_c1.data(), p_c1.n(), 1, &enc_f32, &sel0, &dummy_f32, 0, &t_zero_f, 1), RAD_E_SHAPE);
+
+        /* convt_phase_f32: overflow AND ceil(k/s) near LLONG_MAX */
+        Opts p_ctf;
+        p_ctf.i("cout", 1LL << 31).i("cin", 1LL << 31).i("stride", 2).i("k", 4);
+        CHECK_EQ(r4d_rad_layout_convt_phase_f32(p_ctf.data(), p_ctf.n(), 1, &enc_f32, &sel0, &t_zero_f, 1, &L), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_relayout_convt_phase_f32(p_ctf.data(), p_ctf.n(), 1, &enc_f32, &sel0, &t_zero_f, 1, &dummy_f32, 0), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_unrelayout_convt_phase_f32(p_ctf.data(), p_ctf.n(), 1, &enc_f32, &sel0, &dummy_f32, 0, &t_zero_f, 1), RAD_E_SHAPE);
+
+        Opts p_ctf_max;
+        p_ctf_max.i("cout", 1).i("cin", 1).i("stride", (LLONG_MAX / 2) + 1).i("k", LLONG_MAX);
+        RadTensor t_max_f = make_2d(&dummy_f32, RAD_F32, 1, LLONG_MAX);
+        CHECK_EQ(r4d_rad_layout_convt_phase_f32(p_ctf_max.data(), p_ctf_max.n(), 1, &enc_f32, &sel0, &t_max_f, 1, &L), RAD_E_SHAPE);
+
+        /* Null dst / src rejection on valid conv* geometry */
+        RadTensor t_ok = make_2d(&dummy_u16, RAD_BF16, 2, 2);
+        RadTensor t_okf = make_2d(&dummy_f32, RAD_F32, 2, 2);
+        Opts p_ok, p_ok3, p_okt;
+        p_ok.i("cout", 2).i("cin", 2).i("k", 1);
+        p_ok3.i("cout", 2).i("cin", 2).i("k", 1).i("kt", 1);
+        p_okt.i("cout", 2).i("cin", 1).i("stride", 1).i("k", 2);
+        CHECK_EQ(r4d_rad_relayout_conv_tap(p_ok.data(), p_ok.n(), 1, &enc_bf16, &sel0, &t_ok, 1, nullptr, 8), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_unrelayout_conv_tap(p_ok.data(), p_ok.n(), 1, &enc_bf16, &sel0, nullptr, 8, &t_ok, 1), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_relayout_conv3d_tap(p_ok3.data(), p_ok3.n(), 1, &enc_bf16, &sel0, &t_ok, 1, nullptr, 8), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_unrelayout_conv3d_tap(p_ok3.data(), p_ok3.n(), 1, &enc_bf16, &sel0, nullptr, 8, &t_ok, 1), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_relayout_conv1d_tap(p_ok.data(), p_ok.n(), 1, &enc_bf16, &sel0, &t_ok, 1, nullptr, 8), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_unrelayout_conv1d_tap(p_ok.data(), p_ok.n(), 1, &enc_bf16, &sel0, nullptr, 8, &t_ok, 1), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_relayout_convt_phase(p_okt.data(), p_okt.n(), 1, &enc_bf16, &sel0, &t_ok, 1, nullptr, 8), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_unrelayout_convt_phase(p_okt.data(), p_okt.n(), 1, &enc_bf16, &sel0, nullptr, 8, &t_ok, 1), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_relayout_conv1d_tap_f32(p_ok.data(), p_ok.n(), 1, &enc_f32, &sel0, &t_okf, 1, nullptr, 16), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_unrelayout_conv1d_tap_f32(p_ok.data(), p_ok.n(), 1, &enc_f32, &sel0, nullptr, 16, &t_okf, 1), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_relayout_convt_phase_f32(p_okt.data(), p_okt.n(), 1, &enc_f32, &sel0, &t_okf, 1, nullptr, 16), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_unrelayout_convt_phase_f32(p_okt.data(), p_okt.n(), 1, &enc_f32, &sel0, nullptr, 16, &t_okf, 1), RAD_E_SHAPE);
+    }
+
+    /* 2. Sibling layout overflow checks in r4d_layout.cpp and r4d_fp8_layout.cpp */
+    {
+        RadEncoding enc_gd{};
+        rad_enc_clear(&enc_gd);
+        rad_enc_copy_str(enc_gd.scheme, "plain");
+        enc_gd.n_planes = 1;
+        rad_enc_copy_str(enc_gd.plane[0].role, "t.dense");
+        enc_gd.plane[0].dtype = RAD_F16;
+        const int64_t gdN = (LLONG_MAX / 256) & ~127LL;
+        RadTensor t_gd = make_2d(&dummy_u16, RAD_F16, 2 * (gdN / 128), 128 * 128);
+        Opts p_gd;
+        p_gd.i("n", gdN).i("parts", 2);
+        CHECK_EQ(r4d_rad_layout_gdense(p_gd.data(), p_gd.n(), 1, &enc_gd, &sel0, &t_gd, 1, &L), RAD_E_SHAPE);
+
+        /* r4d_rad_layout_i8_block with N * K overflow */
+        RadEncoding enc_i8{};
+        rad_enc_clear(&enc_i8);
+        rad_enc_copy_str(enc_i8.scheme, "affine");
+        enc_i8.n_planes = 2;
+        rad_enc_copy_str(enc_i8.plane[0].role, "codes");
+        enc_i8.plane[0].dtype = RAD_I8;
+        enc_i8.plane[0].block[0] = 1;
+        enc_i8.plane[0].block[1] = 1;
+        rad_enc_copy_str(enc_i8.plane[1].role, "scale");
+        enc_i8.plane[1].dtype = RAD_BF16;
+        enc_i8.plane[1].kind = RAD_PLANE_TILED;
+        enc_i8.plane[1].block[0] = 1;
+        enc_i8.plane[1].block[1] = 128;
+        const int64_t bigN = 1LL << 32, bigK = 1LL << 32;
+        RadTensor t_i8 = make_2d(&dummy_u16, RAD_I8, bigN, bigK);
+        Opts p_i8;
+        p_i8.i("N", bigN).i("K", bigK).i("group", 128).s("dtype", "i8a8");
+        CHECK_EQ(r4d_rad_layout_i8_block(p_i8.data(), p_i8.n(), B, &enc_i8, &sel0, &t_i8, 1, &L), RAD_E_SHAPE);
+
+        /* r4d_rad_layout_hc_e4m3 with hc * n overflow */
+        RadEncoding enc_hc{};
+        rad_enc_clear(&enc_hc);
+        rad_enc_copy_str(enc_hc.scheme, "affine");
+        enc_hc.n_planes = 2;
+        rad_enc_copy_str(enc_hc.plane[0].role, "codes");
+        enc_hc.plane[0].dtype = RAD_F8E4M3;
+        enc_hc.plane[0].block[0] = 1; enc_hc.plane[0].block[1] = 1;
+        rad_enc_copy_str(enc_hc.plane[1].role, "scale");
+        enc_hc.plane[1].dtype = RAD_F32;
+        enc_hc.plane[1].kind = RAD_PLANE_TILED;
+        enc_hc.plane[1].block[0] = 1; enc_hc.plane[1].block[1] = 128;
+        const int sel_hc[2] = { 0, 1 };
+        RadTensor t_hc[2] = { make_2d(&dummy_u16, RAD_F8E4M3, 64, 128),
+                              make_2d(&dummy_f32, RAD_F32, 64, 1) };
+        Opts p_hc;
+        p_hc.i("n", 1LL << 60).i("hc", 16).i("lowrank", 64);
+        CHECK_EQ(r4d_rad_layout_hc_e4m3(p_hc.data(), p_hc.n(), HC_DOWN, &enc_hc, sel_hc, t_hc, 2, &L), RAD_E_SHAPE);
+    }
+}
+
+TEST(relayout_and_unrelayout_reject_null_buffers_for_quant_hooks) {
+    const int sel_one[1] = { 0 };
+    const int sel_two[2] = { 1, 2 };
+    const int64_t N = 16, K = 128;
+    std::vector<uint8_t> buf0((size_t)(N * K), 0);
+    std::vector<uint8_t> buf1((size_t)(N * K), 0);
+    std::vector<uint8_t> scratch((size_t)(N * K * 4), 0);
+
+    auto make_2d = [](void* p, uint32_t dt, int64_t r0, int64_t r1) {
+        RadTensor t{};
+        t.data = p;
+        t.dtype = dt;
+        t.rank = 2;
+        t.shape[0] = r0; t.shape[1] = r1;
+        t.stride[0] = r1; t.stride[1] = 1;
+        return t;
+    };
+
+    auto make_enc = [](const char* scheme, uint32_t cdt, int64_t grp, uint32_t zdt) {
+        RadEncoding e{};
+        rad_enc_clear(&e);
+        rad_enc_copy_str(e.scheme, scheme);
+        e.n_planes = zdt != RAD_DT_INVALID ? 3 : 2;
+        rad_enc_copy_str(e.plane[0].role, "codes");
+        e.plane[0].dtype = cdt; e.plane[0].kind = RAD_PLANE_TILED;
+        e.plane[0].block[0] = 1; e.plane[0].block[1] = 1;
+        rad_enc_copy_str(e.plane[1].role, "scale");
+        e.plane[1].dtype = RAD_F16; e.plane[1].kind = RAD_PLANE_TILED;
+        e.plane[1].block[0] = 1; e.plane[1].block[1] = grp;
+        if (zdt != RAD_DT_INVALID) {
+            rad_enc_copy_str(e.plane[2].role, "zero");
+            e.plane[2].dtype = zdt; e.plane[2].kind = RAD_PLANE_TILED;
+            e.plane[2].block[0] = 1; e.plane[2].block[1] = grp;
+        }
+        return e;
+    };
+
+    /* 1. w4 (symmetric Q_B + asymmetric Q_BSCALE) */
+    {
+        const RadEncoding enc_s = make_enc("affine", RAD_I4, 128, RAD_DT_INVALID);
+        Opts ps; ps.i("N", N).i("K", K).i("group", 128).s("dtype", "w4a8");
+        RadTensor t_ok = make_2d(buf0.data(), RAD_I4, N, K), t_null = make_2d(nullptr, RAD_I4, N, K);
+        RadLayout L{};
+        REQUIRE_EQ(r4d_rad_layout_w4(ps.data(), ps.n(), B, &enc_s, sel_one, &t_ok, 1, &L), RAD_OK);
+        CHECK_EQ(r4d_rad_relayout_w4(ps.data(), ps.n(), B, &enc_s, sel_one, &t_ok, 1, nullptr, L.bytes), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_relayout_w4(ps.data(), ps.n(), B, &enc_s, sel_one, &t_null, 1, scratch.data(), L.bytes), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_unrelayout_w4(ps.data(), ps.n(), B, &enc_s, sel_one, nullptr, L.bytes, &t_ok, 1), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_unrelayout_w4(ps.data(), ps.n(), B, &enc_s, sel_one, scratch.data(), L.bytes, &t_null, 1), RAD_E_SHAPE);
+
+        const RadEncoding enc_a = make_enc("affine", RAD_U4, 128, RAD_U8);
+        Opts pa; pa.i("N", N).i("K", K).i("group", 128).s("dtype", "w4a8_asym");
+        RadTensor ts[2] = { make_2d(buf0.data(), RAD_F16, N, 1), make_2d(buf1.data(), RAD_U8, N, 1) };
+        REQUIRE_EQ(r4d_rad_layout_w4(pa.data(), pa.n(), BSCALE, &enc_a, sel_two, ts, 2, &L), RAD_OK);
+        CHECK_EQ(r4d_rad_relayout_w4(pa.data(), pa.n(), BSCALE, &enc_a, sel_two, ts, 2, nullptr, L.bytes), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_unrelayout_w4(pa.data(), pa.n(), BSCALE, &enc_a, sel_two, nullptr, L.bytes, ts, 2), RAD_E_SHAPE);
+        ts[1].data = nullptr;
+        CHECK_EQ(r4d_rad_relayout_w4(pa.data(), pa.n(), BSCALE, &enc_a, sel_two, ts, 2, scratch.data(), L.bytes), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_unrelayout_w4(pa.data(), pa.n(), BSCALE, &enc_a, sel_two, scratch.data(), L.bytes, ts, 2), RAD_E_SHAPE);
+    }
+
+    /* 2. w5 */
+    {
+        const RadEncoding enc = make_enc("affine", RAD_U5, 128, RAD_U8);
+        Opts p; p.i("N", N).i("K", K).i("group", 128).s("dtype", "w5a16");
+        RadTensor t_ok = make_2d(buf0.data(), RAD_U5, N, K), t_null = make_2d(nullptr, RAD_U5, N, K);
+        RadLayout L{};
+        REQUIRE_EQ(r4d_rad_layout_w5(p.data(), p.n(), B, &enc, sel_one, &t_ok, 1, &L), RAD_OK);
+        CHECK_EQ(r4d_rad_relayout_w5(p.data(), p.n(), B, &enc, sel_one, &t_ok, 1, nullptr, L.bytes), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_relayout_w5(p.data(), p.n(), B, &enc, sel_one, &t_null, 1, scratch.data(), L.bytes), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_unrelayout_w5(p.data(), p.n(), B, &enc, sel_one, nullptr, L.bytes, &t_ok, 1), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_unrelayout_w5(p.data(), p.n(), B, &enc, sel_one, scratch.data(), L.bytes, &t_null, 1), RAD_E_SHAPE);
+
+        RadTensor ts[2] = { make_2d(buf0.data(), RAD_F16, N, 1), make_2d(nullptr, RAD_U8, N, 1) };
+        REQUIRE_EQ(r4d_rad_layout_w5(p.data(), p.n(), BSCALE, &enc, sel_two, ts, 2, &L), RAD_OK);
+        CHECK_EQ(r4d_rad_relayout_w5(p.data(), p.n(), BSCALE, &enc, sel_two, ts, 2, scratch.data(), L.bytes), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_unrelayout_w5(p.data(), p.n(), BSCALE, &enc, sel_two, scratch.data(), L.bytes, ts, 2), RAD_E_SHAPE);
+    }
+
+    /* 3. w8a16 and w8a8 */
+    {
+        const RadEncoding enc = make_enc("affine", RAD_I8, 128, RAD_DT_INVALID);
+        Opts p16; p16.i("N", N).i("K", K).i("group", 128).s("dtype", "w8a16");
+        Opts p8;  p8.i("N", N).i("K", K).i("group", 128).s("dtype", "w8a8");
+        RadTensor t_ok = make_2d(buf0.data(), RAD_I8, N, K), t_null = make_2d(nullptr, RAD_I8, N, K);
+        RadLayout L{};
+        REQUIRE_EQ(r4d_rad_layout_w8a16(p16.data(), p16.n(), B, &enc, sel_one, &t_ok, 1, &L), RAD_OK);
+        CHECK_EQ(r4d_rad_relayout_w8a16(p16.data(), p16.n(), B, &enc, sel_one, &t_ok, 1, nullptr, L.bytes), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_relayout_w8a16(p16.data(), p16.n(), B, &enc, sel_one, &t_null, 1, scratch.data(), L.bytes), RAD_E_SHAPE);
+        REQUIRE_EQ(r4d_rad_layout_w8a8(p8.data(), p8.n(), B, &enc, sel_one, &t_ok, 1, &L), RAD_OK);
+        CHECK_EQ(r4d_rad_relayout_w8a8(p8.data(), p8.n(), B, &enc, sel_one, &t_ok, 1, nullptr, L.bytes), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_relayout_w8a8(p8.data(), p8.n(), B, &enc, sel_one, &t_null, 1, scratch.data(), L.bytes), RAD_E_SHAPE);
+    }
+
+    /* 4. w2a8 */
+    {
+        const RadEncoding enc = make_enc("affine", RAD_U2, 128, RAD_U8);
+        Opts p; p.i("N", N).i("K", K).i("group", 128).s("dtype", "w2a8");
+        RadTensor t_ok = make_2d(buf0.data(), RAD_U2, N, K), t_null = make_2d(nullptr, RAD_U2, N, K);
+        RadLayout L{};
+        REQUIRE_EQ(r4d_rad_layout_w2a8(p.data(), p.n(), B, &enc, sel_one, &t_ok, 1, &L), RAD_OK);
+        CHECK_EQ(r4d_rad_relayout_w2a8(p.data(), p.n(), B, &enc, sel_one, &t_ok, 1, nullptr, L.bytes), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_relayout_w2a8(p.data(), p.n(), B, &enc, sel_one, &t_null, 1, scratch.data(), L.bytes), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_unrelayout_w2a8(p.data(), p.n(), B, &enc, sel_one, nullptr, L.bytes, &t_ok, 1), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_unrelayout_w2a8(p.data(), p.n(), B, &enc, sel_one, scratch.data(), L.bytes, &t_null, 1), RAD_E_SHAPE);
+
+        RadTensor ts[2] = { make_2d(buf0.data(), RAD_F16, N, 1), make_2d(nullptr, RAD_U8, N, 1) };
+        REQUIRE_EQ(r4d_rad_layout_w2a8(p.data(), p.n(), BSCALE, &enc, sel_two, ts, 2, &L), RAD_OK);
+        CHECK_EQ(r4d_rad_relayout_w2a8(p.data(), p.n(), BSCALE, &enc, sel_two, ts, 2, scratch.data(), L.bytes), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_unrelayout_w2a8(p.data(), p.n(), BSCALE, &enc, sel_two, scratch.data(), L.bytes, ts, 2), RAD_E_SHAPE);
+    }
+
+    /* 5. mxfp4 */
+    {
+        RadEncoding enc{};
+        rad_enc_clear(&enc);
+        rad_enc_copy_str(enc.scheme, "affine");
+        enc.n_planes = 2;
+        rad_enc_copy_str(enc.plane[0].role, "codes");
+        enc.plane[0].dtype = RAD_FP4E2M1; enc.plane[0].kind = RAD_PLANE_TILED;
+        enc.plane[0].block[0] = 1; enc.plane[0].block[1] = 1;
+        rad_enc_copy_str(enc.plane[1].role, "scale");
+        enc.plane[1].dtype = RAD_E8M0; enc.plane[1].kind = RAD_PLANE_TILED;
+        enc.plane[1].block[0] = 1; enc.plane[1].block[1] = 32;
+        Opts p; p.i("N", N).i("K", K).i("group", 32).s("dtype", "mxfp4");
+        RadTensor t_ok = make_2d(buf0.data(), RAD_FP4E2M1, N, K);
+        RadTensor t_null = make_2d(nullptr, RAD_FP4E2M1, N, K);
+        RadLayout L{};
+        REQUIRE_EQ(r4d_rad_layout_mxfp4(p.data(), p.n(), B, &enc, sel_one, &t_ok, 1, &L), RAD_OK);
+        CHECK_EQ(r4d_rad_relayout_mxfp4(p.data(), p.n(), B, &enc, sel_one, &t_ok, 1, nullptr, L.bytes), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_relayout_mxfp4(p.data(), p.n(), B, &enc, sel_one, &t_null, 1, scratch.data(), L.bytes), RAD_E_SHAPE);
+        const int sel_s = 1;
+        RadTensor ts_ok = make_2d(buf0.data(), RAD_U8, N, K / 32);
+        RadTensor ts_null = make_2d(nullptr, RAD_U8, N, K / 32);
+        REQUIRE_EQ(r4d_rad_layout_mxfp4(p.data(), p.n(), BSCALE, &enc, &sel_s, &ts_ok, 1, &L), RAD_OK);
+        CHECK_EQ(r4d_rad_relayout_mxfp4(p.data(), p.n(), BSCALE, &enc, &sel_s, &ts_ok, 1, nullptr, L.bytes), RAD_E_SHAPE);
+        CHECK_EQ(r4d_rad_relayout_mxfp4(p.data(), p.n(), BSCALE, &enc, &sel_s, &ts_null, 1, scratch.data(), L.bytes), RAD_E_SHAPE);
+    }
 }
 
 RAD_TEST_MAIN()

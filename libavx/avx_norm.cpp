@@ -53,7 +53,9 @@ AVX_KERNEL(rmsnorm) {
     if (n <= 0) return RAD_E_SHAPE;
     if (!w && wadd != 0.0f) return RAD_E_INVAL;
     const int64_t rows = rows_of(x, n);
-    if (rows <= 0 || numel(y) < rows * n || (w && numel(w) < n)) return RAD_E_SHAPE;
+    int64_t rn = 0;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || numel(y) < rn || (w && numel(w) < n))
+        return RAD_E_SHAPE;
 
     float* gain = (float*)scratch_raw((size_t)n * sizeof(float));
     if (w) widen_gain(w, n, wadd, gain);
@@ -89,7 +91,8 @@ AVX_KERNEL(rmsnorm_p) {
     const float eps  = p_f32(a, "eps", 1e-6f);
     if (n <= 0) return RAD_E_SHAPE;
     const int64_t rows = rows_of(x, n);
-    if (rows <= 0 || numel(y) < rows * n) return RAD_E_SHAPE;
+    int64_t rn = 0;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || numel(y) < rn) return RAD_E_SHAPE;
 
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
@@ -119,8 +122,9 @@ AVX_KERNEL(rmsnorm_add) {
     const float wadd = p_f32(a, "wadd", 0.0f);
     if (n <= 0) return RAD_E_SHAPE;
     const int64_t rows = rows_of(x, n);
-    if (rows <= 0 || numel(y) < rows * n || numel(ro) < rows * n ||
-        numel(res) < rows * n || numel(w) < n) return RAD_E_SHAPE;
+    int64_t rn = 0;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || numel(y) < rn || numel(ro) < rn ||
+        numel(res) < rn || numel(w) < n) return RAD_E_SHAPE;
 
     float* gain = (float*)scratch_raw((size_t)n * sizeof(float));
     widen_gain(w, n, wadd, gain);
@@ -182,7 +186,9 @@ AVX_KERNEL(layernorm) {
     const float eps = p_f32(a, "eps", 1e-5f);
     if (n <= 0) return RAD_E_SHAPE;
     const int64_t rows = rows_of(x, n);
-    if (rows <= 0 || numel(y) < rows * n || numel(w) < n) return RAD_E_SHAPE;
+    int64_t rn = 0, n2 = 0;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || !mul2_ok(2, n, &n2) ||
+        numel(y) < rn || numel(w) < n) return RAD_E_SHAPE;
     if (b && numel(b) < n) return RAD_E_SHAPE;
 
     /* Gain and bias are widened once, into one allocation: a second scratch_raw call may
@@ -253,9 +259,12 @@ AVX_KERNEL(grid_embed) {
     const RadTensor *x = &a->t[0], *tab = &a->t[1], *crd = &a->t[2];
     const int64_t n = p_int(a, "n", tab->rank ? tab->shape[tab->rank - 1] : 0);
     const int64_t side = p_int(a, "side", 0);
-    if (n <= 0 || side <= 0 || numel(tab) < side * side * n) return RAD_E_SHAPE;
+    int64_t ssn = 0, rn = 0;
+    if (n <= 0 || side <= 0 || !mul3_ok(side, side, n, &ssn) || numel(tab) < ssn)
+        return RAD_E_SHAPE;
     const int64_t rows = rows_of(x, n);
-    if (rows <= 0 || crd->rank != 2 || crd->shape[0] < 4 || crd->shape[1] < rows)
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || crd->rank != 2 || crd->shape[0] < 4 ||
+        crd->shape[1] < rows)
         return RAD_E_SHAPE;
     const int64_t cs = crd->stride[0], ms = crd->stride[1];
     const int64_t ts = laststride(tab);
@@ -303,9 +312,12 @@ AVX_KERNEL(grid_embed_pad) {
     const RadTensor *x = &a->t[0], *tab = &a->t[1], *crd = &a->t[2];
     const int64_t n = p_int(a, "n", tab->rank ? tab->shape[tab->rank - 1] : 0);
     const int64_t side = p_int(a, "side", 0);
-    if (n <= 0 || side <= 0 || numel(tab) < side * side * n) return RAD_E_SHAPE;
+    int64_t ssn = 0, rn = 0;
+    if (n <= 0 || side <= 0 || !mul3_ok(side, side, n, &ssn) || numel(tab) < ssn)
+        return RAD_E_SHAPE;
     const int64_t rows = rows_of(x, n);
-    if (rows <= 0 || crd->rank != 2 || crd->shape[0] < 4 || crd->shape[1] < rows)
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || crd->rank != 2 || crd->shape[0] < 4 ||
+        crd->shape[1] < rows)
         return RAD_E_SHAPE;
     const int64_t cs = crd->stride[0], ms = crd->stride[1];
     const int64_t ts = laststride(tab);
@@ -356,9 +368,12 @@ AVX_KERNEL(window_order) {
               *pos = const_cast<RadTensor*>(&a->t[4]), *cuw = const_cast<RadTensor*>(&a->t[5]);
     const int64_t M = p_int(a, "M", 0);
     const int64_t win = p_int(a, "window", 0);
-    if (M <= 0 || crd->rank != 2 || crd->shape[0] < 4 || crd->shape[1] < M) return RAD_E_SHAPE;
-    if (numel(cu) < 2 || numel(idx) < M || numel(inv) < M || numel(pos) < 2 * M ||
-        numel(cuw) < M + 1)
+    int64_t m2 = 0, mp1 = 0;
+    if (M <= 0 || !mul2_ok(2, M, &m2) || !add2_ok(M, 1, &mp1) ||
+        crd->rank != 2 || crd->shape[0] < 4 || crd->shape[1] < M)
+        return RAD_E_SHAPE;
+    if (numel(cu) < 2 || numel(idx) < M || numel(inv) < M || numel(pos) < m2 ||
+        numel(cuw) < mp1)
         return RAD_E_SHAPE;
     const int64_t P = crd->shape[1];
     const int64_t cs = crd->stride[0], ms = crd->stride[1];
@@ -476,9 +491,12 @@ AVX_KERNEL(grid_embed_aa) {
     const RadTensor *x = &a->t[0], *tab = &a->t[1], *crd = &a->t[2];
     const int64_t n = p_int(a, "n", tab->rank ? tab->shape[tab->rank - 1] : 0);
     const int64_t side = p_int(a, "side", 0);
-    if (n <= 0 || side <= 0 || numel(tab) < side * side * n) return RAD_E_SHAPE;
+    int64_t ssn = 0, rn = 0;
+    if (n <= 0 || side <= 0 || !mul3_ok(side, side, n, &ssn) || numel(tab) < ssn)
+        return RAD_E_SHAPE;
     const int64_t rows = rows_of(x, n);
-    if (rows <= 0 || crd->rank != 2 || crd->shape[0] < 4 || crd->shape[1] < rows)
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || crd->rank != 2 || crd->shape[0] < 4 ||
+        crd->shape[1] < rows)
         return RAD_E_SHAPE;
     const int64_t cs = crd->stride[0], ms = crd->stride[1];
     const int64_t ts = laststride(tab);
@@ -538,10 +556,13 @@ AVX_KERNEL(grid_embed_sf) {
     const RadParam* po = p_find(a, "offset");
     const double offset = !po ? 0.0 : po->kind == RAD_P_F64 ? po->dval
                         : po->kind == RAD_P_INT ? (double)po->ival : 0.0;
-    if (n <= 0 || side <= 0 || numel(tab) < side * side * n) return RAD_E_SHAPE;
+    int64_t ssn = 0, rn = 0;
+    if (n <= 0 || side <= 0 || !mul3_ok(side, side, n, &ssn) || numel(tab) < ssn)
+        return RAD_E_SHAPE;
     if (!std::isfinite(offset) || offset <= -1.0) return RAD_E_INVAL;
     const int64_t rows = rows_of(x, n);
-    if (rows <= 0 || crd->rank != 2 || crd->shape[0] < 4 || crd->shape[1] < rows)
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || crd->rank != 2 || crd->shape[0] < 4 ||
+        crd->shape[1] < rows)
         return RAD_E_SHAPE;
     const int64_t cs = crd->stride[0], ms = crd->stride[1];
     const int64_t ts = laststride(tab);
@@ -590,9 +611,12 @@ AVX_KERNEL(grid_embed_cpe) {
     const RadTensor *x = &a->t[0], *tab = &a->t[1], *crd = &a->t[2];
     const int64_t n = p_int(a, "n", tab->rank ? tab->shape[tab->rank - 1] : 0);
     const int64_t side = p_int(a, "side", 0);
-    if (n <= 0 || side <= 0 || numel(tab) < side * side * n) return RAD_E_SHAPE;
+    int64_t ssn = 0, rn = 0;
+    if (n <= 0 || side <= 0 || !mul3_ok(side, side, n, &ssn) || numel(tab) < ssn)
+        return RAD_E_SHAPE;
     const int64_t rows = rows_of(x, n);
-    if (rows <= 0 || crd->rank != 2 || crd->shape[0] < 4 || crd->shape[1] < rows)
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || crd->rank != 2 || crd->shape[0] < 4 ||
+        crd->shape[1] < rows)
         return RAD_E_SHAPE;
     const int64_t cs = crd->stride[0], ms = crd->stride[1];
     const int64_t ts = laststride(tab);
@@ -600,7 +624,8 @@ AVX_KERNEL(grid_embed_cpe) {
     /* The prefix rows, when n_prefix names some; without it the operand is not read. */
     const int64_t npre = p_int(a, "n_prefix", 0);
     const RadTensor* pre = npre > 0 && a->n_t > 3 && a->t[3].data ? &a->t[3] : nullptr;
-    if (npre > 0 && (!pre || numel(pre) < npre * n)) return RAD_E_SHAPE;
+    int64_t npn = 0;
+    if (npre > 0 && (!mul2_ok(npre, n, &npn) || !pre || numel(pre) < npn)) return RAD_E_SHAPE;
 
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {

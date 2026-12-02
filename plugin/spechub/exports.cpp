@@ -18,16 +18,25 @@
 #include "../../libr4d_hy4flash/r4d_emit.h"   /* only for the three globals it declares */
 
 /* r4d_emit.h's dispatch recorder, defined here because plugins load RTLD_LOCAL and cannot
- * resolve libr4d's copy. Nothing in this plugin sets the log, so the recorder stays inert. */
+ * resolve libr4d_hy4flash's copy. Nothing in this plugin sets the log, so the recorder stays inert. */
 const void** r4d_dispatch_log = nullptr;
 int          r4d_dispatch_cap = 0;
 int          r4d_dispatch_n   = 0;
 #endif
 
+#ifndef RAD_SPECHUB_BUILD_TARGET
+#ifdef RAD_SPECHUB_WITH_DEVICE
+#define RAD_SPECHUB_BUILD_TARGET "gfx1201"
+#else
+#define RAD_SPECHUB_BUILD_TARGET "host"
+#endif
+#endif
+
 namespace {
 const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL, "spechub", "0.1.0",
-    "Maximal coupling of speculative drafts: Q draws (MTP, DFlash2), coupled verify", "gfx1201",
+    "Maximal coupling of speculative drafts: Q draws (MTP, DFlash2), coupled verify",
+    RAD_SPECHUB_BUILD_TARGET,
 };
 }  /* namespace */
 
@@ -37,9 +46,10 @@ extern "C" const RadPluginInfo* rad_plugin_info(void) { return &kInfo; }
 /* Mixed library: 0, and the per-row answer below does the classifying. */
 extern "C" int rad_plugin_reference(void) { return 0; }
 
-/* Row layout is [device 0..2, ref 0..2] with a card, [ref 0..2] without; row/op index 2 is
- * dflash_couple_propose. The device rows are the production kernels; the host rows are the oracle
- * rad-kbench checks them against and the only thing a card-less machine can run. */
+/* Row layout is [device 0..3, ref 0..3] with a card, [ref 0..3] without; row/op index 2 is
+ * dflash_couple_propose, index 3 is mtp_trav_verify. The device rows are the production kernels;
+ * the host rows are the oracle rad-kbench checks them against and the only thing a card-less
+ * machine can run. */
 extern "C" int rad_kernel_reference(int i) {
 #ifdef RAD_SPECHUB_WITH_DEVICE
     return (i >= 0 && i < RAD_SPECHUB_N_OPS) ? 0 : 1;

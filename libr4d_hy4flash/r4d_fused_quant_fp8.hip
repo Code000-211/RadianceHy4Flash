@@ -1194,6 +1194,13 @@ extern "C" int r4d_ar_rmsnorm_had_quant_i8g(long peer_scratch, long my_scratch, 
  * The standalone quantiser's shape rules, applied to the operand that produces the row. The bf16
  * output is optional so a layer without a bf16 consumer skips the store. */
 
+static int fq_err(int e) {
+    if (e == 0) return RAD_OK;
+    if (e == -1 || e == -5) return R4D_NO(RAD_E_INVAL);
+    if (e == -4) return R4D_NO(RAD_E_DEVICE);
+    return R4D_NO(RAD_E_SHAPE);
+}
+
 /* `hi8`: rmsnorm_had_quant_i8g, whose codes are int8 and whose row is whole 128s (the rotation's
  * width). Separate ops for the reason given at r4d_rad_gated_had_quant_fp8. */
 static int rad_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
@@ -1228,6 +1235,9 @@ static int rad_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
     const long long xp = r4d_row_pitch(x), qp = r4d_row_pitch(q), sp = r4d_row_pitch(sc);
     const long long yp = y ? r4d_row_pitch(y) : 0, rp = rs ? r4d_row_pitch(rs) : 0;
     if (xp < 0 || qp < 0 || sp < 0 || yp < 0 || rp < 0) return R4D_NO(RAD_E_STRIDE);
+    if (!r4d_i32_ok(M) || !r4d_i32_ok(K) || !r4d_i32_ok(xp) || !r4d_i32_ok(rp) ||
+        !r4d_i32_ok(yp) || !r4d_i32_ok(qp) || !r4d_i32_ok(sp))
+        return R4D_NO(RAD_E_SHAPE);
     const int e = rmsnorm_quant_launch(r4d_addr(x), rs ? r4d_addr(rs) : 0, r4d_addr(w),
                                        y ? r4d_addr(y) : 0, r4d_addr(q), r4d_addr(sc),
                                        (int)M, (int)K,
@@ -1235,7 +1245,7 @@ static int rad_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
                                        w->dtype == RAD_F32, (int)xp, (int)rp, (int)yp, (int)qp,
                                        (int)sp, (long)(uintptr_t)s, hi8, wide,
                                        r4d_geti_or(a, "chain", 0) != 0);
-    return e == 0 ? RAD_OK : RAD_E_SHAPE;
+    return fq_err(e);
 }
 
 extern "C" int r4d_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream s) {
@@ -1250,7 +1260,11 @@ extern "C" int r4d_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s) {
  * both are given, as for r4d_gated_had_quant_i8. Returns -1 for an unknown name. */
 static int act_mode(const RadArgs* a, int dflt) {
     const char* act = r4d_gets(a, "act");
-    if (!act) return (int)r4d_geti_or(a, "mode", dflt);
+    if (!act) {
+        const long long m = r4d_geti_or(a, "mode", dflt);
+        if (!r4d_i32_ok(m)) return -1;
+        return (int)m;
+    }
     if (!std::strcmp(act, "silu")) return 0;
     if (!std::strcmp(act, "sigmoid")) return 1;
     if (!std::strcmp(act, "none")) return 2;
@@ -1272,6 +1286,8 @@ static int rad_gated_quant_fp8(const RadArgs* a, RadStream stream, bool rot, boo
     if (gu->rank != 2 || q->rank != 2 || sc->rank != 2) return R4D_NO(RAD_E_SHAPE);
     if (y && y->rank != 2) return R4D_NO(RAD_E_SHAPE);
     const long long M = gu->shape[0], K = q->shape[1];
+    long long k2 = 0;
+    if (M < 1 || K < 1 || !r4d_mul_ok(2LL, K, &k2)) return R4D_NO(RAD_E_SHAPE);
     /* 128, or IQ8R's 256 for the rotated int8 form. */
     const long long g0 = r4d_quant_act_fp8_group();
     const long long grp = r4d_geti_or(a, "group", g0);
@@ -1279,13 +1295,16 @@ static int rad_gated_quant_fp8(const RadArgs* a, RadStream stream, bool rot, boo
     if (grp != g0 && !wide) return R4D_NO(RAD_E_SHAPE);
     const long long nkb = (K + grp - 1) / grp;
     /* The gated operand is [M][2K], gate then up, as the fused gate_up projection writes it. */
-    if (gu->shape[1] != 2 * K) return R4D_NO(RAD_E_SHAPE);
+    if (gu->shape[1] != k2) return R4D_NO(RAD_E_SHAPE);
     if (q->shape[0] != M) return R4D_NO(RAD_E_SHAPE);
     if (sc->shape[0] != M || sc->shape[1] != nkb) return R4D_NO(RAD_E_SHAPE);
     if (y && (y->shape[0] != M || y->shape[1] != K)) return R4D_NO(RAD_E_SHAPE);
     const long long gp = r4d_row_pitch(gu), qp = r4d_row_pitch(q), sp = r4d_row_pitch(sc);
     const long long yp = y ? r4d_row_pitch(y) : 0;
     if (gp < 0 || qp < 0 || sp < 0 || yp < 0) return R4D_NO(RAD_E_STRIDE);
+    if (!r4d_i32_ok(M) || !r4d_i32_ok(K) || !r4d_i32_ok(gp) || !r4d_i32_ok(yp) ||
+        !r4d_i32_ok(qp) || !r4d_i32_ok(sp))
+        return R4D_NO(RAD_E_SHAPE);
     /* silu: the gated MLP; clamped (swiglu_clamped_had_quant_i8g): mode 3 with the `limit`. */
     const int mode = clamped ? 3 : act_mode(a, 0);
     if (mode < 0) return R4D_NO(RAD_E_UNSUPPORTED);
@@ -1294,7 +1313,7 @@ static int rad_gated_quant_fp8(const RadArgs* a, RadStream stream, bool rot, boo
                                          r4d_addr(sc), (int)M, (int)K, mode, (int)gp, (int)yp,
                                          (int)qp, (int)sp, stream, rot, q->dtype == RAD_I8, wide,
                                          r4d_geti_or(a, "chain", 0) != 0, limit);
-    return e == 0 ? RAD_OK : RAD_E_SHAPE;
+    return fq_err(e);
 }
 
 extern "C" int r4d_rad_gated_quant_fp8(const RadArgs* a, RadStream stream) {
@@ -1321,16 +1340,24 @@ extern "C" int r4d_rad_swiglu_clamped_had_quant_i8g(const RadArgs* a, RadStream 
  * contiguous and steps by `width`. This reads a column view of an interleaved projection (a gated
  * attention's gate). */
 static long long tq_pitch(const RadTensor* t, long long width) {
-    if (!t || t->rank < 1) return -1;
+    if (!t || t->rank < 1 || t->rank > RAD_MAX_RANK || width <= 0) return -1;
+    for (uint32_t i = 0; i < t->rank; ++i)
+        if (t->shape[i] <= 0) return -1;
     if (t->shape[t->rank - 1] != width) return r4d_contig(t) ? width : -1;
     if (t->stride[t->rank - 1] != 1) return -1;
     if (t->rank == 1) return width;
+    const long long pitch = t->stride[t->rank - 2];
+    if (pitch < width) return -1;
+    long long acc = pitch;
     /* Rows must also be uniformly spaced: a [T, n_head, head_dim] column view flattens to
      * T * n_head rows only if T's stride is n_head of them, which fails if an outer axis was also
      * sliced. Refuse otherwise; a wrong pitch would read the next head's gate. */
-    for (int i = (int)t->rank - 2; i >= 1; --i)
-        if (t->stride[i - 1] != t->shape[i] * t->stride[i]) return -1;
-    return t->stride[t->rank - 2];
+    for (int i = (int)t->rank - 3; i >= 0; --i) {
+        if (!r4d_mul_ok(acc, t->shape[i + 1], &acc)) return -1;
+        if (t->stride[i] < 0) return -1;
+        if (t->shape[i] != 1 && t->stride[i] != acc) return -1;
+    }
+    return pitch;
 }
 
 /* Two-operand form of gated_quant_fp8 for gated attention: `x` is the attention output and the
@@ -1353,17 +1380,23 @@ static int rad_gate_quant(const RadArgs* a, RadStream stream, bool rot) {
     const long long grp = r4d_geti_or(a, "group", g0);
     const bool wide = rot && grp == R4D_I8_GROUP_WIDE;
     if (grp != g0 && !wide) return R4D_NO(RAD_E_SHAPE);
-    if (K <= 0 || r4d_numel(x) % K) return R4D_NO(RAD_E_SHAPE);
-    const long long M = r4d_numel(x) / K;
+    const long long x_nel = r4d_numel(x);
+    if (K <= 0 || x_nel <= 0 || x_nel % K) return R4D_NO(RAD_E_SHAPE);
+    const long long M = x_nel / K;
     if (M <= 0) return R4D_NO(RAD_E_SHAPE);
-    const long long nkb = (K + grp - 1) / grp;
-    if (r4d_numel(g) < M * K) return R4D_NO(RAD_E_SHAPE);
-    if (r4d_numel(q) < M * K || r4d_numel(sc) < M * nkb) return R4D_NO(RAD_E_SHAPE);
-    if (y && r4d_numel(y) < M * K) return R4D_NO(RAD_E_SHAPE);
+    const long long nkb = 1 + (K - 1) / grp;
+    long long mk = 0, mnkb = 0;
+    if (!r4d_mul_ok(M, K, &mk) || !r4d_mul_ok(M, nkb, &mnkb) ||
+        r4d_numel(g) < mk || r4d_numel(q) < mk || r4d_numel(sc) < mnkb ||
+        (y && r4d_numel(y) < mk))
+        return R4D_NO(RAD_E_SHAPE);
     const long long gp = tq_pitch(g, K), xp = tq_pitch(x, K);
     const long long qp = tq_pitch(q, K), sp = tq_pitch(sc, nkb);
     const long long yp = y ? tq_pitch(y, K) : 0;
     if (gp < 0 || xp < 0 || qp < 0 || sp < 0 || yp < 0) return R4D_NO(RAD_E_STRIDE);
+    if (!r4d_i32_ok(M) || !r4d_i32_ok(K) || !r4d_i32_ok(gp) || !r4d_i32_ok(xp) ||
+        !r4d_i32_ok(yp) || !r4d_i32_ok(qp) || !r4d_i32_ok(sp))
+        return R4D_NO(RAD_E_SHAPE);
     const int mode = act_mode(a, 1);                 /* sigmoid: gated attention */
     if (mode < 0) return R4D_NO(RAD_E_UNSUPPORTED);
     const int e = gate_quant_fp8_emit(r4d_addr(g), r4d_addr(x), y ? r4d_addr(y) : 0,
@@ -1371,7 +1404,7 @@ static int rad_gate_quant(const RadArgs* a, RadStream stream, bool rot) {
                                       (int)gp, (int)xp, (int)yp, (int)qp, (int)sp, stream,
                                       q->dtype == RAD_I8, rot, wide,
                                       r4d_geti_or(a, "chain", 0) != 0);
-    return e == 0 ? RAD_OK : RAD_E_SHAPE;
+    return fq_err(e);
 }
 
 extern "C" int r4d_rad_gate_quant_fp8(const RadArgs* a, RadStream stream) {

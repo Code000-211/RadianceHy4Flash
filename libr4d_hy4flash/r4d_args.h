@@ -16,7 +16,9 @@
 #include "rad_abi.h"
 #include "rad_plugin.h"
 
+#include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -99,26 +101,70 @@ static inline void* r4d_wp(const RadTensor* t) { return t ? t->data : nullptr; }
 static inline long r4d_addr(const RadTensor* t) { return t ? (long)(uintptr_t)t->data : 0L; }
 
 static inline long long r4d_dim(const RadTensor* t, int i) {
-    if (!t || i < 0 || (uint32_t)i >= t->rank) return 0;
+    if (!t || t->rank > RAD_MAX_RANK || i < 0 || (uint32_t)i >= t->rank) return 0;
     return t->shape[i];
 }
 
 static inline long long r4d_stride(const RadTensor* t, int i) {
-    if (!t || i < 0 || (uint32_t)i >= t->rank) return 0;
+    if (!t || t->rank > RAD_MAX_RANK || i < 0 || (uint32_t)i >= t->rank) return 0;
     return t->stride[i];
 }
 
-static inline long long r4d_numel(const RadTensor* t) { return rad_tensor_numel(t); }
+static inline bool r4d_mul_ok(long long a, long long b, long long* out) {
+    return a > 0 && b > 0 && !__builtin_mul_overflow(a, b, out);
+}
+
+static inline bool r4d_mul3_ok(long long a, long long b, long long c, long long* out) {
+    long long ab = 0;
+    return r4d_mul_ok(a, b, &ab) && r4d_mul_ok(ab, c, out);
+}
+
+static inline bool r4d_mul4_ok(long long a, long long b, long long c, long long d, long long* out) {
+    long long abc = 0;
+    return r4d_mul3_ok(a, b, c, &abc) && r4d_mul_ok(abc, d, out);
+}
+
+static inline bool r4d_add_ok(long long a, long long b, long long* out) {
+    return a >= 0 && b >= 0 && !__builtin_add_overflow(a, b, out);
+}
+
+static inline bool r4d_i32_ok(long long v) {
+    return v >= (long long)INT32_MIN && v <= (long long)INT32_MAX;
+}
+
+static inline bool r4d_u32_ok(long long v) {
+    return v >= 0 && v <= (long long)UINT32_MAX;
+}
+
+static inline bool r4d_numel_ok(const RadTensor* t, long long* out) {
+    if (!t || t->rank == 0 || t->rank > RAD_MAX_RANK) return false;
+    long long n = 1;
+    for (uint32_t i = 0; i < t->rank; ++i) {
+        if (t->shape[i] <= 0 || __builtin_mul_overflow(n, (long long)t->shape[i], &n))
+            return false;
+    }
+    if (out) *out = n;
+    return true;
+}
+
+static inline long long r4d_numel(const RadTensor* t) {
+    long long n = 0;
+    return r4d_numel_ok(t, &n) ? n : 0;
+}
 
 /* [rows..., K] flattened to (M, K). Every per-row kernel in libr4d owns whole rows (one
  * workgroup per row), so the leading axes are only a row count. The GEMM makes the same fold
  * explicitly (see gemm_ops). */
 
 static inline int r4d_rows_of(const RadTensor* t, long long* M, long long* K) {
-    if (!t || t->rank < 1) return RAD_E_SHAPE;
+    if (!t || t->rank < 1 || t->rank > RAD_MAX_RANK) return RAD_E_SHAPE;
     *K = t->shape[t->rank - 1];
+    if (*K < 1) return RAD_E_SHAPE;
     *M = 1;
-    for (uint32_t i = 0; i + 1 < t->rank; ++i) *M *= t->shape[i];
+    for (uint32_t i = 0; i + 1 < t->rank; ++i) {
+        if (t->shape[i] < 1 || __builtin_mul_overflow(*M, (long long)t->shape[i], M))
+            return RAD_E_SHAPE;
+    }
     return (*M >= 1 && *K >= 1) ? RAD_OK : RAD_E_SHAPE;
 }
 
@@ -126,18 +172,24 @@ static inline int r4d_rows_of(const RadTensor* t, long long* M, long long* K) {
  * everything else must be tight, and the shim checks it. This is the "necessary condition only"
  * boundary of spec §2.1: the constraint table settles geometry, contiguity is a property of the
  * call. */
-static inline int r4d_contig(const RadTensor* t) { return rad_tensor_is_contiguous(t); }
+static inline int r4d_contig(const RadTensor* t) { return t && rad_tensor_is_contiguous(t); }
 
 /* Contiguous in every axis but the leading one, whose stride is the row pitch libr4d takes as an
  * explicit argument (`xpitch`, `a_stride`, `xrow`, ...). Returns the pitch in elements, or -1. */
 static inline long long r4d_row_pitch(const RadTensor* t) {
-    if (!t || t->rank == 0) return -1;
-    if (t->rank == 1) return 1;
+    if (!t || t->rank == 0 || t->rank > RAD_MAX_RANK) return -1;
+    if (t->shape[0] <= 0) return -1;
+    if (t->rank == 1) {
+        if (t->stride[0] < 0 || (t->shape[0] != 1 && t->stride[0] != 1)) return -1;
+        return 1;
+    }
     long long acc = 1;
     for (int i = (int)t->rank - 1; i >= 1; --i) {
+        if (t->shape[i] <= 0) return -1;
         if (t->shape[i] != 1 && t->stride[i] != acc) return -1;
-        acc *= t->shape[i];
+        if (__builtin_mul_overflow(acc, (long long)t->shape[i], &acc)) return -1;
     }
+    if (t->stride[0] < acc) return -1;
     return t->stride[0];
 }
 
@@ -149,18 +201,34 @@ static inline long long r4d_row_pitch(const RadTensor* t) {
  * row apart between tokens; no single pitch describes that, and the leading stride would make the
  * consumer read most heads from garbage. So the trailing axes must cover the whole row. */
 static inline long long r4d_rows_pitch(const RadTensor* t, long long n, long long* rows) {
-    if (!t || t->rank < 1 || n <= 0) return -1;
-    const long long nel = rad_tensor_numel(t);
+    if (!t || t->rank < 1 || t->rank > RAD_MAX_RANK || n <= 0) return -1;
+    long long nel = 0;
+    if (!r4d_numel_ok(t, &nel)) return -1;
     if (nel % n) return -1;
     *rows = nel / n;
-    if (t->rank == 1) return n;
+    if (t->rank == 1) {
+        if (t->stride[0] < 0 || (t->shape[0] != 1 && t->stride[0] != 1)) return -1;
+        return n;
+    }
     if (t->shape[t->rank - 1] == n) {
         if (t->stride[t->rank - 1] != 1) return -1;
-        return t->rank >= 2 ? t->stride[t->rank - 2] : n;
+        const long long pitch = t->stride[t->rank - 2];
+        if (pitch < n) return -1;
+        long long acc = pitch;
+        for (int i = (int)t->rank - 3; i >= 0; --i) {
+            if (t->shape[i + 1] <= 0 || __builtin_mul_overflow(acc, (long long)t->shape[i + 1], &acc))
+                return -1;
+            if (t->stride[i] < 0) return -1;
+            if (t->shape[i] != 1 && t->stride[i] != acc) return -1;
+        }
+        return pitch;
     }
-    if (rad_tensor_is_contiguous(t)) return n;
+    if (r4d_contig(t)) return n;
     long long trail = 1;
-    for (int i = 1; i < (int)t->rank; ++i) trail *= t->shape[i];
+    for (int i = 1; i < (int)t->rank; ++i) {
+        if (t->shape[i] <= 0 || __builtin_mul_overflow(trail, (long long)t->shape[i], &trail))
+            return -1;
+    }
     return trail == n ? r4d_row_pitch(t) : -1;
 }
 
@@ -169,9 +237,13 @@ static inline long long r4d_rows_pitch(const RadTensor* t, long long n, long lon
  * pitch describes the rows. */
 static inline bool r4d_head_rows(const RadTensor* t, long long head_dim, long long* n_tok,
                                  long long* n_head, long long* ld) {
+    if (!t || t->rank < 2 || t->rank > RAD_MAX_RANK || head_dim <= 0) return false;
     long long width = 1;
-    for (uint32_t i = 1; i < t->rank; ++i) width *= t->shape[i];
-    if (t->rank < 2 || width % head_dim) return false;
+    for (uint32_t i = 1; i < t->rank; ++i) {
+        if (t->shape[i] <= 0 || __builtin_mul_overflow(width, (long long)t->shape[i], &width))
+            return false;
+    }
+    if (width % head_dim) return false;
     *n_head = width / head_dim;
     *ld = r4d_rows_pitch(t, width, n_tok);
     return *ld >= 0;

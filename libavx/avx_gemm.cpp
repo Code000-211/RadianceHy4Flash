@@ -107,6 +107,9 @@ static const float* pack_rows(const Mat& m, int64_t r0, int64_t nrows, int64_t K
  * With the scales folded into the rows each product rounds once, where libref rounds each
  * group's sub-sum once; the two differ within the tolerance. */
 
+namespace avx {
+inline namespace AVX_SUFFIX {
+
 /* Rows of codes and one scale (avx_planes.h: ScaledRows), `K` wide. */
 struct HeadDec final : RowDecoder {
     avxp::ScaledRows sr;
@@ -160,6 +163,9 @@ struct ZpDec final : RowDecoder {
         *bytes = ((k1 - k0 + gw - 1) / gw) * group * bits / 8;
     }
 };
+
+}  /* inline namespace AVX_SUFFIX */
+}  /* namespace avx */
 
 /* ================================================================== the driver
  *
@@ -368,14 +374,17 @@ static int gemm_nt_impl(const RadArgs* a, bool bias_operand, const char* nkey, c
     const int64_t K = p_int(a, kkey, B->rank >= 2 ? B->shape[B->rank - 1] : 0);
     const int64_t N = p_int(a, nkey, B->rank >= 2 ? B->shape[B->rank - 2] : 0);
     if (K <= 0 || N <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(Y) / N;
-    if (M <= 0) return RAD_E_SHAPE;
+    int64_t y_nel = 0, mk = 0, nk = 0, mn = 0;
+    if (!numel_ok(Y, &y_nel)) return RAD_E_SHAPE;
+    const int64_t M = y_nel / N;
+    if (M <= 0 || !mul2_ok(M, K, &mk) || !mul2_ok(N, K, &nk) || !mul2_ok(M, N, &mn))
+        return RAD_E_SHAPE;
     /* A head of codes and scale, joined (avx_planes.h); its extents are its planes'. */
     const bool joined = avxp::is_joined(B);
-    if (numel(A) < M * K || (!joined && numel(B) < N * K)) return RAD_E_SHAPE;
+    if (numel(A) < mk || (!joined && numel(B) < nk)) return RAD_E_SHAPE;
     if (bias && numel(bias) < N) return RAD_E_SHAPE;
 
-    if (res && numel(res) < M * N) return RAD_E_SHAPE;
+    if (res && numel(res) < mn) return RAD_E_SHAPE;
     std::vector<float> res_buf;
     RadTensor res_copy{};
     if (res && spans_overlap(res, Y)) {
@@ -834,9 +843,10 @@ static int gemm_zp(const avxp::ZpGrid& zg, const RadTensor* A, const RadTensor* 
     const int64_t e1 = pb1 > 0 ? std::min<int64_t>(pb1, N) : N;
     const int64_t e2 = pb2 > 0 ? std::max<int64_t>(e1, std::min<int64_t>(pb2, N)) : N;
     const int64_t parts = e2 < N ? 3 : (e1 < N ? 2 : 1);
+    int64_t acols = 0, mac = 0;
     if (parted && ((e1 % 16) || (e2 % 16))) return RAD_E_SHAPE;
-    const int64_t acols = parts * K;
-    if (numel(A) < M * acols) return RAD_E_SHAPE;
+    if (!mul2_ok(parts, K, &acols) || !mul2_ok(M, acols, &mac) || numel(A) < mac)
+        return RAD_E_SHAPE;
     if (A->rank >= 2 && A->shape[A->rank - 1] != acols) return RAD_E_SHAPE;
     int64_t ars = row_stride(A, acols), acs = laststride(A);
 
@@ -865,13 +875,18 @@ static int gemm_zp(const avxp::ZpGrid& zg, const RadTensor* A, const RadTensor* 
     const bool i8 = zg.act != ZP_F16;
     if (i8 && A->dtype != RAD_I8) return RAD_E_DTYPE;
     if (!i8 && !float_scale_dt(A->dtype)) return RAD_E_DTYPE;
-    const int64_t mpad = (M + 15) / 16 * 16;
+    int64_t m15 = 0, mpad = 0, gmp = 0, mpg = 0;
+    if (!add2_ok(M, 15, &m15) || !mul2_ok(m15 / 16, 16, &mpad)) return RAD_E_SHAPE;
     if (zg.act == ZP_I8_ROW) {
         if (!as_ || numel(as_) < M) return RAD_E_INVAL;
-        if (!asum || numel(asum) < G * mpad) return RAD_E_INVAL;
+        if (!asum || !mul2_ok(G, mpad, &gmp) || numel(asum) < gmp) return RAD_E_INVAL;
     }
-    if (zg.act == ZP_I8_GROUP && (!as_ || numel(as_) < M * parts * G)) return RAD_E_INVAL;
-    const int64_t sa_rs = as_ ? row_stride(as_, zg.act == ZP_I8_GROUP ? parts * G : 1) : 0;
+    if (zg.act == ZP_I8_GROUP && (!as_ || !mul3_ok(M, parts, G, &mpg) || numel(as_) < mpg))
+        return RAD_E_INVAL;
+    const int64_t sa_rs = as_ ? (zg.act == ZP_I8_ROW && as_->rank == 1
+                                     ? as_->stride[0]
+                                     : row_stride(as_, zg.act == ZP_I8_GROUP ? parts * G : 1))
+                              : 0;
     const int64_t sa_cs = as_ ? laststride(as_) : 0;
     const int64_t ys = row_stride(Y, N), yc = laststride(Y);
     const bool aug = zg.act == ZP_I8_ROW;
@@ -1005,9 +1020,12 @@ static int gemm_ntq_impl(const RadArgs* a, bool bias_operand) {
     const int64_t K = p_int(a, "K", B->rank >= 2 ? B->shape[B->rank - 1] : 0);
     const int64_t N = p_int(a, "N", B->rank >= 2 ? B->shape[B->rank - 2] : 0);
     if (K <= 0 || N <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(Y) / N;
-    if (M <= 0) return RAD_E_SHAPE;
-    if (numel(A) < M * K || numel(B) < N * K) return RAD_E_SHAPE;
+    int64_t y_nel = 0, mk = 0, nk = 0;
+    if (!numel_ok(Y, &y_nel)) return RAD_E_SHAPE;
+    const int64_t M = y_nel / N;
+    if (M <= 0 || !mul2_ok(M, K, &mk) || !mul2_ok(N, K, &nk) ||
+        numel(A) < mk || numel(B) < nk)
+        return RAD_E_SHAPE;
     if (bias && numel(bias) < N) return RAD_E_SHAPE;
 
     /* quant_act_i8's codes arrive with the middle two dwords of every 16-byte step exchanged;
@@ -1017,7 +1035,7 @@ static int gemm_ntq_impl(const RadArgs* a, bool bias_operand) {
         if (K % 16) return RAD_E_SHAPE;
         if (!dense_row(A)) return RAD_E_STRIDE;
         static thread_local std::vector<int8_t> cols;
-        cols.resize((size_t)(M * K));
+        cols.resize((size_t)mk);
         for (int64_t m = 0; m < M; ++m) {
             const int8_t* row = (const int8_t*)A->data + rowoff(A, m, K);
             int8_t* dst = cols.data() + m * K;
@@ -1108,11 +1126,14 @@ AVX_KERNEL(gemm_nt_q_gated) {
     if (act != 0 && act != 1) return RAD_E_INVAL;
     int64_t g = p_int(a, "group", 0);
     if (g <= 0 || g > n) g = n;
-    const int64_t ngrp = (n + g - 1) / g;
-    const int64_t M = numel(q) / n;
-    if (M <= 0 || numel(A) < M * K || numel(B) < N * K) return RAD_E_SHAPE;
-    if (numel(s) < M * ngrp) return RAD_E_SHAPE;
-    if (ob && numel(ob) < M * n) return RAD_E_SHAPE;
+    const int64_t ngrp = (n - 1) / g + 1;
+    int64_t q_nel = 0, mk = 0, nk = 0, mng = 0, mn = 0, mN = 0;
+    if (!numel_ok(q, &q_nel)) return RAD_E_SHAPE;
+    const int64_t M = q_nel / n;
+    if (M <= 0 || !mul2_ok(M, K, &mk) || !mul2_ok(N, K, &nk) || !mul2_ok(M, ngrp, &mng) ||
+        !mul2_ok(M, n, &mn) || !mul2_ok(M, N, &mN) || numel(A) < mk || numel(B) < nk ||
+        numel(s) < mng || (ob && numel(ob) < mn))
+        return RAD_E_SHAPE;
 
     const bool mx = B->dtype == RAD_FP4E2M1;
     const Scales SA = make_scales(as_, M, K, false);
@@ -1120,7 +1141,7 @@ AVX_KERNEL(gemm_nt_q_gated) {
     const Mat ma = as_mat(A, K), mb = as_mat(B, K);
 
     static thread_local std::vector<float> plane;
-    if (plane.size() < (size_t)(M * N)) plane.resize((size_t)(M * N));
+    if (plane.size() < (size_t)mN) plane.resize((size_t)mN);
     RadTensor Y{};
     Y.data = plane.data();
     Y.dtype = RAD_F32;
@@ -1185,9 +1206,13 @@ static int embed_impl(const RadArgs* a) {
     const int64_t n_embd = p_int(a, "n_embd", wte->rank >= 2 ? wte->shape[wte->rank - 1] : 0);
     const int64_t n_vocab = p_int(a, "n_vocab", wte->rank >= 2 ? wte->shape[wte->rank - 2] : 0);
     const int64_t voff = p_int(a, "vocab_offset", 0);
-    if (n_embd <= 0 || n_vocab <= 0 || voff < 0) return RAD_E_SHAPE;
-    const int64_t M = numel(x) / n_embd;
-    if (M <= 0 || numel(tok) < M || numel(wte) < n_vocab * n_embd) return RAD_E_SHAPE;
+    int64_t x_nel = 0, nve = 0, mne = 0;
+    if (n_embd <= 0 || n_vocab <= 0 || voff < 0 || !numel_ok(x, &x_nel) ||
+        !mul2_ok(n_vocab, n_embd, &nve))
+        return RAD_E_SHAPE;
+    const int64_t M = x_nel / n_embd;
+    if (M <= 0 || !mul2_ok(M, n_embd, &mne) || numel(tok) < M || numel(wte) < nve)
+        return RAD_E_SHAPE;
     /* An absent scale is 1 (see ref_embed_lookup_q). embed_lookup's `mult` is the same multiply
      * as a parameter. */
     const float scale = QUANT ? (sc->data && numel(sc) >= 1 ? ldt(sc, 0) : 1.0f)
@@ -1353,14 +1378,17 @@ static bool rows_form(const RadArgs* a, RowGather* g, RowScale* rs) {
     if (rad_tensor_is_contiguous(x))                                        ld = n_embd;
     else if (x->rank == 2 && x->shape[1] == n_embd && x->stride[1] == 1)   ld = x->stride[0];
     if (ld < n_embd) return false;
+    int64_t x_nel = 0, nve = 0;
+    if (!numel_ok(x, &x_nel) || !mul2_ok(n_vocab, n_embd, &nve)) return false;
     g->ids = (const int32_t*)tok->data;
-    g->M = numel(x) / n_embd;
+    g->M = x_nel / n_embd;
     g->tab = (const uint8_t*)wte->data;
     g->n_vocab = n_vocab;
     g->n_embd = n_embd;
     g->voff = p_int(a, "vocab_offset", 0);
     g->scale = e4m3 ? ldt(sc, 0) : 1.0f;
-    g->row_bytes = e4m3 ? n_embd : 2 * n_embd;
+    if (!e4m3 && !mul2_ok(2, n_embd, &g->row_bytes)) return false;
+    if (e4m3) g->row_bytes = n_embd;
     g->out = (uint16_t*)x->data;
     g->x_ld = ld;
     const RadTensor* ahd = rad_arg_in(a, 4);
@@ -1387,7 +1415,9 @@ AVX_KERNEL(embed_lookup_q) {
     RowGather g;
     RowScale rs;
     if (!rows_form(a, &g, &rs)) return embed_impl<true>(a);
-    if (g.voff < 0 || g.M <= 0 || numel(&a->t[0]) < g.M || numel(&a->t[1]) < g.n_vocab * g.n_embd)
+    int64_t nve = 0;
+    if (g.voff < 0 || g.M <= 0 || !mul2_ok(g.n_vocab, g.n_embd, &nve) ||
+        numel(&a->t[0]) < g.M || numel(&a->t[1]) < nve)
         return RAD_E_SHAPE;
     /* Checked before the gather so a refusal never leaves the output half written. Same bound
      * as embed_impl. */

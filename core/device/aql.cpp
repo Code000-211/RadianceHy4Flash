@@ -204,6 +204,9 @@ struct Module {
      * budget can say what share of the card's `already held` is device code (M-14). 0 where the
      * module never loaded there, including where the load failed. */
     int64_t     loaded_bytes[kMaxDevices] = {};
+    bool        unregistered = false;
+    bool        has_toc = false;
+    BundleToc   toc;
 };
 
 struct Func {
@@ -486,7 +489,19 @@ bool init_devices() {
 /* The code object this module holds for the card's preferred target, parsed once: metadata for
  * every kernel it describes, whether or not any of them has been launched. */
 ModuleImage* module_image(Module* m, const std::vector<std::string>& isas) {
+    if (isas.empty()) {
+        ModuleImage& im = m->image[std::string()];
+        if (!im.parsed) {
+            im.parsed = true;
+            im.err = "no target ISAs";
+        }
+        return &im;
+    }
     ModuleImage& im = m->image[isas.front()];
+    if (m->unregistered || !m->bundle) {
+        if (!im.co && im.err.empty()) im.err = "the fat binary was unloaded";
+        return &im;
+    }
     if (!im.parsed) {
         im.parsed = true;
         if (!bundle_code_object(m->bundle, isas, &im.co, &im.size, &im.err)) return &im;
@@ -2427,7 +2442,11 @@ int a_event_record(RadEvent re, RadStream rs) {
     if (!g) { device_set_error("rad_event_record: no signal could be made"); return RAD_E_DEVICE; }
     uint64_t idx = 0;
     const int rc = barrier(s, hsa_signal_t{0}, g->h, HSA_FENCE_SCOPE_NONE, rel, &idx);
-    if (rc < 0) return rc;               /* the queue faulted; the signal stays armed and unused */
+    if (rc < 0) {
+        hsa_signal_silent_store_relaxed(g->h, 0);
+        sig_retire(g);
+        return rc;
+    }
     record_adopt(e, g);
     return RAD_OK;
 }
@@ -2977,6 +2996,10 @@ int a_tape_play(RadTape rt, int from, int to) {
             PlayStamp* sp = stamp.take(ps);
             rc = run.put(r, &idx, g ? g->h : hsa_signal_t{0}, rel, sp);
             if (rc < 0) {
+                if (g) {
+                    hsa_signal_silent_store_relaxed(g->h, 0);
+                    sig_retire(g);
+                }
                 if (sp) stamp.drop();
                 break;
             }
@@ -3270,7 +3293,7 @@ struct DmaQueue {
     std::once_flag      gate_once;
     hsa_signal_t        gate{};                  /* the link gate: odd while a stream holds the link */
     bool                held = false;            /* the last hold issued, for the alternation check */
-    bool                ever_held = false;       /* a stream has held this card's link at least once */
+    std::atomic<bool>   ever_held{false};        /* a stream has held this card's link at least once */
     std::atomic<bool>   tried{false};            /* dma_open has run, for the startup report */
     std::string         why;                     /* why it failed */
     /* For a queue whose lists each end by writing their number to `fin` (the lane's and the
@@ -3728,11 +3751,16 @@ int64_t a_gate_room(RadStream rs) {
  * `done`, then the list's number. RAD_XP_NO_YIELD skips the gate (rad_xp_list). */
 int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* dst, const uint64_t* bytes,
               uint32_t* done, uint32_t done_val, unsigned flags) {
+    if (n < 0 || (n > 0 && (!src || !dst || !bytes))) {
+        device_set_error("rad_xp_list: invalid argument");
+        return RAD_E_INVAL;
+    }
     DmaQueue* dq = xp_queue(ord);
     if (!dq) return RAD_E_UNSUPPORTED;
     Sig* in = (Sig*)mark;
     DmaQueue* lane = dma_queue_open(ord);
     std::lock_guard<std::mutex> lk(dq->mu);
+    const uint64_t saved_w = dq->w;
     int rc = RAD_OK;
     if (in) {
         const uint64_t ia = sig_value_addr(in);
@@ -3740,18 +3768,9 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
                                    (uint32_t)ia, (uint32_t)(ia >> 32), 0u, 0xffffffffu,
                                    10u /* interval */ | (0xfffu << 16) /* retry forever */ };
         rc = dma_put(dq, poll, 6);
-        /* The mark stays out of the pool until the engine is past this poll: the finish word
-         * reaches lists + 1 only behind it, whether this list's own fence writes it or, if the
-         * list below fails, the next list's. Returned earlier, a mark at 0 can be handed out and
-         * set to 1 before the engine reads it, and the list then waits for whatever completes
-         * the next use, which can sit behind the stream's wait for this list. */
-        if (rc == RAD_OK) {
-            in->xp_list.store(dq->lists + 1, std::memory_order_relaxed);
-            in->xp_dev.store(ord, std::memory_order_release);
-        }
     }
-    if (rc == RAD_OK && n > 0 && lane && lane->ever_held && lane->gate.handle &&
-        !(flags & RAD_XP_NO_YIELD)) {
+    if (rc == RAD_OK && n > 0 && lane && lane->ever_held.load(std::memory_order_acquire) &&
+        lane->gate.handle && !(flags & RAD_XP_NO_YIELD)) {
         const uint64_t ga = (uint64_t)lane->gate.handle + offsetof(amd_signal_t, value);
         const uint32_t gate[6] = { kSdmaPoll | (3u << 28) /* equal */ | (1u << 31) /* memory */,
                                    (uint32_t)ga, (uint32_t)(ga >> 32), 0u, 1u /* the low bit */,
@@ -3789,9 +3808,17 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
         if (rc == RAD_OK) {
             dq->ends[k % kDmaEnds] = dq->w;
             dq->lists = k;
+            /* The mark stays out of the pool until the engine is past this poll: the finish word
+             * reaches lists only behind it. Deferring this publish until all packets succeed
+             * ensures a failed list never orphans `in` or submits partial packets. */
+            if (in) {
+                in->xp_list.store(k, std::memory_order_relaxed);
+                in->xp_dev.store(ord, std::memory_order_release);
+            }
+            dma_kick(dq);
         }
     }
-    dma_kick(dq);
+    if (rc != RAD_OK) dq->w = saved_w;
     return rc;
 }
 
@@ -3904,7 +3931,8 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
              * are cut to piece size), so a hold starting mid-list shares the link for one piece at
              * most. Skipped on a card whose link was never held (no collective, e.g. one card
              * alone), where the checks would cost 5% of a link-bound prefill. */
-            const bool yield = (flags & RAD_COPY_YIELD) != 0 && dq->ever_held;
+            const bool yield = (flags & RAD_COPY_YIELD) != 0 &&
+                               dq->ever_held.load(std::memory_order_acquire);
             const uint64_t piece = yield ? std::min(kYieldBytes, kSdmaMaxCopy) : kSdmaMaxCopy;
             const uint64_t ga = (uint64_t)dq->gate.handle + offsetof(amd_signal_t, value);
             const uint32_t gate[6] = { kSdmaPoll | (3u << 28) /* equal */ | (1u << 31) /* memory */,
@@ -3997,21 +4025,23 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
 int a_link_hold(RadStream rs, int on) {
     Stream* s = ours(rs);
     if (!s) { device_set_error("rad_link_hold: not a stream of this backend"); return RAD_E_INVAL; }
+    if (on < 0 || on > 2) { device_set_error("rad_link_hold: invalid mode %d", on); return RAD_E_INVAL; }
     if (capturing()) return RAD_OK;
-    /* Only the DMA engine polls the gate. */
-    DmaQueue* dq = dma_queue_open(s->ord);
-    if (!dq) return RAD_OK;
-    std::lock_guard<std::mutex> lk(dq->mu);
-    if (dq->held == (on == 1)) {
+    DmaQueue& q = g_dma[s->ord];
+    std::lock_guard<std::mutex> lk(q.mu);
+    if (q.tried.load(std::memory_order_acquire) && !q.ok && !q.held) return RAD_OK;
+    hsa_signal_t* g = gate_signal(s->ord);
+    if (!g) return RAD_OK;
+    if (q.held == (on == 1)) {
         device_set_error("rad_link_hold: card %d's link is %s held", s->ord,
                          on == 1 ? "already" : "not");
         return RAD_E_STATE;
     }
     /* Update the state only after the barrier is accepted. */
     if (on != 2)
-        RAD_TRY(barrier(s, hsa_signal_t{0}, dq->gate, HSA_FENCE_SCOPE_NONE, HSA_FENCE_SCOPE_NONE));
-    dq->held = on == 1;
-    dq->ever_held = dq->ever_held || on == 1;
+        RAD_TRY(barrier(s, hsa_signal_t{0}, *g, HSA_FENCE_SCOPE_NONE, HSA_FENCE_SCOPE_NONE));
+    q.held = on == 1;
+    if (on == 1) q.ever_held.store(true, std::memory_order_release);
     return RAD_OK;
 }
 
@@ -4079,7 +4109,10 @@ int a_dma_lane(int device, char* out, int cap) {
 
 void* a_link_gate(RadStream rs) {
     Stream* s = ours(rs);
-    hsa_signal_t* g = s ? gate_signal(s->ord) : nullptr;
+    if (!s) return nullptr;
+    DmaQueue& q = g_dma[s->ord];
+    if (q.tried.load(std::memory_order_acquire) && !q.ok) return nullptr;
+    hsa_signal_t* g = gate_signal(s->ord);
     return g ? (void*)(uintptr_t)(g->handle + offsetof(amd_signal_t, value)) : nullptr;
 }
 
@@ -5062,18 +5095,31 @@ size_t a_code_mark(void) {
 int a_code_runs(size_t from, size_t to, int device, char* why, int cap) {
     if (device < 0 || (size_t)device >= G().dev.size()) return RAD_E_INVAL;
     const std::vector<std::string>& isas = G().dev[(size_t)device].isas;
-    std::vector<const void*> bundles;
+    std::vector<Module*> ms;
     {
         Registry& r = reg();
         std::lock_guard<std::mutex> lk(r.mu);
-        for (size_t i = from; i < to && i < r.order.size(); ++i) bundles.push_back(r.order[i]->bundle);
+        for (size_t i = from; i < to && i < r.order.size(); ++i) ms.push_back(r.order[i]);
     }
-    for (const void* b : bundles) {
-        const void* co = nullptr;
-        size_t size = 0;
-        std::string err;
-        if (!bundle_code_object(b, isas, &co, &size, &err)) {
-            if (why && cap > 0) std::snprintf(why, (size_t)cap, "%s", err.c_str());
+    for (Module* m : ms) {
+        std::lock_guard<std::mutex> ml(m->mu);
+        if (!m->unregistered && m->bundle) {
+            const void* co = nullptr;
+            size_t size = 0;
+            std::string err;
+            if (!bundle_code_object(m->bundle, isas, &co, &size, &err)) {
+                if (why && cap > 0) std::snprintf(why, (size_t)cap, "%s", err.c_str());
+                return 0;
+            }
+        } else if (m->has_toc) {
+            const BundleEntry* be = nullptr;
+            std::string err;
+            if (!match_bundle_toc(m->toc, isas, &be, &err)) {
+                if (why && cap > 0) std::snprintf(why, (size_t)cap, "%s", err.c_str());
+                return 0;
+            }
+        } else {
+            if (why && cap > 0) std::snprintf(why, (size_t)cap, "the fat binary was unloaded");
             return 0;
         }
     }
@@ -5126,9 +5172,11 @@ int a_kernel_scratch_max(int device, uint32_t* largest, int* declared, int* tota
         ms = r.order;
     }
     const std::vector<std::string>& isas = G().dev[(size_t)device].isas;
+    if (isas.empty()) return RAD_OK;
     ScratchScan scan;
     for (Module* m : ms) {
         std::lock_guard<std::mutex> lk(m->mu);
+        if (m->unregistered || !m->bundle) continue;
         const ModuleImage* im = module_image(m, isas);
         if (!im->co) continue;
         for (const auto& kv : im->meta)
@@ -5346,7 +5394,10 @@ void** __hipRegisterFatBinary(const void* data) {
          * recorded (unlaunchable) so the plugin loader's check (a_code_runs) can catch it. */
         if (!h) {
             Module* m = new Module();
-            m->bundle = w->binary;
+            parse_bundle_toc(w->binary, &m->toc);
+            m->has_toc = true;
+            m->unregistered = true;
+            m->bundle = nullptr;   /* never retain pointer HIP refused; dlclose won't unregister */
             r.order.push_back(m);
             return h;
         }
@@ -5355,9 +5406,11 @@ void** __hipRegisterFatBinary(const void* data) {
          * then names a new fat binary, and the old record's code object points into an unmapped
          * image. Records are never freed (see __hipUnregisterFatBinary), so the old one is
          * abandoned. */
-        if (!m || m->bundle != w->binary) m = new Module();
-        m->bundle = w->binary;
-        r.order.push_back(m);
+        if (!m || m->bundle != w->binary || m->unregistered) {
+            m = new Module();
+            m->bundle = w->binary;
+            r.order.push_back(m);
+        }
     }
     return h;
 }
@@ -5387,8 +5440,22 @@ void __hipRegisterFunction(void** modules, const void* host_fn, char* device_fn,
 }
 
 void __hipUnregisterFatBinary(void** modules) {
-    /* The module's executables and records stay: a process unloading a kernel plugin is exiting,
-     * and a late launch would dereference them. */
+    {
+        Registry& r = reg();
+        std::lock_guard<std::mutex> lk(r.mu);
+        auto it = r.by_handle.find(modules);
+        if (it != r.by_handle.end()) {
+            Module* m = it->second;
+            r.by_handle.erase(it);
+            std::lock_guard<std::mutex> ml(m->mu);
+            m->unregistered = true;
+            m->bundle = nullptr;
+            for (auto& kv : m->image) {
+                kv.second.co = nullptr;
+                kv.second.size = 0;
+            }
+        }
+    }
     if (real().unreg_fat) real().unreg_fat(modules);
 }
 

@@ -166,7 +166,11 @@ static int params_ok(const RadTensor* t, long long M) {
     if (!t || !t->data) return R4D_NO(RAD_E_INVAL);
     if (t->dtype != RAD_U32 && t->dtype != RAD_I32 && t->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
     if (!r4d_contig(t)) return R4D_NO(RAD_E_STRIDE);
-    if (r4d_numel(t) * 4 < M * (long long)sizeof(RadSampleParams)) return R4D_NO(RAD_E_SHAPE);
+    const long long tnel = r4d_numel(t);
+    long long tbytes = 0, mbytes = 0;
+    if (tnel <= 0 || !r4d_mul_ok(tnel, 4LL, &tbytes) ||
+        !r4d_mul_ok(M, (long long)sizeof(RadSampleParams), &mbytes) || tbytes < mbytes)
+        return R4D_NO(RAD_E_SHAPE);
     return RAD_OK;
 }
 
@@ -190,23 +194,27 @@ extern "C" int r4d_rad_sample_ngram_ban(const RadArgs* a, RadStream s) {
     R4D_NEED(dt_i32(h));
     R4D_NEED(dt_i32(ng));
     if (!r4d_contig(h) || !r4d_contig(ng)) return R4D_NO(RAD_E_STRIDE);
-    const long long hmax = r4d_numel(h) / M;
-    if (hmax <= 0) return R4D_NO(RAD_E_SHAPE);
-    /* One {n, window} pair a row, at least M of them. */
-    if (r4d_numel(ng) < 2 * M) return R4D_NO(RAD_E_SHAPE);
+    const long long h_nel = r4d_numel(h);
+    const long long hmax = h_nel > 0 ? (h_nel / M) : 0;
+    long long m2 = 0;
+    if (hmax <= 0 || !r4d_mul_ok(2LL, M, &m2) || r4d_numel(ng) < m2) return R4D_NO(RAD_E_SHAPE);
 
     /* The optional whitelist bitmask: contiguous words of 32 columns, M rows of them. */
     const RadTensor* wl = r4d_opt(a, V_WL);
-    const long long wwords = (nv + 31) / 32;
+    const long long wwords = 1 + (nv - 1) / 32;
     long long wl_addr = 0;
     if (wl) {
         R4D_NEED(dt_i32(wl));
         if (!r4d_contig(wl)) return R4D_NO(RAD_E_STRIDE);
-        if (r4d_numel(wl) < M * wwords) return R4D_NO(RAD_E_SHAPE);
+        long long mw = 0;
+        if (!r4d_mul_ok(M, wwords, &mw) || r4d_numel(wl) < mw) return R4D_NO(RAD_E_SHAPE);
         wl_addr = r4d_addr(wl);
     }
 
     const long long voff = r4d_geti_or(a, "vocab_off", 0);
+    if (!r4d_i32_ok(wwords) || !r4d_i32_ok(M) || !r4d_i32_ok(nv) || !r4d_i32_ok(hmax) ||
+        !r4d_i32_ok(ld) || !r4d_i32_ok(voff))
+        return R4D_NO(RAD_E_SHAPE);
     return r4d_sample_ngram_ban_f32(r4d_addr(lg), r4d_addr(pr), r4d_addr(h), r4d_addr(ng),
                                     wl_addr, (int)wwords,
                                     (int)M, (int)nv, (int)hmax, (int)ld, (int)voff,

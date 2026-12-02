@@ -138,9 +138,11 @@ private:
     std::mutex imu_;       /* one inserter at a time: the worker, or drain() */
     std::mutex qmu_;
     std::condition_variable qcv_;
+    std::condition_variable drain_cv_;
     std::deque<Seq> queue_;
     std::vector<uint64_t> credit_q_;
     int64_t dropped_ = 0;
+    bool worker_busy_ = false;
     bool stopping_ = false;
     std::thread worker_;
     std::atomic<uint64_t> gen_{ 0 };

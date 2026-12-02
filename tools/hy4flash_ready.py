@@ -28,7 +28,7 @@ REPO = "tencent/Hy4-flash"
 N_TENSORS = 1964
 REAL_VOCAB = 120832
 GPU_LOCK = "/root/work/claude-scratch/gpu.lock"
-SERVING_KERNELS = "libr4d:libavx"      # what serves a container (serving refuses reference kernels)
+SERVING_KERNELS = "libr4d_hy4flash:libavx"      # what serves a container (serving refuses reference kernels)
 RESULTS = {}      # id -> [(status, text)]
 
 
@@ -144,7 +144,7 @@ def a1(c):
         cmd = [c.convert, rel, "--plan-only", "-o", os.path.join(c.work, "plan-unused.rad")] + (["--recipe", r] if r else [])
         env = host_env(c)
         # The kernel libraries that serve the container, not the reference ones: the IQR trellis's gemm_nt_q has no
-        # host kernel, so a plan over libref refuses at declare. A selection-only tool keeps libr4d's device rows
+        # host kernel, so a plan over libref refuses at declare. A selection-only tool keeps libr4d_hy4flash's device rows
         # on a machine without a card.
         env["RADIANCE_KERNELS"] = SERVING_KERNELS
         env["CALIB"] = os.path.join(c.work, "no-grams")        # a gptq recipe still plans (its Grams are the friend's)
@@ -219,28 +219,28 @@ def a4(c):
 def a5(c):
     if not c.gpu:
         say("A5", "OPEN", "needs a card (WP8): run with --gpu, or `flock gpu.lock ref/venv/bin/python ref/run_rad.py --preset gpu-mini "
-                          "--gpu --tp 1|2` and `rad-kbench --kernels libr4d,libref --file data/kernels_hy4.rkb`, `r4d_selftest`")
+                          "--gpu --tp 1|2` and `rad-kbench --kernels libr4d_hy4flash,libref --file data/kernels_hy4.rkb`, `r4d_hy4flash_selftest`")
         return
     for tp in (1, 2):
-        rc, m, log = run_rad(c, "gpu-mini", tp, "oneshot", "libr4d,libavx", ["--gpu"])
+        rc, m, log = run_rad(c, "gpu-mini", tp, "oneshot", "libr4d_hy4flash,libavx", ["--gpu"])
         say("A5", "PASS" if rc == 0 and m and m[1] == 0 else "FAIL", f"gpu-mini TP{tp} on the cards: rc {rc} {m}; {log}")
     kb = os.path.join(SRC, "data/kernels_hy4.rkb")
     if os.path.exists(kb):
-        rc, out = run(["flock", GPU_LOCK, f"{c.build}/bin/rad-kbench", "--kernels", "libr4d:libref", "--fixture", kb],
+        rc, out = run(["flock", GPU_LOCK, f"{c.build}/bin/rad-kbench", "--kernels", "libr4d_hy4flash:libref", "--fixture", kb],
                       f"{c.work}/a5-kbench.log", {"RADIANCE_HOME": c.home}, 3600)
         m = re.search(r"(\d+) checked, (\d+) passed, (\d+) failed.*worst rel_l2 = (\S+)", out)
         wrote = re.search(r"(\d+) wrote outside one", out)
         ok = rc == 0 and m and int(m.group(3)) == 0 and wrote and int(wrote.group(1)) == 0
-        say("A5", "PASS" if ok else "FAIL", f"rad-kbench --kernels libr4d:libref over data/kernels_hy4.rkb: rc {rc}, "
+        say("A5", "PASS" if ok else "FAIL", f"rad-kbench --kernels libr4d_hy4flash:libref over data/kernels_hy4.rkb: rc {rc}, "
                                             f"{m.group(0) if m else 'no summary'}; {c.work}/a5-kbench.log")
-        rc, out = run(["flock", GPU_LOCK, f"{c.build}/bin/r4d_selftest", f"{c.home}/kernels/libr4d.so"], f"{c.work}/a5-selftest.log",
+        rc, out = run(["flock", GPU_LOCK, f"{c.build}/bin/r4d_hy4flash_selftest", f"{c.home}/kernels/libr4d_hy4flash.so"], f"{c.work}/a5-selftest.log",
                       {"RADIANCE_HOME": c.home}, 3600)
         hy4 = ("ihc_", "gate_mul", "mla_", "attn_kv_sink", "idx_", "engram_", "embed_lookup_q", "qsa_", "cast_i32", "fill_i32",
                "quant_act_fp8_grp", "dequant_fp8")
         nosmoke = [l for l in out.splitlines() if "no smoke case" in l and any(h in l for h in hy4)]
         fails = [l for l in out.splitlines() if l.startswith("  FAIL") and any(h in l for h in hy4)]
         say("A5", "PASS" if not nosmoke and not fails else "FAIL",
-            f"r4d_selftest, Hy4 rows: {len(fails)} FAIL, {len(nosmoke)} without a smoke case (whole run rc {rc}); {c.work}/a5-selftest.log")
+            f"r4d_hy4flash_selftest, Hy4 rows: {len(fails)} FAIL, {len(nosmoke)} without a smoke case (whole run rc {rc}); {c.work}/a5-selftest.log")
     else:
         say("A5", "OPEN", "data/kernels_hy4.rkb not in this tree (WP8)")
 
@@ -278,7 +278,7 @@ def _skeleton(c, name, out):
 
 def declare_real(c, name, tp):
     """The engine's declare over the skeleton at world `tp` on fake host ranks, `--debug-graph --debug-selection` (declares
-    and prints, loads no weight, launches nothing; the device rows of libr4d stay in selection). -> dict of what it says."""
+    and prints, loads no weight, launches nothing; the device rows of libr4d_hy4flash stay in selection). -> dict of what it says."""
     key = (name, tp)
     with c.decl_lock:
         if key in c.decl:
@@ -288,7 +288,7 @@ def declare_real(c, name, tp):
     if rad:
         env = host_env(c)
         env.update(RADIANCE_KERNELS=SERVING_KERNELS, RADIANCE_HOST_DEVICES=str(tp), RADIANCE_HOST_VRAM_MIB="65536", OMP_NUM_THREADS="4")
-        cmd = [f"{SRC}/scripts/radiance-flags", f"{c.build}/bin/radiance", "--model", rad, "--kernels", "libr4d,libavx", "--max-model-len", 4096,
+        cmd = [f"{SRC}/scripts/radiance-flags", f"{c.build}/bin/radiance", "--model", rad, "--kernels", "libr4d_hy4flash,libavx", "--max-model-len", 4096,
                "--max-num-batched-tokens", 512, "--max-num-seqs", 4, "--tp", tp, "--no-prefix-cache", "--debug-graph", "--debug-selection"]
         rc, out = run(cmd, f"{c.work}/skeleton/{name}-tp{tp}.declare.log", env, 3600)
         r["rc"] = rc
@@ -313,7 +313,7 @@ def declare_real(c, name, tp):
 
 
 def a6(c):
-    """Every op resolves to libr4d (the card) or libavx at the real geometry at TP1, TP2 and TP4: a skeleton container of
+    """Every op resolves to libr4d_hy4flash (the card) or libavx at the real geometry at TP1, TP2 and TP4: a skeleton container of
     each recipe, declared on fake host ranks, no weight read."""
     if not c.release_ok:
         return say("A6", "OPEN", f"no release structure for the skeleton ({c.release_err})")
@@ -327,7 +327,7 @@ def a6(c):
             r = c.decl[(n, tp)]
             if r["ok"]:
                 say("A6", "PASS", f"{n} TP{tp} real geometry: {r['ops']} ops, {r['weights']} weights, {r['n_dev']} device questions all resolved "
-                                  f"(libr4d/libavx; {len(r['host_none'])} host-only misses), rank 0 holds {r['held']}, arena {r['arena']} "
+                                  f"(libr4d_hy4flash/libavx; {len(r['host_none'])} host-only misses), rank 0 holds {r['held']}, arena {r['arena']} "
                                   f"+ scratch {r['scratch']}")
             else:
                 bad = (r.get("dev_none") or [r.get("why", "")])[:1]
@@ -667,7 +667,7 @@ def a8_calibrate(c, P, bf):
     for k in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "RADIANCE_HOST_DEVICES", "RADIANCE_HOST_VRAM_MIB"):
         env.pop(k, None)
     yml = subprocess.run([f"{c.build}/bin/rad-yaml", "--model", bf, "--tp", "1", "--max-model-len", str(P["max_ctx"]), "--max-num-batched-tokens", str(P["chunk"]),
-                          "--max-num-seqs", "1", "--no-prefix-cache", "--kernels", "libr4d,libavx", "--calib-corpus", f"{P['w']}/calib.jsonl",
+                          "--max-num-seqs", "1", "--no-prefix-cache", "--kernels", "libr4d_hy4flash,libavx", "--calib-corpus", f"{P['w']}/calib.jsonl",
                           "--calib-dir", g], stdout=subprocess.PIPE, text=True, env=dict(os.environ, **env)).stdout
     open(f"{P['w']}/calib.yaml", "w").write(yml)
     rc, out = run(["flock", GPU_LOCK, f"{c.build}/bin/radiance", "--config", f"{P['w']}/calib.yaml"], f"{P['w']}/calib.log", env, 1800)
@@ -683,7 +683,7 @@ def a8_radiance(c, P, rad, tp, gpu, extra, log):
         for k in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "RADIANCE_HOST_DEVICES", "RADIANCE_HOST_VRAM_MIB"):
             env.pop(k, None)
         env["RADIANCE_KERNELS"] = SERVING_KERNELS
-    cmd = [f"{SRC}/scripts/radiance-flags", f"{c.build}/bin/radiance", "--model", rad, "--kernels", "libr4d,libavx" if gpu else "libref",
+    cmd = [f"{SRC}/scripts/radiance-flags", f"{c.build}/bin/radiance", "--model", rad, "--kernels", "libr4d_hy4flash,libavx" if gpu else "libref",
            "--max-model-len", P["max_ctx"], "--max-num-batched-tokens", P["chunk"], "--max-num-seqs", 1, "--tp", tp, "--no-prefix-cache"]
     if not gpu:
         cmd.append("--debug-accept-reference-kernels")
@@ -793,7 +793,7 @@ def a8(c):
         say("A8", "OPEN", "w4nl64-gptq's served KL, and the same on the cards (gpu-mini) for the expert forms, the int8 trunk and the IQR trellis: "
                           "run with --gpu (A7 converts the gptq recipe against a mini4 calibration; real-weight KL is the friend's measurement)")
         return
-    a8_preset_runs(c, "gpu-mini", True, (1, 2), "gpu-mini cards (libr4d,libavx)")
+    a8_preset_runs(c, "gpu-mini", True, (1, 2), "gpu-mini cards (libr4d_hy4flash,libavx)")
 
 
 def a10(c):
@@ -842,14 +842,14 @@ def a11(c):
     say("A11", "FAIL" if miss else "PASS", "docs/OPS.md names the Hy4-flash ops" if not miss else f"OPS.md lacks {miss}")
     rc, nrun, nfail, nskip, out = ctest(c, "ops_doc", "a11-opsdoc")
     hip = "/opt/rocm-repeatable/lib/libamdhip64.so"
-    if nskip and os.path.exists(f"{c.home}/kernels/libr4d.so") and os.path.exists(hip):
-        # rad-schemas (no HIP in its link) cannot dlopen libr4d: libclang-cpp's symbol comes with the HIP runtime radiance itself links
+    if nskip and os.path.exists(f"{c.home}/kernels/libr4d_hy4flash.so") and os.path.exists(hip):
+        # rad-schemas (no HIP in its link) cannot dlopen libr4d_hy4flash: libclang-cpp's symbol comes with the HIP runtime radiance itself links
         # (WP1, WP6a). Preloading it is what notes/wp6a.md's manual run does.
         rc, nrun, nfail, nskip, out = ctest(c, "ops_doc", "a11-opsdoc", {"LD_PRELOAD": hip})
     if nrun and nfail == 0 and not nskip:
-        say("A11", "PASS", "ctest -R ops_doc green (libr4d included)" if os.path.exists(f"{c.home}/kernels/libr4d.so") else "ctest -R ops_doc green")
+        say("A11", "PASS", "ctest -R ops_doc green (libr4d_hy4flash included)" if os.path.exists(f"{c.home}/kernels/libr4d_hy4flash.so") else "ctest -R ops_doc green")
     elif nrun and nskip:
-        say("A11", "OPEN", "ops_doc skipped (libr4d does not dlopen in this build, WP1 note); notes/wp6a.md has the manual run "
+        say("A11", "OPEN", "ops_doc skipped (libr4d_hy4flash does not dlopen in this build, WP1 note); notes/wp6a.md has the manual run "
                            "tools/ops_doc_check.sh")
     else:
         say("A11", "FAIL", f"ops_doc: rc {rc} ({nrun} run, {nfail} failed)")
@@ -859,7 +859,7 @@ def a11(c):
             cc = Ctx()
             cc.build, cc.work, cc.home = b, c.work, f"{b}/radiance_home"
             nm = os.path.basename(b.rstrip("/"))
-            # libr4d needs the HIP runtime preloaded in tools without HIP in their link (oot_plugins, rad-schemas): an environment fact
+            # libr4d_hy4flash needs the HIP runtime preloaded in tools without HIP in their link (oot_plugins, rad-schemas): an environment fact
             pre = {"LD_PRELOAD": HIP_RT} if os.path.exists(HIP_RT) else {}
             rc, nrun, nfail, nskip, out = ctest(cc, ".", f"a11-suite-{nm}", pre, timeout=4 * 3600)
             failed = sorted(set(re.findall(r"^\s*\d+ - (\S+)", out.split("The following tests FAILED:")[-1], re.M))) if nfail else []

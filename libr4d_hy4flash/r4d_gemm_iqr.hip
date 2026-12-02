@@ -933,6 +933,7 @@ struct IqrPre {
             while (__hip_atomic_load(decoded, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < 8u)
                 __builtin_amdgcn_s_sleep(2);
         __syncthreads();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     }
 
     __device__ void end(uint32_t bn) const {
@@ -1002,12 +1003,16 @@ int operands_at(const RadArgs* a, Operands* g, int oa, int oas, int ob, int obs,
     if (g->b->rank != 2 || g->y->rank < 2 || g->a->rank < 2 || g->as->rank != 2)
         return R4D_NO(RAD_E_SHAPE);
     g->M = g->y->shape[0];
-    if (g->M < 1 || r4d_numel(g->y) % g->M) return R4D_NO(RAD_E_SHAPE);
-    g->N = r4d_numel(g->y) / g->M;
+    const long long y_nel = r4d_numel(g->y);
+    if (g->M < 1 || y_nel < 1 || y_nel % g->M) return R4D_NO(RAD_E_SHAPE);
+    g->N = y_nel / g->M;
     g->K = g->b->shape[1];
     if (g->b->shape[0] != g->N || g->N % 16 || g->K % kFK) return R4D_NO(RAD_E_SHAPE);
     g->nkb = g->K / kBlock;
-    if (g->a->shape[0] != g->M || r4d_numel(g->a) != g->M * g->K) return R4D_NO(RAD_E_SHAPE);
+    long long mk = 0;
+    const long long a_nel = r4d_numel(g->a);
+    if (g->a->shape[0] != g->M || a_nel < 1 || !r4d_mul_ok(g->M, g->K, &mk) || a_nel != mk)
+        return R4D_NO(RAD_E_SHAPE);
     if (g->as->shape[0] != g->M || g->as->shape[1] != g->nkb) return R4D_NO(RAD_E_SHAPE);
     g->a_ld = r4d_row_pitch(g->a);
     g->sa_ld = r4d_row_pitch(g->as);
@@ -1343,7 +1348,9 @@ extern "C" int R4D_IQR_CAT(r4d_iqr_m64_p, R4D_IQR_PART)(const RadArgs* a, RadStr
     if (rc != RAD_OK) return rc;
     if (g.M > 64) return R4D_NO(RAD_E_SHAPE);
     const uint32_t kw = kernel_word(g.word);
-    const int sn = (int)r4d_geti_or(a, "split_n", 0);
+    const long long sn_ll = r4d_geti_or(a, "split_n", 0);
+    if (!r4d_i32_ok(sn_ll)) return R4D_NO(RAD_E_SHAPE);
+    const int sn = (int)sn_ll;
 #define R4D_IQR_GO(...)                                                                          \
     if (in_part<R4D_IQR_T(__VA_ARGS__)>() && kw == R4D_IQR_T(__VA_ARGS__)::word())                \
         return m64_part<R4D_IQR_T(__VA_ARGS__)>(g, a->scratch, (long long)a->scratch_bytes, sn, s);
@@ -1379,15 +1386,19 @@ int gated_operands(const RadArgs* a, Operands* g, GatedOut* go) {
     const long long n = g->N / 2;
     if (g->M < 1 || g->M > 16 || g->N % 256 || g->K % kFK) return R4D_NO(RAD_E_SHAPE);
     g->nkb = g->K / kBlock;
-    if (r4d_numel(g->a) != g->M * g->K || g->as->shape[0] != g->M || g->as->shape[1] != g->nkb)
+    long long mk = 0, mn = 0, ms = 0;
+    if (!r4d_mul_ok(g->M, g->K, &mk) || r4d_numel(g->a) != mk || g->as->shape[0] != g->M ||
+        g->as->shape[1] != g->nkb)
         return R4D_NO(RAD_E_SHAPE);
-    if (r4d_numel(q) != g->M * n || r4d_numel(sc) != g->M * (n / kBlock) ||
-        (yb && r4d_numel(yb) != g->M * n))
+    if (!r4d_mul_ok(g->M, n, &mn) || !r4d_mul_ok(g->M, n / kBlock, &ms) ||
+        r4d_numel(q) != mn || r4d_numel(sc) != ms || (yb && r4d_numel(yb) != mn))
         return R4D_NO(RAD_E_SHAPE);
     g->a_ld = r4d_row_pitch(g->a);
     g->sa_ld = r4d_row_pitch(g->as);
     const long long q_ld = r4d_row_pitch(q), s_ld = r4d_row_pitch(sc), y_ld = yb ? r4d_row_pitch(yb) : 0;
     if (g->a_ld < 0 || g->sa_ld < 0 || q_ld < 0 || s_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
+    if (!r4d_u32_ok(n) || !r4d_u32_ok(q_ld) || !r4d_u32_ok(s_ld) || !r4d_u32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
     if (!r4d_aligned(g->a->data, 16) || !r4d_aligned(g->b->data, 256) || !r4d_aligned(q->data, 4) ||
         q_ld % 4)
         return R4D_NO(RAD_E_ALIGN);

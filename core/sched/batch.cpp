@@ -340,12 +340,14 @@ static inline T* on_rank(void* base_r, void* base_0, T* p0) {
 
 /* ------------------------------------------------------------------ init */
 int BatchBuilder::init(Program& prog, const Config& cfg, const ChunkGeometry& geo,
-                       const KVGeom& kvg, const std::vector<RankIO>& ranks) {
+                       const KVGeom& kvg, const std::vector<RankIO>& ranks,
+                       CvecCastState* cvec_cast) {
     prog_ = &prog;
     cfg_ = cfg;
     geo_ = geo;
     kvgeom_ = kvg;
     ranks_ = ranks;
+    cvec_cast_ = cvec_cast;
     if (ranks_.empty()) return RAD_E_INVAL;
     /* A null stream (the default stream) is legal; a null Program is not, since derived buffers
      * need its arena. */
@@ -630,6 +632,7 @@ int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int64_t n_out,
     in.n_tok = plan.n_tok;
     in.n_seq = (int64_t)plan.e.size();
     in.state_chunk = geo_.state_chunk;
+    in.cvec_cast = cvec_cast_;
 
     /* derived_ is sorted by (derivation, group), so an entry matching the previous one on both
      * reuses its result. Different groups never share. */
@@ -1056,7 +1059,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
             if (ls >= 0 && e.n_tokens > 0) lora_rows = true;
         }
         /* The same rows derive.cpp's projection_on_rows sets (RadBatch::control_vector). */
-        if (cvec_entry_has_active_rows(e, cvec_gate_from_env())) cvec_rows = 1;
+        if (cvec_entry_has_active_rows(e, cvec_gate_from_env(cvec_cast_))) cvec_rows = 1;
         /* Rotary position of each row at its own position (draft-head rows rotate at the index
          * they write, not the token they embed). Three planes of n_tok. */
         if (mm_on_) {
@@ -1284,34 +1287,74 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
      * The copy stays on the compute stream. A separate staging stream is slower at every
      * concurrency: the copy must wait on an event for the step that last read the slab, adding
      * cross-stream round-trips, while on the compute stream it issues in line. Do not move it. */
+    auto fail_after_upload = [&](size_t uploaded_ranks, bool mm_rank0_started, int ev_held,
+                                 size_t ev_recorded) -> const RadBatch* {
+        forget_tables();
+        if (mm_rank0_started) {
+            if (rad_event_record(mm_ev_, ranks_[0].stream) == RAD_OK) mm_ev_live_ = true;
+        }
+        if (uploaded_ranks > 0) {
+            int ev = ev_held;
+            if (ev < 0 && !ev_free_.empty() && ring_.live < kFlights) {
+                ev = ev_free_.back();
+                ev_free_.pop_back();
+            }
+            bool rec_ok = ev >= 0;
+            size_t n_rec = ev_recorded;
+            for (; rec_ok && n_rec < uploaded_ranks; ++n_rec)
+                if (rad_event_record(ev_[(size_t)ev][n_rec], ranks_[n_rec].stream) < 0) rec_ok = false;
+            if (rec_ok) {
+                ring_.fifo[(ring_.first + ring_.live) % kFlights] = Flight{ off, off + used, ev };
+                ++ring_.live;
+                ring_.head = off + used;
+            } else {
+                if (ev >= 0) {
+                    for (size_t j = 0; j < n_rec; ++j) (void)rad_event_sync(ev_[(size_t)ev][j]);
+                    ev_free_.push_back(ev);
+                }
+                ring_.head = off + used;
+            }
+        }
+        return nullptr;
+    };
+
+    size_t uploaded_ranks = 0;
     for (size_t r = 0; r < ranks_.size(); ++r) {
         const int st = rad_memcpy_ranges_async(s.dev[r], ring_.host + off, s.bt_base, rng, n_rng,
                                                ranks_[r].stream);
         if (st < 0) {
-            forget_tables();
             RAD_ERR("step batch: rank %zu's upload -> %s", r, rad_strerror(st));
-            return nullptr;
+            return fail_after_upload(uploaded_ranks, false, -1, 0);
         }
+        ++uploaded_ranks;
     }
 
     /* Derivations read the host staging: after the fills, before the event. */
     const int32_t* tail = nullptr;
-    RAD_TRY_NULL(run_derivations(plan, s, n_out, tail));
+    if (const int st = run_derivations(plan, s, n_out, tail); st < 0) {
+        RAD_ERR("step batch: derivations -> %s", rad_strerror(st));
+        return fail_after_upload(uploaded_ranks, false, -1, 0);
+    }
 
     /* ---------------------------------------------------------- encoder rows
      * Behind the slab on every rank's stream. Rank 0 gets the staged rows, the others zeros, so the
      * vocabulary reduction counts each row once. */
     if (n_mm > 0) {
         const int64_t bytes = n_mm * n_embd_ * (int64_t)sizeof(uint16_t);
+        bool mm_rank0_started = false;
         for (size_t r = 0; r < ranks_.size(); ++r) {
             const int st = r == 0 ? rad_memcpy_async(mm_dev_[r], mm_host_, bytes, ranks_[r].stream)
                                   : rad_memset_async(mm_dev_[r], 0, bytes, ranks_[r].stream);
             if (st < 0) {
                 RAD_ERR("step batch: rank %zu's encoder rows -> %s", r, rad_strerror(st));
-                return nullptr;
+                return fail_after_upload(uploaded_ranks, mm_rank0_started, -1, 0);
             }
+            if (r == 0) mm_rank0_started = true;
         }
-        if (rad_event_record(mm_ev_, ranks_[0].stream) < 0) return nullptr;
+        if (rad_event_record(mm_ev_, ranks_[0].stream) < 0) {
+            RAD_ERR("step batch: could not record encoder staging event");
+            return fail_after_upload(uploaded_ranks, mm_rank0_started, -1, 0);
+        }
         mm_ev_live_ = true;
     }
 
@@ -1415,8 +1458,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     for (size_t r = 0; r < ranks_.size(); ++r) {
         if (rad_event_record(ev_[(size_t)ev][r], ranks_[r].stream) < 0) {
             RAD_ERR("step batch: could not record rank %zu's staging event", r);
-            ev_free_.push_back(ev);
-            return nullptr;
+            return fail_after_upload(uploaded_ranks, false, ev, r);
         }
     }
     ring_.fifo[(ring_.first + ring_.live) % kFlights] = Flight{ off, off + used, ev };

@@ -2514,7 +2514,10 @@ extern "C" int r4d_rad_router_topk(const RadArgs* a, RadStream s) {
     const long long lg_ld = r4d_rows_pitch(lg, n_expert, &M);
     if (lg_ld < 0 || M <= 0) return R4D_NO(RAD_E_STRIDE);
     if (!r4d_contig(ids) || !r4d_contig(w)) return R4D_NO(RAD_E_STRIDE);
-    if (r4d_numel(ids) < M * top_k || r4d_numel(w) < M * top_k) return R4D_NO(RAD_E_SHAPE);
+    long long mk = 0;
+    if (!r4d_mul_ok(M, top_k, &mk) || r4d_numel(ids) < mk || r4d_numel(w) < mk ||
+        !r4d_u32_ok(M) || !r4d_u32_ok(lg_ld))
+        return R4D_NO(RAD_E_SHAPE);
 
     constexpr uint32_t NW = 4;
     const dim3 grid((unsigned)((M + NW - 1) / NW)), blk(NW * kWave);
@@ -2575,8 +2578,8 @@ extern "C" int r4d_rad_router_topk_scatter(const RadArgs* a, RadStream stream) {
     if (!r4d_contig(ids) || !r4d_contig(w) || !r4d_contig(sorted) || !r4d_contig(off) ||
         !r4d_contig(cnt)) return R4D_NO(RAD_E_STRIDE);
 
-    const long long T = M * top_k;
-    if (T > (long long)kScatterSmall) return R4D_NO(RAD_E_SHAPE);
+    long long T = 0;
+    if (!r4d_mul_ok(M, top_k, &T) || T > (long long)kScatterSmall) return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(ids) < T || r4d_numel(w) < T) return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(sorted) < T) return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(off) < n_local + 1 || r4d_numel(cnt) < n_local) return R4D_NO(RAD_E_SHAPE);
@@ -2740,12 +2743,20 @@ static int wtab_of(const RadTensor* t, uint32_t dtype, int bits, long long n_exp
     if (t->dtype != dtype) return R4D_NO(RAD_E_DTYPE);
     if (t->shape[0] < n_expert || t->shape[1] < rows || t->shape[2] < cols)
         return R4D_NO(RAD_E_SHAPE);
-    if (t->stride[2] != 1) return R4D_NO(RAD_E_STRIDE);
+    if (t->stride[2] != 1 || t->stride[1] < cols || t->stride[0] < 0)
+        return R4D_NO(RAD_E_STRIDE);
+    long long s0_bits = 0;
+    if (t->stride[0] > 0) {
+        long long min_s0 = 0;
+        if (!r4d_mul_ok(rows, t->stride[1], &min_s0) || t->stride[0] < min_s0 ||
+            !r4d_mul_ok(t->stride[0], (long long)bits, &s0_bits))
+            return R4D_NO(RAD_E_STRIDE);
+    }
     *tab     = (const void* const*)t->data;
     /* The element width is passed in: for a plugin-private dtype such as the 4-bit plane,
      * rad_dtype_bits() returns 0 and a stacked stride would collapse to the zero that marks a
      * pointer array. Bits are multiplied before the divide so a 4-bit plane keeps its half-byte. */
-    *stride0 = (size_t)((t->stride[0] * (int64_t)bits) / 8);
+    *stride0 = (size_t)(s0_bits / 8);
     *ld      = t->stride[1];
     return RAD_OK;
 }
@@ -3092,7 +3103,12 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
     long long Ms = 0;
     const long long as_ld = r4d_rows_pitch(As, K / a_group, &Ms);
     if (as_ld < 0 || Ms < M) return R4D_NO(RAD_E_STRIDE);
+    if (!r4d_contig(sorted) || !r4d_contig(off)) return R4D_NO(RAD_E_STRIDE);
     if (r4d_numel(sorted) < T || r4d_numel(off) < n_expert + 1) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_u32_ok(T) || !r4d_u32_ok(N) || !r4d_u32_ok(K) || !r4d_u32_ok(M) ||
+        !r4d_u32_ok(n_expert) || !r4d_u32_ok(top_k) || !r4d_u32_ok(a_ld) ||
+        !r4d_u32_ok(as_ld) || !r4d_u32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
 
     /* The activation's row count is checked, not inferred: a short operand means the caller passed
      * the gate_up projection's buffer to the down projection. */
@@ -3157,6 +3173,8 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
         }
         /* A stacked entry is one expert's plane, far below 4 GiB; a pointer table is 0. */
         if (w_s0 > 0xFFFFFFFFull || s_s0 > 0xFFFFFFFFull) return R4D_NO(RAD_E_STRIDE);
+        if (!r4d_u32_ok(n) || !r4d_u32_ok(k) || !r4d_u32_ok(w_ld) || !r4d_u32_ok(ws_ld))
+            return R4D_NO(RAD_E_SHAPE);
         c->w_s0 = (uint32_t)w_s0;
         c->s_s0 = (uint32_t)s_s0;
         c->n = (uint32_t)n;
@@ -3533,6 +3551,7 @@ extern "C" int r4d_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
     long long M = 0;
     const long long a_ld = r4d_rows_pitch(A, K, &M);
     if (a_ld < 0 || M <= 0 || a_ld % 8 || ((uintptr_t)A->data % 16)) return R4D_NO(RAD_E_STRIDE);
+    if (!r4d_contig(sorted) || !r4d_contig(off)) return R4D_NO(RAD_E_STRIDE);
     if (r4d_numel(sorted) < T || r4d_numel(off) < n_expert + 1) return R4D_NO(RAD_E_SHAPE);
 
     /* The activation's row count is checked, not inferred (see moe_gemm_launch). */
@@ -3547,6 +3566,9 @@ extern "C" int r4d_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
     int rc = wtab_of(W, RAD_BF16, 16, n_expert, N, K, &tab, &w_s0, &w_ld);
     if (rc != RAD_OK) return rc;
     if (w_ld % 8 || w_s0 % 16) return R4D_NO(RAD_E_STRIDE);
+    if (!r4d_u32_ok(T) || !r4d_u32_ok(N) || !r4d_u32_ok(K) || !r4d_u32_ok(n_expert) ||
+        !r4d_u32_ok(top_k) || !r4d_u32_ok(a_ld) || !r4d_u32_ok(w_ld) || !r4d_u32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
 
     const uint32_t ny = (uint32_t)(N / 64);
     const int form = g_moe_prefill_form;
@@ -3661,8 +3683,11 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given, bool quant
     long long Mw = 0;
     const long long ew_ld = r4d_rows_pitch(ew, top_k, &Mw);
     if (ew_ld < 0 || Mw < M) return R4D_NO(RAD_E_STRIDE);
-    const long long T = M * top_k;
-    if (Te < T || r4d_numel(sorted) < T) return R4D_NO(RAD_E_SHAPE);
+    long long T = 0;
+    if (!r4d_mul_ok(M, top_k, &T) || Te < T || r4d_numel(sorted) < T ||
+        !r4d_u32_ok(T) || !r4d_u32_ok(M) || !r4d_u32_ok(n) || !r4d_u32_ok(top_k) ||
+        !r4d_u32_ok(ye_ld) || !r4d_u32_ok(ew_ld) || !r4d_u32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
 
     /* SELF: small enough for the gather to build its own slot table, skipping the two prepass
      * kernels (see gather_kernel). Bounded on T because each of the M*gy blocks repeats the scan;
@@ -3708,11 +3733,13 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given, bool quant
         g8 = r4d_geti_or(a, "group", 0);
         if (g8 != 128 && g8 != 256) return R4D_NO(RAD_E_UNSUPPORTED);
         if (n % 256 != 0 || n % g8 != 0 || top_k != 16) return R4D_NO(RAD_E_UNSUPPORTED);
-        long long Mq = 0, Ms = 0;
+        long long Mq = 0, Ms = 0, mn = 0, ms = 0;
         q_ld = r4d_rows_pitch(q8, n, &Mq);
         s_ld = r4d_rows_pitch(s8, n / g8, &Ms);
         if (q_ld < 0 || s_ld < 0) return R4D_NO(RAD_E_STRIDE);
-        if (Mq < M || Ms < M || r4d_numel(q8) < M * n || r4d_numel(s8) < M * (n / g8))
+        if (Mq < M || Ms < M || !r4d_mul_ok(M, n, &mn) || !r4d_mul_ok(M, n / g8, &ms) ||
+            r4d_numel(q8) < mn || r4d_numel(s8) < ms || !r4d_u32_ok(q_ld) || !r4d_u32_ok(s_ld) ||
+            !r4d_u32_ok(g8))
             return R4D_NO(RAD_E_SHAPE);
         if (q_ld % 8 != 0 || ((uintptr_t)q8->data % 4) != 0 || ((uintptr_t)s8->data % 4) != 0)
             return R4D_NO(RAD_E_STRIDE);
@@ -3868,12 +3895,24 @@ extern "C" int r4d_rad_scale_rows(const RadArgs* a, RadStream s) {
         if (a_ld < 0 || Ma < M) return R4D_NO(RAD_E_STRIDE);
     }
     /* One scalar per row, as [M] or [M, 1]; the row stride is dim 0's in both. */
-    const long long s_ld = r4d_stride(sc, 0) > 0 ? r4d_stride(sc, 0) : 1;
+    long long s_ld = 1;
+    if (sc->rank == 1) {
+        if (!r4d_contig(sc)) return R4D_NO(RAD_E_STRIDE);
+    } else if (sc->rank == 2) {
+        if (sc->shape[0] < M || sc->shape[1] != 1) return R4D_NO(RAD_E_SHAPE);
+        if (sc->stride[1] != 1 || sc->stride[0] < 1) return R4D_NO(RAD_E_STRIDE);
+        s_ld = sc->stride[0];
+    } else {
+        return R4D_NO(RAD_E_SHAPE);
+    }
+    if (!r4d_u32_ok(M) || !r4d_u32_ok(n) || !r4d_u32_ok(x_ld) || !r4d_u32_ok(s_ld) ||
+        !r4d_u32_ok(a_ld) || !r4d_u32_ok(y_ld))
+        return R4D_NO(RAD_E_SHAPE);
 
     hipLaunchKernelGGL((scale_rows_kernel<256>), dim3((unsigned)M), dim3(256), 0, (hipStream_t)s,
                        (const uint16_t*)x->data, (const uint16_t*)sc->data,
                        ad ? (const uint16_t*)ad->data : nullptr, (uint16_t*)y->data,
-                       (uint32_t)M, (uint32_t)n, (uint32_t)x_ld, (uint32_t)(s_ld ? s_ld : 1),
+                       (uint32_t)M, (uint32_t)n, (uint32_t)x_ld, (uint32_t)s_ld,
                        (uint32_t)a_ld, (uint32_t)y_ld, sig);
     R4D_MOE_CHK();
     return RAD_OK;
@@ -4174,12 +4213,14 @@ extern "C" int r4d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream stre
     if (M > kRgMaxM) return R4D_NO(RAD_E_SHAPE);
     if (!r4d_aligned(x->data, 16) || !r4d_aligned(wr->data, 16) ||
         (wg && !r4d_aligned(wg->data, 16))) return R4D_NO(RAD_E_ALIGN);
-    if (r4d_numel(wr) < n_expert * K || (wg && r4d_numel(wg) < K)) return R4D_NO(RAD_E_SHAPE);
-    if (!r4d_contig(lg) || r4d_numel(lg) < M * n_expert) return R4D_NO(RAD_E_STRIDE);
+    long long nek = 0, mne = 0, T = 0;
+    if (!r4d_mul_ok(n_expert, K, &nek) || r4d_numel(wr) < nek || (wg && r4d_numel(wg) < K))
+        return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_contig(lg) || !r4d_mul_ok(M, n_expert, &mne) || r4d_numel(lg) < mne)
+        return R4D_NO(RAD_E_STRIDE);
     if (gate && (!r4d_contig(gate) || r4d_numel(gate) < M)) return R4D_NO(RAD_E_STRIDE);
 
-    const long long T = M * top_k;
-    if (T > (long long)kScatterSmall) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_mul_ok(M, top_k, &T) || T > (long long)kScatterSmall) return R4D_NO(RAD_E_SHAPE);
     if (!r4d_contig(ids) || !r4d_contig(w) || !r4d_contig(sorted) || !r4d_contig(off) ||
         !r4d_contig(cnt)) return R4D_NO(RAD_E_STRIDE);
     if (r4d_numel(ids) < T || r4d_numel(w) < T) return R4D_NO(RAD_E_SHAPE);

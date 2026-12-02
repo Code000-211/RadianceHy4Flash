@@ -701,7 +701,7 @@ static const RadParamSpec pMlaProjectKv[] = {
     P_STR("mode"), P_STR("dtype"), P_STRO("kv_rot"),
 };
 static const RadOperandSpec oMlaProjectKv[] = {
-    {"x", RAD_OPD_IN, 0}, {"w", RAD_OPD_WEIGHT, 0}, {"y", RAD_OPD_OUT, 0},
+    {"a", RAD_OPD_IN, 0}, {"b", RAD_OPD_WEIGHT, 0}, {"y", RAD_OPD_OUT, 0},
 };
 /* mla_expand_gate: mla_project_kv's expand with gate_mul folded into its store (libr4d only). */
 static const RadParamSpec pMlaExpandGate[] = {
@@ -6668,10 +6668,10 @@ static const RadTunable tArLane[] = {
 };
 
 /* --------------------------------------------------------------------------------- row top-k
- * NCH is a request (libr4d rounds the chunk width up to a multiple of eight columns), so the
- * scratch hook asks r4d_rowtopk_bf16_chunks(). PT1 is the stage-1 partial depth in waves; the
- * entry point compiles 2, 4, 8 and 16. `rc`, the candidates a chunk keeps, is bounded by pt1*32
- * and derived. */
+ * `c->nch` is a requested chunk width in columns (`tTopk`); r4d_rowtopk_bf16.hip converts it to
+ * a chunk count (and rounds the chunk width up to a multiple of eight columns), so the scratch hook
+ * asks r4d_rowtopk_bf16_chunks(). PT1 is the stage-1 partial depth in waves; the entry point
+ * compiles 2, 4, 8 and 16. `rc`, the candidates a chunk keeps, is bounded by pt1*32 and derived. */
 static const int64_t kTopkNch[] = { 0, 1024, 2048, 4096 };
 static const int64_t kTopkPt1[] = { 2, 4, 8, 16 };
 static const RadTunable tTopk[] = {
@@ -8837,7 +8837,32 @@ static const RadKernelInfo kKernels[] = {
   r4d_rad_layout_moe_i8_mod4, nullptr,
   r4d_shape_moe_gemm_i8_mod4 },
 
+{ "moe_gemm_iqr", "moe_gemm_q", "moe",
+  "moe_gemm_q over experts stored as IQR weights, each at its codes' width in VRAM: a block serves "
+  "one run of up to sixteen sorted rows against a group of the expert's 16-row tiles, a wave "
+  "decoding each 128-K unit of its tile into int8 fragments through its own LDS just before the "
+  "unit's WMMA steps against the run's activation rows; the (tile, run) grid inside the decode "
+  "band, the run map in the op's scratch above it",
+  "N a multiple of 16 a part and of the trellis's run, K a multiple of 128, group 128, at most "
+  "512 experts; a computed trellis (tcq_code=mad) of two to six bits under one f32 scale a row",
+  "i8 activation with an f32 scale per (row, 128 or 256 of K), each expert an IQR weight (codes, "
+  "the code's constants) and its scales (f32 a row, f32 a 128-K block), /fwht128 against "
+  "had_quant_act_i8g's activation; bf16 out, the product within f32 rounding",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cMoeGemmIqr), ROW(tMoeIqrMap), nullptr,
+  nullptr, nullptr, r4d_rad_moe_gemm_iqr, r4d_rad_moe_gemm_iqr_scratch,
+  r4d_rad_layout_moe_iqr, r4d_rad_relayout_moe_iqr, nullptr, r4d_rad_unrelayout_moe_iqr },
 
+{ "moe_gemm_iqr_mod4", "moe_gemm_q_mod4", "moe",
+  "moe_gemm_iqr over four classes of experts by number mod 4: the same kernel, each run reading "
+  "its class's table",
+  "as moe_gemm_iqr, every class",
+  "as moe_gemm_iqr",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cMoeGemmIqr), ROW(tMoeIqrMap), nullptr,
+  nullptr, nullptr, r4d_rad_moe_gemm_iqr_mod4, r4d_rad_moe_gemm_iqr_scratch,
+  r4d_rad_layout_moe_iqr_mod4, r4d_rad_relayout_moe_iqr_mod4, nullptr,
+  r4d_rad_unrelayout_moe_iqr_mod4 },
 
 { "moe_gemm_w4a8i8", "moe_gemm_q", "moe",
   "moe_gemm_w4a8 against an INT8 activation: the same stored planes, the nibbles expanded to int8 "
@@ -9702,12 +9727,65 @@ static const RadKernelInfo kKernels[] = {
  * so rad-kbench draws the same operands for this row as for the oracle (`slot` in [0, S], S a base
  * row). Not concurrent (rad_kernel_concurrent below). Below the tiled rows, which serve every dtype
  * but f16/f32 activations (R4D_PRIO_LORA_TILED). */
+{ "lora_shrink_scalar", "lora_shrink", "gemm",
+  "t = x A[slot]^T per row, base rows untouched: one block a row, one wave a column, the k of a "
+  "lane in order and a fixed xor butterfly across the wave",
+  "any M and K, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of a, a_scale and t "
+  "honoured",
+  "bf16 / f16 / f32 a, or fp8_e4m3 / fp8_e5m2 / i8 a with its f32 scale stream; bf16 lora_a; "
+  "i32 slot; f32 t",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_LORA_SCALAR,
+  ROW(cLoraShrink), NOTUNE,
+  nullptr, nullptr, r4d_rad_lora_shrink },
+{ "lora_expand_scalar", "lora_expand", "gemm",
+  "y += scale * (t B[slot]^T) per row, base rows neither read nor written: one thread an "
+  "output, j in order",
+  "any M and N, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of t and y honoured",
+  "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_LORA_SCALAR,
+  ROW(cLoraExpand), NOTUNE,
+  nullptr, nullptr, r4d_rad_lora_expand },
 /* Runtime LoRA, the tiled rows. The grid is row tiles, a tile of base rows leaves on one ballot,
  * and a mixed tile runs one pass per distinct slot; shrink's summation order is fixed by K and R
  * (sh_plan), and expand computes the scalar row's bytes. The shrink split keeps its partials in the
  * op's scratch (the hook sizes it for the band) and its arrival counters in a block keyed on `t`. */
+{ "lora_shrink_wmma", "lora_shrink", "gemm",
+  "t = x A[slot]^T per row, base rows untouched: WMMA bf16 over 16-row x 16-j tiles, K in 32-wide "
+  "steps over 4 waves and a K split fixed by K and R, one pass a distinct slot of a tile",
+  "any M and K, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of a and t honoured, "
+  "16-byte loads where the rows are aligned",
+  "bf16 a; bf16 lora_a; i32 slot; f32 t",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_LORA_TILED,
+  ROW(cLoraShrinkWmma), NOTUNE,
+  nullptr, nullptr, r4d_rad_lora_shrink_wmma, r4d_rad_lora_shrink_wmma_scratch },
+{ "lora_shrink_wmma_q", "lora_shrink", "gemm",
+  "lora_shrink_wmma over fp8 / i8 codes: each code is exact in bf16, and each 32-wide step's "
+  "partial is scaled by its group's f32 scale",
+  "any M and K, a scale group that is a multiple of 32 (or one group across K), 1 <= R <= 65536, "
+  "1 <= S <= 2^20; strides of a, a_scale and t honoured",
+  "fp8_e4m3 / fp8_e5m2 / i8 a with its f32 scale stream; bf16 lora_a; i32 slot; f32 t",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_LORA_TILED,
+  ROW(cLoraShrinkWmmaQ), NOTUNE,
+  nullptr, nullptr, r4d_rad_lora_shrink_wmma, r4d_rad_lora_shrink_wmma_scratch },
+{ "lora_expand_tiled", "lora_expand", "gemm",
+  "y += scale * (t B[slot]^T) per row, base rows neither read nor written: 32-row x 128-column "
+  "tiles, B[slot]'s slab staged in LDS once a tile, the scalar row's j-ascending order an output",
+  "any M and N, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of t and y honoured",
+  "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_LORA_TILED,
+  ROW(cLoraExpand), NOTUNE,
+  nullptr, nullptr, r4d_rad_lora_expand_tiled },
 /* The generators' expand (lora_expand_mm): the same delta on the WMMA, for passes of many rows of
  * one adapter, where the exact row's scalar sum is most of the adapter's cost. */
+{ "lora_expand_mm_wmma", "lora_expand_mm", "gemm",
+  "y += scale * (bf16(t) B[slot]^T) per row, base rows neither read nor written: WMMA bf16 over "
+  "64-row x 64-column tiles, four waves of 2 x 2 16 x 16 tiles, one pass a distinct slot of a tile",
+  "any M and N, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of t and y honoured, "
+  "16-byte pool loads where B's rows are aligned",
+  "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_LORA_TILED,
+  ROW(cLoraExpand), NOTUNE,
+  nullptr, nullptr, r4d_rad_lora_expand_mm },
 
 
 

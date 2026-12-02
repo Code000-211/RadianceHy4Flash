@@ -30,7 +30,7 @@ measurements in [`docs/TP4.md`](docs/TP4.md).
 server:
   host: 127.0.0.1
   port: 8033
-  kernels: libr4d,libavx,spechub      # spechub carries the DFly2 coupling / traversal ops
+  kernels: libr4d_hy4flash,libavx,spechub      # spechub carries the DFly2 coupling / traversal ops
 memory:
   gpu-headroom-mib: 128
 models:
@@ -157,7 +157,7 @@ the experts on the cards than the TP2 recipe can.
 server:
   host: 127.0.0.1
   port: 8034
-  kernels: libr4d,libavx,spechub      # spechub carries the DFly2 coupling / traversal ops
+  kernels: libr4d_hy4flash,libavx,spechub      # spechub carries the DFly2 coupling / traversal ops
 memory:
   gpu-headroom-mib: 128
 models:

@@ -43,7 +43,10 @@ struct Rows { const RadSampleParams* p; int64_t n; };
 static inline int rows_of_params(const RadTensor* t, int64_t M, Rows* out) {
     if (!t || !t->data) return RAD_E_INVAL;
     if (t->dtype != RAD_U32 && t->dtype != RAD_I32 && t->dtype != RAD_F32) return RAD_E_DTYPE;
-    if (numel(t) * 4 < M * (int64_t)sizeof(RadSampleParams)) return RAD_E_SHAPE;
+    int64_t nel = 0, bytes = 0, need = 0;
+    if (!numel_ok(t, &nel) || !mul2_ok(nel, 4, &bytes) ||
+        !mul2_ok(M, (int64_t)sizeof(RadSampleParams), &need) || bytes < need)
+        return RAD_E_SHAPE;
     out->p = (const RadSampleParams*)t->data;
     out->n = M;
     return RAD_OK;
@@ -89,12 +92,14 @@ AVX_KERNEL(sample_penalties) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const RadTensor *lg = &a->t[0], *pr = &a->t[1], *hist = &a->t[2];
     const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
+    int64_t lg_nel = 0, h_nel = 0;
+    if (n_vocab <= 0 || !numel_ok(lg, &lg_nel)) return RAD_E_SHAPE;
+    const int64_t M = lg_nel / n_vocab;
     if (M <= 0) return RAD_E_SHAPE;
     Rows R;
     AVX_TRY(rows_of_params(pr, M, &R));
-    const int64_t hmax = numel(hist) / M;
+    if (!numel_ok(hist, &h_nel)) return RAD_E_SHAPE;
+    const int64_t hmax = h_nel / M;
     if (hmax <= 0) return RAD_E_SHAPE;
     const int64_t voff = p_int(a, "vocab_off", 0);
 
@@ -163,14 +168,18 @@ AVX_KERNEL(sample_dry) {
     const RadTensor *lg = &a->t[0], *pr = &a->t[1], *hist = &a->t[2];
     const RadTensor* brk = rad_arg_in(a, 3);
     const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
+    int64_t lg_nel = 0, h_nel = 0;
+    if (n_vocab <= 0 || !numel_ok(lg, &lg_nel)) return RAD_E_SHAPE;
+    const int64_t M = lg_nel / n_vocab;
     if (M <= 0) return RAD_E_SHAPE;
     Rows R;
     AVX_TRY(rows_of_params(pr, M, &R));
-    const int64_t hmax = numel(hist) / M;
+    if (!numel_ok(hist, &h_nel)) return RAD_E_SHAPE;
+    const int64_t hmax = h_nel / M;
     if (hmax <= 0) return RAD_E_SHAPE;
-    if (brk && numel(brk) < M * hmax) return RAD_E_SHAPE;
+    int64_t b_nel = 0, mh = 0;
+    if (brk && (!mul2_ok(M, hmax, &mh) || !numel_ok(brk, &b_nel) || b_nel < mh))
+        return RAD_E_SHAPE;
     const int64_t voff = p_int(a, "vocab_off", 0);
 
     AVX_PARALLEL_FOR_IF(M >= 2)
@@ -249,18 +258,22 @@ AVX_KERNEL(sample_ngram_ban) {
     const RadTensor *lg = &a->t[0], *pr = &a->t[1], *hist = &a->t[2], *ng = &a->t[3];
     const RadTensor* wl = rad_arg_in(a, 4);
     const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
+    int64_t lg_nel = 0, h_nel = 0;
+    if (n_vocab <= 0 || !numel_ok(lg, &lg_nel)) return RAD_E_SHAPE;
+    const int64_t M = lg_nel / n_vocab;
     if (M <= 0) return RAD_E_SHAPE;
     Rows R;
     AVX_TRY(rows_of_params(pr, M, &R));
-    const int64_t hmax = numel(hist) / M;
+    if (!numel_ok(hist, &h_nel)) return RAD_E_SHAPE;
+    const int64_t hmax = h_nel / M;
     if (hmax <= 0) return RAD_E_SHAPE;
-    if (numel(ng) < 2 * M) return RAD_E_SHAPE;
+    int64_t ng_nel = 0, wl_nel = 0, m2 = 0, mww = 0;
+    if (!mul2_ok(2, M, &m2) || !numel_ok(ng, &ng_nel) || ng_nel < m2) return RAD_E_SHAPE;
     const int64_t voff = p_int(a, "vocab_off", 0);
-    const int64_t wwords = (n_vocab + 31) / 32;
+    const int64_t wwords = (n_vocab - 1) / 32 + 1;
     if (wl && wl->dtype != RAD_I32 && wl->dtype != RAD_U32) return RAD_E_DTYPE;
-    if (wl && numel(wl) < M * wwords) return RAD_E_SHAPE;
+    if (wl && (!mul2_ok(M, wwords, &mww) || !numel_ok(wl, &wl_nel) || wl_nel < mww))
+        return RAD_E_SHAPE;
 
     AVX_PARALLEL_FOR_IF(M >= 2)
     for (int64_t m = 0; m < M; ++m) {
@@ -315,13 +328,14 @@ AVX_KERNEL(sample_temp) {
     if (!rad_args_have(a, 2)) return RAD_E_INVAL;
     const RadTensor *lg = &a->t[0], *pr = &a->t[1];
     const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
+    int64_t lg_nel = 0, mn = 0;
+    if (n_vocab <= 0 || !numel_ok(lg, &lg_nel)) return RAD_E_SHAPE;
+    const int64_t M = lg_nel / n_vocab;
     if (M <= 0) return RAD_E_SHAPE;
     Rows R;
     AVX_TRY(rows_of_params(pr, M, &R));
 
-    AVX_PARALLEL_FOR_IF(M * n_vocab >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(!mul2_ok(M, n_vocab, &mn) || mn >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
         const float t = R.p[m].temp;
         if (!(t > 0.0f) || t == 1.0f) continue;
@@ -348,23 +362,28 @@ AVX_KERNEL(sample_topk) {
     if (!rad_args_have(a, 4)) return RAD_E_INVAL;
     const RadTensor *lg = &a->t[0], *pr = &a->t[1], *ci = &a->t[2], *cv = &a->t[3];
     const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
+    int64_t lg_nel = 0, ci_nel = 0, cv_nel = 0, pp_nel = 0, mnc = 0, m2nc = 0, mn = 0;
+    if (n_vocab <= 0 || !numel_ok(lg, &lg_nel)) return RAD_E_SHAPE;
+    const int64_t M = lg_nel / n_vocab;
     if (M <= 0) return RAD_E_SHAPE;
     Rows R;
     AVX_TRY(rows_of_params(pr, M, &R));
+    if (!numel_ok(ci, &ci_nel)) return RAD_E_SHAPE;
     /* The candidate width is the buffer's (the deployment bound), not the request's top_k. */
-    const int64_t n_cand = ci->rank >= 2 ? ci->shape[ci->rank - 1] : numel(ci) / M;
-    if (n_cand <= 0 || numel(cv) < M * n_cand) return RAD_E_SHAPE;
+    const int64_t n_cand = ci->rank >= 2 ? ci->shape[ci->rank - 1] : ci_nel / M;
+    if (n_cand <= 0 || !mul2_ok(M, n_cand, &mnc) || ci_nel < mnc ||
+        !numel_ok(cv, &cv_nel) || cv_nel < mnc)
+        return RAD_E_SHAPE;
 
     /* Optional vocab-parallel pair plane. cand_idx stays local (it indexes this rank's logits);
      * `pairs` holds the same candidates as (u32 global id = local + vocab_off, f32 logit bits),
      * which the all-gather moves and sample_merge_topk reads. */
     const RadTensor* pp = a->n_t > 4 && a->t[4].data ? &a->t[4] : nullptr;
     const int64_t voff = p_int(a, "vocab_off", 0);
-    if (pp && numel(pp) < M * 2 * n_cand) return RAD_E_SHAPE;
+    if (pp && (!mul2_ok(mnc, 2, &m2nc) || !numel_ok(pp, &pp_nel) || pp_nel < m2nc))
+        return RAD_E_SHAPE;
 
-    AVX_PARALLEL_FOR_IF(M * n_vocab >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(!mul2_ok(M, n_vocab, &mn) || mn >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
         /* The row's top_k, clamped to the buffer; <= 0 means the full width. A greedy row takes
          * none and its logits are not read. */
@@ -411,9 +430,11 @@ static int narrow(const RadArgs* a, Narrow which) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const RadTensor *ci = &a->t[0], *cv = &a->t[1], *pr = &a->t[2];
     const int64_t n_cand = p_int(a, "n_cand", ci->rank >= 2 ? ci->shape[ci->rank - 1] : 0);
-    if (n_cand <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(ci) / n_cand;
-    if (M <= 0 || numel(cv) < M * n_cand) return RAD_E_SHAPE;
+    int64_t ci_nel = 0, cv_nel = 0, mnc = 0;
+    if (n_cand <= 0 || !numel_ok(ci, &ci_nel)) return RAD_E_SHAPE;
+    const int64_t M = ci_nel / n_cand;
+    if (M <= 0 || !mul2_ok(M, n_cand, &mnc) || !numel_ok(cv, &cv_nel) || cv_nel < mnc)
+        return RAD_E_SHAPE;
     Rows R;
     AVX_TRY(rows_of_params(pr, M, &R));
 
@@ -551,16 +572,18 @@ AVX_KERNEL(sample_mask) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const RadTensor *lg = &a->t[0], *pr = &a->t[1], *bm = &a->t[2];
     const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
+    int64_t lg_nel = 0, bm_nel = 0, mn = 0;
+    if (n_vocab <= 0 || !numel_ok(lg, &lg_nel)) return RAD_E_SHAPE;
+    const int64_t M = lg_nel / n_vocab;
     if (M <= 0) return RAD_E_SHAPE;
     Rows R;
     AVX_TRY(rows_of_params(pr, M, &R));
-    const int64_t words = (n_vocab + 31) / 32;
-    const int64_t mask_rows = numel(bm) / (words > 0 ? words : 1);
+    const int64_t words = (n_vocab - 1) / 32 + 1;
+    if (!numel_ok(bm, &bm_nel)) return RAD_E_SHAPE;
+    const int64_t mask_rows = bm_nel / words;
     if (mask_rows <= 0) return RAD_E_SHAPE;
 
-    AVX_PARALLEL_FOR_IF(M * n_vocab >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(!mul2_ok(M, n_vocab, &mn) || mn >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
         const RadSampleParams& sp = R.p[m];
         if (!(sp.flags & RAD_SP_MASK)) continue;
@@ -606,9 +629,12 @@ AVX_KERNEL(sample_pick) {
     if (!rad_args_have(a, 4)) return RAD_E_INVAL;
     const RadTensor *ci = &a->t[0], *cv = &a->t[1], *pr = &a->t[2], *tok = &a->t[3];
     const int64_t n_cand = p_int(a, "n_cand", ci->rank >= 2 ? ci->shape[ci->rank - 1] : 0);
-    if (n_cand <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(ci) / n_cand;
-    if (M <= 0 || numel(cv) < M * n_cand || numel(tok) < M) return RAD_E_SHAPE;
+    int64_t ci_nel = 0, cv_nel = 0, tok_nel = 0, mnc = 0;
+    if (n_cand <= 0 || !numel_ok(ci, &ci_nel)) return RAD_E_SHAPE;
+    const int64_t M = ci_nel / n_cand;
+    if (M <= 0 || !mul2_ok(M, n_cand, &mnc) || !numel_ok(cv, &cv_nel) || cv_nel < mnc ||
+        !numel_ok(tok, &tok_nel) || tok_nel < M)
+        return RAD_E_SHAPE;
     Rows R;
     AVX_TRY(rows_of_params(pr, M, &R));
 
@@ -657,11 +683,12 @@ AVX_KERNEL(sample_argmax) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const RadTensor *lg = &a->t[0], *tok = &a->t[2];
     const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
-    if (M <= 0 || numel(tok) < M) return RAD_E_SHAPE;
+    int64_t lg_nel = 0, tok_nel = 0, mn = 0;
+    if (n_vocab <= 0 || !numel_ok(lg, &lg_nel)) return RAD_E_SHAPE;
+    const int64_t M = lg_nel / n_vocab;
+    if (M <= 0 || !numel_ok(tok, &tok_nel) || tok_nel < M) return RAD_E_SHAPE;
 
-    AVX_PARALLEL_FOR_IF(M * n_vocab >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(!mul2_ok(M, n_vocab, &mn) || mn >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
         float* buf = scratch_f32((size_t)n_vocab);
         const float* v = in_row(lg, rowoff(lg, m, n_vocab), n_vocab, buf);
@@ -692,14 +719,17 @@ AVX_KERNEL(sample_logprobs) {
     const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
     const int64_t k = p_int(a, "k", 0);
     const int64_t voff = p_int(a, "vocab_off", 0);
-    if (n_vocab <= 0 || k <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
-    const int64_t w = 2 + 2 * k;
-    if (M <= 0 || numel(st) < M * w) return RAD_E_SHAPE;
+    int64_t lg_nel = 0, st_nel = 0, k2 = 0, w = 0, mw = 0, mn = 0;
+    if (n_vocab <= 0 || k <= 0 || !mul2_ok(2, k, &k2) || !add2_ok(2, k2, &w) ||
+        !numel_ok(lg, &lg_nel))
+        return RAD_E_SHAPE;
+    const int64_t M = lg_nel / n_vocab;
+    if (M <= 0 || !mul2_ok(M, w, &mw) || !numel_ok(st, &st_nel) || st_nel < mw)
+        return RAD_E_SHAPE;
     Rows R;
     if (pr->data) AVX_TRY(rows_of_params(pr, M, &R));
 
-    AVX_PARALLEL_FOR_IF(M * n_vocab >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(!mul2_ok(M, n_vocab, &mn) || mn >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
         if (pr->data && !(R.p[m].flags & RAD_SP_LOGPROBS)) continue;
         float* buf = scratch_f32((size_t)n_vocab + 2 * (size_t)k);
@@ -781,13 +811,17 @@ AVX_KERNEL(sample_merge_topk) {
     if (!rad_args_have(a, 4)) return RAD_E_INVAL;
     const RadTensor *gt = &a->t[0], *pr = &a->t[1], *ci = &a->t[2], *cv = &a->t[3];
     const int64_t n_cand = p_int(a, "n_cand", ci->rank >= 2 ? ci->shape[ci->rank - 1] : 0);
-    if (n_cand <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(ci) / n_cand;
-    if (M <= 0 || numel(cv) < M * n_cand) return RAD_E_SHAPE;
+    int64_t ci_nel = 0, cv_nel = 0, mnc = 0;
+    if (n_cand <= 0 || !numel_ok(ci, &ci_nel)) return RAD_E_SHAPE;
+    const int64_t M = ci_nel / n_cand;
+    if (M <= 0 || !mul2_ok(M, n_cand, &mnc) || !numel_ok(cv, &cv_nel) || cv_nel < mnc)
+        return RAD_E_SHAPE;
     Rows R;
     AVX_TRY(rows_of_params(pr, M, &R));
     if (gt->dtype != RAD_U32 && gt->dtype != RAD_I32) return RAD_E_DTYPE;
-    const int64_t per_row = numel(gt) / M;
+    int64_t gt_nel = 0;
+    if (!numel_ok(gt, &gt_nel)) return RAD_E_SHAPE;
+    const int64_t per_row = gt_nel / M;
     const int64_t n_in = per_row / 2;
     if (n_in <= 0) return RAD_E_SHAPE;
     auto bits_to_f32 = [](int64_t w) {
@@ -878,22 +912,33 @@ AVX_KERNEL(dflash_select) {
 
     const int64_t steps = p_int(a, "steps", 0);
     const int64_t K     = p_int(a, "top_k", 0);
-    /* Rows come from `cand` ([M * steps, K]); the `M` parameter is the band (avx_common.h:
-     * band_rows). */
-    const int64_t M     = steps > 0 && K > 0
-                        ? band_rows(numel(cand) / (steps * K), p_int(a, "M", 0)) : 0;
     const int64_t R     = p_int(a, "rank", pred->rank >= 2 ? pred->shape[pred->rank - 1] : 0);
     const int64_t nv    = p_int(a, "n_vocab", pred->rank >= 2 ? pred->shape[pred->rank - 2] : 0);
     const int64_t astr  = p_int(a, "anchor_stride", 1);
-    if (M <= 0 || steps <= 0 || K <= 0 || R <= 0 || nv <= 0 || astr <= 0) return RAD_E_SHAPE;
-    if (numel(un) < M * steps * K) return RAD_E_SHAPE;
-    if (numel(anc) < (M - 1) * astr + 1 || numel(out) < M * steps) return RAD_E_SHAPE;
-    if (numel(pred) < nv * R || numel(succ) < nv * R) return RAD_E_SHAPE;
-    if (hp && numel(hp) < M * steps * R) return RAD_E_SHAPE;
+    int64_t sk = 0, cand_nel = 0, ms = 0, msk = 0, nvr = 0, ma = 0, anc_need = 0, msr = 0;
+    if (steps <= 0 || K <= 0 || R <= 0 || nv <= 0 || astr <= 0 ||
+        !mul2_ok(steps, K, &sk) || !numel_ok(cand, &cand_nel))
+        return RAD_E_SHAPE;
+    /* Rows come from `cand` ([M * steps, K]); the `M` parameter is the band (avx_common.h:
+     * band_rows). */
+    const int64_t M     = band_rows(cand_nel / sk, p_int(a, "M", 0));
+    if (M <= 0 || !mul2_ok(M, steps, &ms) || !mul2_ok(M, sk, &msk) || !mul2_ok(nv, R, &nvr) ||
+        (M > 1 && !mul2_ok(M - 1, astr, &ma)) || !add2_ok(ma, 1, &anc_need))
+        return RAD_E_SHAPE;
+    int64_t un_nel = 0, anc_nel = 0, out_nel = 0, pred_nel = 0, succ_nel = 0, hp_nel = 0;
+    if (!numel_ok(un, &un_nel) || un_nel < msk ||
+        !numel_ok(anc, &anc_nel) || anc_nel < anc_need ||
+        !numel_ok(out, &out_nel) || out_nel < ms ||
+        !numel_ok(pred, &pred_nel) || pred_nel < nvr ||
+        !numel_ok(succ, &succ_nel) || succ_nel < nvr)
+        return RAD_E_SHAPE;
+    if (hp && (!mul2_ok(ms, R, &msr) || !numel_ok(hp, &hp_nel) || hp_nel < msr))
+        return RAD_E_SHAPE;
 
     const int64_t cs = laststride(cand), us = laststride(un), os = laststride(out);
 
-    AVX_PARALLEL_FOR_IF(M * steps * K * R >= AVX_PAR_MIN)
+    int64_t pw = 0;
+    AVX_PARALLEL_FOR_IF(!mul2_ok(msk, R, &pw) || pw >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
         float* ax = scratch_f32((size_t)R);
         float* rv = scratch_f32_b((size_t)R);
@@ -948,18 +993,30 @@ static int markov_greedy(const RadArgs* a, uint32_t logits_dtype) {
     const int64_t R     = p_int(a, "rank", 0);
     const int64_t V     = p_int(a, "n_vocab", 0);
     const int64_t astr  = p_int(a, "anchor_stride", 1);
-    const int64_t M     = steps > 0 && V > 0
-                        ? band_rows(numel(logits) / (steps * V), p_int(a, "M", 0)) : 0;
-    if (M <= 0 || steps <= 0 || R <= 0 || V <= 0 || astr <= 0) return RAD_E_SHAPE;
-    if (numel(logits) < M * steps * V || numel(anc) < (M - 1) * astr + 1 ||
-        numel(pred) < V * R || numel(succ) < V * R || numel(out) < M * steps)
+    int64_t sv = 0, lg_nel = 0, ms = 0, msv = 0, vr = 0, ma = 0, anc_need = 0, mnt = 0;
+    if (steps <= 0 || R <= 0 || V <= 0 || astr <= 0 ||
+        !mul2_ok(steps, V, &sv) || !numel_ok(logits, &lg_nel))
         return RAD_E_SHAPE;
-    const int64_t n_tiles = (V + 63) / 64;
-    if (numel(tsc) < M * n_tiles || numel(ttok) < M * n_tiles) return RAD_E_SHAPE;
+    const int64_t M     = band_rows(lg_nel / sv, p_int(a, "M", 0));
+    const int64_t n_tiles = (V - 1) / 64 + 1;
+    if (M <= 0 || !mul2_ok(M, steps, &ms) || !mul2_ok(M, sv, &msv) || !mul2_ok(V, R, &vr) ||
+        (M > 1 && !mul2_ok(M - 1, astr, &ma)) || !add2_ok(ma, 1, &anc_need) ||
+        !mul2_ok(M, n_tiles, &mnt))
+        return RAD_E_SHAPE;
+    int64_t anc_nel = 0, pred_nel = 0, succ_nel = 0, out_nel = 0, tsc_nel = 0, ttok_nel = 0;
+    if (lg_nel < msv ||
+        !numel_ok(anc, &anc_nel) || anc_nel < anc_need ||
+        !numel_ok(pred, &pred_nel) || pred_nel < vr ||
+        !numel_ok(succ, &succ_nel) || succ_nel < vr ||
+        !numel_ok(out, &out_nel) || out_nel < ms ||
+        !numel_ok(tsc, &tsc_nel) || tsc_nel < mnt ||
+        !numel_ok(ttok, &ttok_nel) || ttok_nel < mnt)
+        return RAD_E_SHAPE;
 
     const int64_t ls = laststride(logits), os = laststride(out);
     const int64_t tss = laststride(tsc), tis = laststride(ttok);
-    AVX_PARALLEL_FOR_IF(M * steps * V * R >= AVX_PAR_MIN)
+    int64_t pw = 0;
+    AVX_PARALLEL_FOR_IF(!mul2_ok(msv, R, &pw) || pw >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
         float* prev = scratch_f32((size_t)R);
         float* sv   = scratch_f32_b((size_t)R);
@@ -1020,26 +1077,36 @@ AVX_KERNEL(dflash_tree) {
 
     const int64_t steps = p_int(a, "steps", 0);
     const int64_t K     = p_int(a, "top_k", 0);
-    const int64_t M     = steps > 0 && K > 0
-                        ? band_rows(numel(cand) / (steps * K), p_int(a, "M", 0)) : 0;
     const int64_t R     = p_int(a, "rank", pred->rank >= 2 ? pred->shape[pred->rank - 1] : 0);
     const int64_t nv    = p_int(a, "n_vocab", pred->rank >= 2 ? pred->shape[pred->rank - 2] : 0);
     const int64_t astr  = p_int(a, "anchor_stride", 1);
     const int64_t N     = p_int(a, "nodes", steps);
     const float   temp  = p_f32(a, "temp", 1.0f);
-    if (M <= 0 || steps <= 0 || K <= 0 || R <= 0 || nv <= 0 || astr <= 0 || N <= 0 ||
-        !(temp > 0.0f))
+    int64_t sk = 0, cand_nel = 0, ms = 0, msk = 0, mn = 0, nvr = 0, ma = 0, anc_need = 0, msr = 0;
+    if (steps <= 0 || K <= 0 || R <= 0 || nv <= 0 || astr <= 0 || N <= 0 || !(temp > 0.0f) ||
+        !mul2_ok(steps, K, &sk) || !numel_ok(cand, &cand_nel))
         return RAD_E_SHAPE;
-    if (numel(un) < M * steps * K) return RAD_E_SHAPE;
-    if (numel(anc) < (M - 1) * astr + 1 || numel(out) < M * N || numel(par) < M * N)
+    const int64_t M     = band_rows(cand_nel / sk, p_int(a, "M", 0));
+    if (M <= 0 || !mul2_ok(M, steps, &ms) || !mul2_ok(M, sk, &msk) || !mul2_ok(M, N, &mn) ||
+        !mul2_ok(nv, R, &nvr) || (M > 1 && !mul2_ok(M - 1, astr, &ma)) ||
+        !add2_ok(ma, 1, &anc_need))
         return RAD_E_SHAPE;
-    if (numel(pred) < nv * R || numel(succ) < nv * R) return RAD_E_SHAPE;
-    if (hp && numel(hp) < M * steps * R) return RAD_E_SHAPE;
+    int64_t un_nel = 0, anc_nel = 0, out_nel = 0, par_nel = 0, pred_nel = 0, succ_nel = 0, hp_nel = 0;
+    if (!numel_ok(un, &un_nel) || un_nel < msk ||
+        !numel_ok(anc, &anc_nel) || anc_nel < anc_need ||
+        !numel_ok(out, &out_nel) || out_nel < mn ||
+        !numel_ok(par, &par_nel) || par_nel < mn ||
+        !numel_ok(pred, &pred_nel) || pred_nel < nvr ||
+        !numel_ok(succ, &succ_nel) || succ_nel < nvr)
+        return RAD_E_SHAPE;
+    if (hp && (!mul2_ok(ms, R, &msr) || !numel_ok(hp, &hp_nel) || hp_nel < msr))
+        return RAD_E_SHAPE;
 
     const int64_t cs = laststride(cand), us = laststride(un), os = laststride(out);
     const int64_t pps = laststride(par);
 
-    AVX_PARALLEL_FOR_IF(M * N * K * R >= AVX_PAR_MIN)
+    int64_t mnk = 0, pw = 0;
+    AVX_PARALLEL_FOR_IF(!mul2_ok(mn, K, &mnk) || !mul2_ok(mnk, R, &pw) || pw >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
         struct Node { int64_t l, tok, parent; float lp; };
         struct Kid  { float lp; int64_t parent, l, tok; bool taken; };

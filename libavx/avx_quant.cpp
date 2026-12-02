@@ -61,11 +61,16 @@ AVX_KERNEL(quant_act_i8) {
     if (n <= 0 || n % 16) return RAD_E_SHAPE;
     if (q->dtype != RAD_I8) return RAD_E_DTYPE;
     if (!dense_row(q)) return RAD_E_STRIDE;
-    const int64_t rows = numel(x) / n;
-    if (rows <= 0 || numel(q) < rows * n || numel(s) < rows) return RAD_E_SHAPE;
+    int64_t x_nel = 0, rn = 0, as_need = 0;
+    if (!numel_ok(x, &x_nel)) return RAD_E_SHAPE;
+    const int64_t rows = x_nel / n;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || numel(q) < rn || numel(s) < rows)
+        return RAD_E_SHAPE;
     const int64_t g = as ? p_int(a, "group", 0) : 0;
-    const int64_t mpad = (rows + 15) / 16 * 16;
-    if (as && (g <= 0 || n % g || numel(as) < n / g * mpad)) return RAD_E_SHAPE;
+    int64_t r15 = 0, mpad = 0;
+    if (!add2_ok(rows, 15, &r15) || !mul2_ok(r15 / 16, 16, &mpad)) return RAD_E_SHAPE;
+    if (as && (g <= 0 || n % g || !mul2_ok(n / g, mpad, &as_need) || numel(as) < as_need))
+        return RAD_E_SHAPE;
 
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
@@ -99,13 +104,15 @@ AVX_KERNEL(quant_act_i8g) {
     const RadTensor *x = &a->t[0], *q = &a->t[1], *s = &a->t[2];
     const int64_t n = p_int(a, "n", 0);
     if (n <= 0) return RAD_E_SHAPE;
-    const int64_t rows = numel(x) / n;
-    if (rows <= 0 || numel(q) < rows * n) return RAD_E_SHAPE;
+    int64_t x_nel = 0, rn = 0, rng = 0;
+    if (!numel_ok(x, &x_nel)) return RAD_E_SHAPE;
+    const int64_t rows = x_nel / n;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || numel(q) < rn) return RAD_E_SHAPE;
 
     int64_t g = p_int(a, "group", 0);
     if (g <= 0 || g > n) g = n;
-    const int64_t ngrp = (n + g - 1) / g;
-    if (numel(s) < rows * ngrp) return RAD_E_SHAPE;
+    const int64_t ngrp = (n - 1) / g + 1;
+    if (!mul2_ok(rows, ngrp, &rng) || numel(s) < rng) return RAD_E_SHAPE;
 
     const bool dense_i8 = q->dtype == RAD_I8 && dense_row(q);
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
@@ -144,8 +151,11 @@ AVX_KERNEL(had_quant_act_i8) {
     const int64_t g = p_int(a, "group", 0);
     if (n <= 0 || !pow2(g) || n % g != 0) return RAD_E_SHAPE;
     if (g > AVX_HAD_MAX) return RAD_E_UNSUPPORTED;
-    const int64_t rows = numel(x) / n;
-    if (rows <= 0 || numel(q) < rows * n || numel(s) < rows) return RAD_E_SHAPE;
+    int64_t x_nel = 0, rn = 0;
+    if (!numel_ok(x, &x_nel)) return RAD_E_SHAPE;
+    const int64_t rows = x_nel / n;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || numel(q) < rn || numel(s) < rows)
+        return RAD_E_SHAPE;
     const float norm = 1.0f / std::sqrt((float)g);
 
     /* Dense i8: one fused scale+encode call per row. */
@@ -200,10 +210,13 @@ AVX_KERNEL(rmsnorm_had_quant_i8) {
     const float wadd = p_f32(a, "wadd", 0.0f);
     if (n <= 0 || !pow2(g) || n % g != 0) return RAD_E_SHAPE;
     if (g > AVX_HAD_MAX) return RAD_E_UNSUPPORTED;
-    const int64_t rows = numel(x) / n;
-    if (rows <= 0 || numel(q) < rows * n || numel(s) < rows || numel(w) < n) return RAD_E_SHAPE;
-    if (res && numel(res) < rows * n) return RAD_E_SHAPE;
-    if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
+    int64_t x_nel = 0, rn = 0;
+    if (!numel_ok(x, &x_nel)) return RAD_E_SHAPE;
+    const int64_t rows = x_nel / n;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || numel(q) < rn || numel(s) < rows || numel(w) < n)
+        return RAD_E_SHAPE;
+    if (res && numel(res) < rn) return RAD_E_SHAPE;
+    if (ob && numel(ob) < rn) return RAD_E_SHAPE;
     const float norm = 1.0f / std::sqrt((float)g);
 
     /* Gain with `wadd` folded in, widened once per launch (as in avx_norm.cpp). */
@@ -277,12 +290,15 @@ AVX_KERNEL(gated_had_quant_i8) {
     if (n <= 0 || !pow2(g) || n % g != 0) return RAD_E_SHAPE;
     if (act != 0 && act != 1) return RAD_E_INVAL;
     if (g > AVX_HAD_MAX) return RAD_E_UNSUPPORTED;
-    const int64_t rows = numel(q) / n;
-    if (rows <= 0 || numel(s) < rows) return RAD_E_SHAPE;
-    if (numel(ga) < rows * (up ? n : 2 * n)) return RAD_E_SHAPE;
-    if (up && numel(up) < rows * n) return RAD_E_SHAPE;
+    int64_t q_nel = 0, gw = 0, rn = 0, rgw = 0;
+    if (!numel_ok(q, &q_nel)) return RAD_E_SHAPE;
+    const int64_t rows = q_nel / n;
+    if (!up && !mul2_ok(2, n, &gw)) return RAD_E_SHAPE;
+    if (up) gw = n;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || !mul2_ok(rows, gw, &rgw) ||
+        numel(s) < rows || numel(ga) < rgw || (up && numel(up) < rn))
+        return RAD_E_SHAPE;
     const float norm = 1.0f / std::sqrt((float)g);
-    const int64_t gw = up ? n : 2 * n;
 
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
@@ -326,7 +342,10 @@ AVX_KERNEL(dequant_w4) {
     const int64_t N = y->shape[0], K = y->shape[1];
     const int64_t group = p_int(a, "group", 128);
     const int64_t twos  = p_int(a, "twos", 1);
-    if (N <= 0 || K <= 0 || N % 16 || K % 64 || group < 1 || K % group) return RAD_E_SHAPE;
+    int64_t nk = 0;
+    if (N <= 0 || K <= 0 || N % 16 || K % 64 || group < 1 || K % group || !mul2_ok(N, K, &nk) ||
+        numel(y) < nk)
+        return RAD_E_SHAPE;
     static const int kOff[8] = { 0, 8, 1, 9, 2, 10, 3, 11 };
     const uint32_t* Wq = (const uint32_t*)wq->data;
     const uint32_t* Ws = (const uint32_t*)ws->data;
@@ -358,12 +377,14 @@ AVX_KERNEL(dequant) {
     const RadTensor *q = &a->t[0], *s = &a->t[1], *y = &a->t[2];
     const int64_t n = p_int(a, "n", 0);
     if (n <= 0) return RAD_E_SHAPE;
-    const int64_t rows = numel(y) / n;
-    if (rows <= 0 || numel(q) < rows * n) return RAD_E_SHAPE;
-    const int64_t ngrp = numel(s) / rows > 0 ? numel(s) / rows : 1;
+    int64_t y_nel = 0, s_nel = 0, rn = 0, rng = 0;
+    if (!numel_ok(y, &y_nel) || !numel_ok(s, &s_nel)) return RAD_E_SHAPE;
+    const int64_t rows = y_nel / n;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || numel(q) < rn) return RAD_E_SHAPE;
+    const int64_t ngrp = s_nel / rows > 0 ? s_nel / rows : 1;
     int64_t g = p_int(a, "group", 0);
-    if (g <= 0) g = (n + ngrp - 1) / ngrp;
-    if (numel(s) < rows * ngrp) return RAD_E_SHAPE;
+    if (g <= 0) g = (n - 1) / ngrp + 1;
+    if (!mul2_ok(rows, ngrp, &rng) || s_nel < rng) return RAD_E_SHAPE;
 
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
@@ -408,13 +429,15 @@ AVX_KERNEL(quant_act_fp8) {
     const RadTensor *x = &a->t[0], *q = &a->t[1], *s = &a->t[2];
     const int64_t n = p_int(a, "n", 0);
     if (n <= 0) return RAD_E_SHAPE;
-    const int64_t rows = numel(x) / n;
-    if (rows <= 0 || numel(q) < rows * n) return RAD_E_SHAPE;
+    int64_t x_nel = 0, rn = 0, rng = 0;
+    if (!numel_ok(x, &x_nel)) return RAD_E_SHAPE;
+    const int64_t rows = x_nel / n;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || numel(q) < rn) return RAD_E_SHAPE;
 
     int64_t g = p_int(a, "group", 0);
     if (g <= 0 || g > n) g = n;
-    const int64_t ngrp = (n + g - 1) / g;
-    if (numel(s) < rows * ngrp) return RAD_E_SHAPE;
+    const int64_t ngrp = (n - 1) / g + 1;
+    if (!mul2_ok(rows, ngrp, &rng) || numel(s) < rng) return RAD_E_SHAPE;
 
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
@@ -441,8 +464,10 @@ AVX_KERNEL(quant_cols_fp8) {
     const RadTensor *x = &a->t[0], *y = &a->t[1], *s = &a->t[2];
     const int64_t n = p_int(a, "n", 0);
     if (n <= 0) return RAD_E_SHAPE;
-    const int64_t rows = numel(x) / n;
-    if (rows <= 0 || numel(y) < rows * n || numel(s) < n) return RAD_E_SHAPE;
+    int64_t x_nel = 0, rn = 0;
+    if (!numel_ok(x, &x_nel)) return RAD_E_SHAPE;
+    const int64_t rows = x_nel / n;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || numel(y) < rn || numel(s) < n) return RAD_E_SHAPE;
     std::vector<float> amax((size_t)n, 0.0f), inv((size_t)n);
     {
         float* buf = scratch_f32((size_t)n);
@@ -488,12 +513,15 @@ AVX_KERNEL(rmsnorm_quant_fp8) {
     if (n <= 0) return RAD_E_SHAPE;
     int64_t g = p_int(a, "group", 0);
     if (g <= 0 || g > n) g = n;
-    const int64_t ngrp = (n + g - 1) / g;
-    const int64_t rows = numel(x) / n;
-    if (rows <= 0 || numel(q) < rows * n || numel(s) < rows * ngrp || numel(w) < n)
+    const int64_t ngrp = (n - 1) / g + 1;
+    int64_t x_nel = 0, rn = 0, rng = 0;
+    if (!numel_ok(x, &x_nel)) return RAD_E_SHAPE;
+    const int64_t rows = x_nel / n;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || !mul2_ok(rows, ngrp, &rng) ||
+        numel(q) < rn || numel(s) < rng || numel(w) < n)
         return RAD_E_SHAPE;
-    if (res && numel(res) < rows * n) return RAD_E_SHAPE;
-    if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
+    if (res && numel(res) < rn) return RAD_E_SHAPE;
+    if (ob && numel(ob) < rn) return RAD_E_SHAPE;
 
     /* Gain with `wadd` folded in, widened once on the calling thread (as in avx_norm.cpp). */
     float* gain = (float*)scratch_raw((size_t)n * sizeof(float));
@@ -552,14 +580,17 @@ AVX_KERNEL(gated_quant_fp8) {
     if (act != 0 && act != 1) return RAD_E_INVAL;
     int64_t g = p_int(a, "group", 0);
     if (g <= 0 || g > n) g = n;
-    const int64_t ngrp = (n + g - 1) / g;
-    const int64_t rows = numel(gu) / (2 * n);
-    if (rows <= 0 || numel(q) < rows * n || numel(s) < rows * ngrp) return RAD_E_SHAPE;
-    if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
+    const int64_t ngrp = (n - 1) / g + 1;
+    int64_t gu_nel = 0, n2 = 0, rn = 0, rng = 0;
+    if (!mul2_ok(2, n, &n2) || !numel_ok(gu, &gu_nel)) return RAD_E_SHAPE;
+    const int64_t rows = gu_nel / n2;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || !mul2_ok(rows, ngrp, &rng) ||
+        numel(q) < rn || numel(s) < rng) return RAD_E_SHAPE;
+    if (ob && numel(ob) < rn) return RAD_E_SHAPE;
 
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
-        float* gbuf = scratch_f32((size_t)(2 * n));
+        float* gbuf = scratch_f32((size_t)n2);
         float* out  = scratch_f32_b((size_t)n);
         float* tmp  = scratch_f32_c((size_t)n);
         const float* gv = in_row(gu, rowoff(gu, r, 2 * n), 2 * n, gbuf);
@@ -588,10 +619,12 @@ static int had_quant_q8(const RadArgs* a, float top, int64_t rot_cap = 0) {
      * rotated weight block. */
     if (n <= 0 || !pow2(g) || n % g != 0) return RAD_E_SHAPE;
     if (g > AVX_HAD_MAX) return RAD_E_UNSUPPORTED;
-    const int64_t rows = numel(x) / n;
+    int64_t x_nel = 0, rn = 0, rng = 0;
+    if (!numel_ok(x, &x_nel)) return RAD_E_SHAPE;
+    const int64_t rows = x_nel / n;
     const int64_t ngrp = n / g;
-    if (rows <= 0 || numel(q) < rows * n) return RAD_E_SHAPE;
-    if (numel(s) < rows * ngrp) return RAD_E_SHAPE;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || !mul2_ok(rows, ngrp, &rng) ||
+        numel(q) < rn || numel(s) < rng) return RAD_E_SHAPE;
 
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
@@ -652,9 +685,12 @@ AVX_KERNEL(gram_accum) {
     const int64_t n = p_int(a, "n", 0);
     const int64_t g = s ? p_int(a, "group", 0) : n;
     if (n <= 0 || g <= 0) return RAD_E_SHAPE;
-    const int64_t rows = numel(x) / n;
-    const int64_t ngrp = (n + g - 1) / g;
-    if (rows <= 0 || (s && numel(s) < rows * ngrp)) return RAD_E_SHAPE;
+    int64_t x_nel = 0, rn = 0, rng = 0;
+    if (!numel_ok(x, &x_nel)) return RAD_E_SHAPE;
+    const int64_t rows = x_nel / n;
+    const int64_t ngrp = (n - 1) / g + 1;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || !mul2_ok(rows, ngrp, &rng) ||
+        (s && numel(s) < rng)) return RAD_E_SHAPE;
     if (h->rank != 2 || h->shape[0] != n || h->shape[1] != n) return RAD_E_SHAPE;
 
     float* xs = (float*)scratch_raw((size_t)rows * (size_t)n * sizeof(float) + 64);

@@ -7,6 +7,7 @@
 #define RAD_RUNTIME_H
 
 #include "rad_builder.h"
+#include "rad_w2.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -310,8 +311,8 @@ typedef struct RadBatch {
 
     /* ---- appended in ABI 32 (a request's words for the plugin) */
     /* Integer words a request hands the plugin whole (Request::plugin_words), for a head that
-     * needs more of a request than its tokens: clef's joint schema head reads the prompt's
-     * question and option spans and the option tokens (abi/rad_clef.h). Sequence s's words are
+     * needs more of a request than its tokens: question and option spans and the option tokens.
+     * Sequence s's words are
      * `plugin_words[plugin_cu[s] .. plugin_cu[s+1])`; a sequence with none has an empty range.
      * The engine writes the sequence's first sampled logits row of this step into word 0 of its
      * range, so the head can put its result beside that row's logits; the words after it are the

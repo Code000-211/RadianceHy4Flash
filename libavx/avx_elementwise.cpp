@@ -46,11 +46,12 @@ static int elementwise2(const RadArgs* a) {
     if (!(div != 0.0f) || !std::isfinite(div)) return RAD_E_INVAL;
     if (n <= 0) return RAD_E_SHAPE;
     const int64_t rows = rows_of(Y, n);
-    if (rows <= 0 || numel(A) < rows * n) return RAD_E_SHAPE;
+    int64_t rn = 0;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || numel(A) < rn) return RAD_E_SHAPE;
     const bool bcast = numel(B) == n && rows > 1;
-    if (!bcast && numel(B) < rows * n) return RAD_E_SHAPE;
+    if (!bcast && numel(B) < rn) return RAD_E_SHAPE;
 
-    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(rn >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         float* sa = scratch_f32((size_t)n);
         float* sb = scratch_f32_b((size_t)n);
@@ -85,7 +86,8 @@ AVX_KERNEL(mul_weight) {
     const int64_t n = p_int(a, "n", numel(Y));
     if (n <= 0) return RAD_E_SHAPE;
     const int64_t rows = rows_of(Y, n);
-    if (rows <= 0 || numel(X) < rows * n) return RAD_E_SHAPE;
+    int64_t rn = 0;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || numel(X) < rn) return RAD_E_SHAPE;
     const bool scalar = numel(W) == 1;
     if (!scalar && numel(W) != n) return RAD_E_SHAPE;
     /* Widened once; the same row applies to every row of x. */
@@ -93,7 +95,7 @@ AVX_KERNEL(mul_weight) {
     if (scalar) { const float v = ldt(W, 0); for (int64_t i = 0; i < n; ++i) wrow[i] = v; }
     else for (int64_t i = 0; i < n; ++i) wrow[i] = ldt(W, i * laststride(W));
 
-    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(rn >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         float* sa = scratch_f32((size_t)n);
         float* sy = scratch_f32_c((size_t)n);
@@ -122,7 +124,7 @@ AVX_KERNEL(mul_weight) {
  * large-|g| limits come out as g and 0. erf has no vector form here, so gelu stays scalar. */
 static inline float round1(uint32_t dt, float v) {
     if (dt == RAD_F32) return v;
-    uint16_t t;
+    uint64_t t = 0;
     row_from_f32(dt, &v, &t, 1);
     float r;
     row_to_f32(dt, &t, &r, 1);
@@ -169,12 +171,13 @@ AVX_KERNEL(act_mul) {
     const int64_t n = p_int(a, "n", numel(Y));
     if (n <= 0) return RAD_E_SHAPE;
     const int64_t rows = rows_of(Y, n);
-    if (rows <= 0 || numel(A) < rows * n || numel(B) < rows * n) return RAD_E_SHAPE;
+    int64_t rn = 0;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || numel(A) < rn || numel(B) < rn) return RAD_E_SHAPE;
     static const char* kActs[] = { "silu", "gelu", "gelu_tanh", "sigmoid", "quick_gelu", "relu" };
     const int act = p_enum(a, "act", kActs, 6, -1);
     if (act < 0) return RAD_E_INVAL;
 
-    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(rn >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         float* sa = scratch_f32((size_t)n);
         float* sb = scratch_f32_b((size_t)n);
@@ -200,9 +203,10 @@ AVX_KERNEL(relu) {
     const int64_t n = p_int(a, "n", numel(Y));
     if (n <= 0) return RAD_E_SHAPE;
     const int64_t rows = rows_of(Y, n);
-    if (rows <= 0 || numel(X) < rows * n) return RAD_E_SHAPE;
+    int64_t rn = 0;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || numel(X) < rn) return RAD_E_SHAPE;
 
-    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(rn >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         float* sx = scratch_f32((size_t)n);
         float* sy = scratch_f32_b((size_t)n);
@@ -221,10 +225,11 @@ AVX_KERNEL(clamp) {
     const int64_t n = p_int(a, "n", numel(Y));
     if (n <= 0 || numel(L) < 1 || numel(H) < 1) return RAD_E_SHAPE;
     const int64_t rows = rows_of(Y, n);
-    if (rows <= 0 || numel(X) < rows * n) return RAD_E_SHAPE;
+    int64_t rn = 0;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || numel(X) < rn) return RAD_E_SHAPE;
     const float lo = ldt(L, 0), hi = ldt(H, 0);
 
-    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(rn >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         float* sx = scratch_f32((size_t)n);
         float* sy = scratch_f32_b((size_t)n);
@@ -258,21 +263,23 @@ AVX_KERNEL(conv2d) {
     const int64_t kh = p_int(a, "kh", 0), kw = p_int(a, "kw", 0);
     const int64_t st = p_int(a, "stride", 1), pad = p_int(a, "pad", 0);
     const int64_t cdiv = p_int(a, "cu_div", 1), vst = p_int(a, "valid_stride", 1);
+    int64_t p2 = 0, wpad = 0, wt_need = 0, wt_tot = 0, rin = 0, rout = 0;
     if (W <= 0 || cin <= 0 || cout <= 0 || kh <= 0 || kw <= 0 || st <= 0 || pad < 0 || cdiv <= 0 ||
-        vst <= 0)
+        vst <= 0 || (pad > 0 && !mul2_ok(2, pad, &p2)) || !add2_ok(W, pad > 0 ? p2 : 0, &wpad))
         return RAD_E_SHAPE;
-    const int64_t Wo = (W + 2 * pad - kw) / st + 1;
-    if (Wo <= 0 || numel(Wt) < cout * cin * kh * kw) return RAD_E_SHAPE;
+    const int64_t Wo = wpad >= kw ? (wpad - kw) / st + 1 : 0;
+    if (Wo <= 0 || !mul4_ok(cout, cin, kh, kw, &wt_need) || !add2_ok(wt_need, cout, &wt_tot) ||
+        numel(Wt) < wt_need)
+        return RAD_E_SHAPE;
     if (B && numel(B) < cout) return RAD_E_SHAPE;
     const int64_t S = numel(cu) - 1;
-    if (S <= 0) return RAD_E_SHAPE;
-    const int64_t rin = W * cin, rout = Wo * cout;
+    if (S <= 0 || !mul2_ok(W, cin, &rin) || !mul2_ok(Wo, cout, &rout)) return RAD_E_SHAPE;
     const int64_t Min = rows_of(X, rin), Mout = rows_of(Y, rout);
     if (Min <= 0 || Mout <= 0 || ldi(cu, offlin(cu, S)) <= ldi(cu, offlin(cu, 0)))
         return RAD_E_SHAPE;                         /* zero rows is not a call (docs/OPS.md) */
 
-    float* wt = (float*)scratch_raw((size_t)(kh * kw * cin * cout + cout) * sizeof(float) + 64);
-    float* bias = wt + kh * kw * cin * cout;
+    float* wt = (float*)scratch_raw((size_t)wt_tot * sizeof(float) + 64);
+    float* bias = wt + wt_need;
     for (int64_t co = 0; co < cout; ++co) bias[co] = B ? ldt(B, offlin(B, co)) : 0.0f;
     const int64_t ws = laststride(Wt);
     for (int64_t co = 0; co < cout; ++co)
@@ -288,12 +295,21 @@ AVX_KERNEL(conv2d) {
         if (c0 % cdiv || c1 % cdiv || (c0 / cdiv) % st || c1 < c0) return RAD_E_SHAPE;
         const int64_t t0 = c0 / cdiv, T = c1 / cdiv - t0;
         if (T <= 0) continue;
-        const int64_t To = (T + 2 * pad - kh) / st + 1, o0 = t0 / st;
+        int64_t tpad = 0, par_c2 = 0;
+        if (!add2_ok(T, pad > 0 ? p2 : 0, &tpad)) return RAD_E_SHAPE;
+        const int64_t To = tpad >= kh ? (tpad - kh) / st + 1 : 0, o0 = t0 / st;
         if (To <= 0) continue;
         if (t0 + T > Min || o0 + To > Mout) return RAD_E_SHAPE;
-        if (V && numel(V) < (t0 + T - 1) * vst + 1) return RAD_E_SHAPE;
+        if (V) {
+            int64_t vo = 0, vn = 0;
+            if ((t0 + T - 1 > 0 && !mul2_ok(t0 + T - 1, vst, &vo)) || !add2_ok(vo, 1, &vn) ||
+                numel(V) < vn)
+                return RAD_E_SHAPE;
+        }
+        if (!mul2_ok(To, rout, &par_c2) || !mul4_ok(par_c2, cin, kh, kw, &par_c2))
+            par_c2 = INT64_MAX;
 
-        AVX_PARALLEL_FOR_IF(To * rout * cin * kh * kw >= AVX_PAR_MIN)
+        AVX_PARALLEL_FOR_IF(par_c2 >= AVX_PAR_MIN)
         for (int64_t to = 0; to < To; ++to) {
             float* acc = scratch_f32((size_t)rout);
             float* sx = scratch_f32_b((size_t)rin);
@@ -349,12 +365,16 @@ AVX_KERNEL(conv2d_unfold) {
     const int64_t st = p_int(a, "stride", 1), pad = p_int(a, "pad", 0);
     const int64_t cdiv = p_int(a, "cu_div", 1), vst = p_int(a, "valid_stride", 1);
     const bool tlast = p_int(a, "t_last", 0) != 0;
-    if (W <= 0 || cin <= 0 || kh <= 0 || kw <= 0 || st <= 0 || pad < 0 || cdiv <= 0 || vst <= 0)
+    int64_t p2 = 0, wpad = 0, K = 0, rin = 0, khrin = 0;
+    if (W <= 0 || cin <= 0 || kh <= 0 || kw <= 0 || st <= 0 || pad < 0 || cdiv <= 0 || vst <= 0 ||
+        (pad > 0 && !mul2_ok(2, pad, &p2)) || !add2_ok(W, pad > 0 ? p2 : 0, &wpad))
         return RAD_E_SHAPE;
-    const int64_t Wo = (W + 2 * pad - kw) / st + 1, K = cin * kh * kw;
+    const int64_t Wo = wpad >= kw ? (wpad - kw) / st + 1 : 0;
     const int64_t S = numel(cu) - 1;
-    if (Wo <= 0 || S <= 0) return RAD_E_SHAPE;
-    const int64_t rin = W * cin, Min = rows_of(X, rin), Mout = rows_of(Y, K);
+    if (Wo <= 0 || S <= 0 || !mul3_ok(cin, kh, kw, &K) || !mul2_ok(W, cin, &rin) ||
+        !mul2_ok(kh, rin, &khrin))
+        return RAD_E_SHAPE;
+    const int64_t Min = rows_of(X, rin), Mout = rows_of(Y, K);
     if (Min <= 0 || Mout <= 0 || ldi(cu, offlin(cu, S)) <= ldi(cu, offlin(cu, 0)))
         return RAD_E_SHAPE;                         /* zero rows is not a call (docs/OPS.md) */
 
@@ -363,12 +383,21 @@ AVX_KERNEL(conv2d_unfold) {
         if (c0 % cdiv || c1 % cdiv || (c0 / cdiv) % st || c1 < c0) return RAD_E_SHAPE;
         const int64_t t0 = c0 / cdiv, T = c1 / cdiv - t0;
         if (T <= 0) continue;
-        const int64_t To = (T + 2 * pad - kh) / st + 1, o0 = t0 / st;
+        int64_t tpad = 0, oend = 0, ow = 0, par_u = 0;
+        if (!add2_ok(T, pad > 0 ? p2 : 0, &tpad)) return RAD_E_SHAPE;
+        const int64_t To = tpad >= kh ? (tpad - kh) / st + 1 : 0, o0 = t0 / st;
         if (To <= 0) continue;
-        if (t0 + T > Min || (o0 + To) * Wo > Mout) return RAD_E_SHAPE;
-        if (V && numel(V) < (t0 + T - 1) * vst + 1) return RAD_E_SHAPE;
+        if (t0 + T > Min || !add2_ok(o0, To, &oend) || !mul2_ok(oend, Wo, &ow) || ow > Mout)
+            return RAD_E_SHAPE;
+        if (V) {
+            int64_t vo = 0, vn = 0;
+            if ((t0 + T - 1 > 0 && !mul2_ok(t0 + T - 1, vst, &vo)) || !add2_ok(vo, 1, &vn) ||
+                numel(V) < vn)
+                return RAD_E_SHAPE;
+        }
+        if (!mul3_ok(To, Wo, K, &par_u)) par_u = INT64_MAX;
 
-        AVX_PARALLEL_FOR_IF(To * Wo * K >= AVX_PAR_MIN)
+        AVX_PARALLEL_FOR_IF(par_u >= AVX_PAR_MIN)
         for (int64_t to = 0; to < To; ++to) {
             float* row = scratch_f32((size_t)K);
             float* sx = scratch_f32_b((size_t)(kh * rin));
@@ -403,7 +432,9 @@ AVX_KERNEL(conv1d_dw) {
     const RadTensor *X = &a->t[0], *Wt = &a->t[1], *cu = &a->t[2], *Y = &a->t[3];
     const RadTensor* B = rad_arg_in(a, 4);
     const int64_t C = p_int(a, "n", 0), K = p_int(a, "k", 0), cdiv = p_int(a, "cu_div", 1);
-    if (C <= 0 || K <= 0 || cdiv <= 0 || numel(Wt) < C * K || (B && numel(B) < C))
+    int64_t ck = 0, kpc = 0;
+    if (C <= 0 || K <= 0 || cdiv <= 0 || !mul2_ok(C, K, &ck) || !mul2_ok(K + 1, C, &kpc) ||
+        numel(Wt) < ck || (B && numel(B) < C))
         return RAD_E_SHAPE;
     const int64_t S = numel(cu) - 1;
     if (S <= 0) return RAD_E_SHAPE;
@@ -412,7 +443,7 @@ AVX_KERNEL(conv1d_dw) {
         return RAD_E_SHAPE;                         /* zero rows is not a call (docs/OPS.md) */
 
     /* The taps tap-major, then the bias (zeros when unbound), once a launch. */
-    float* wt = (float*)scratch_raw((size_t)((K + 1) * C) * sizeof(float) + 64);
+    float* wt = (float*)scratch_raw((size_t)kpc * sizeof(float) + 64);
     float* bias = wt + K * C;
     for (int64_t c = 0; c < C; ++c)
         for (int64_t j = 0; j < K; ++j) wt[j * C + c] = ldt(Wt, (c * K + j) * laststride(Wt));
@@ -516,9 +547,10 @@ AVX_KERNEL(seg_mean) {
     const RadTensor *X = &a->t[0], *cu = &a->t[1], *Y = &a->t[2];
     const int64_t n = p_int(a, "n", 0);
     const int64_t S = numel(cu) - 1;
-    if (n <= 0 || S <= 0 || numel(Y) < S * n) return RAD_E_SHAPE;
+    int64_t sn = 0, tn = 0;
+    if (n <= 0 || S <= 0 || !mul2_ok(S, n, &sn) || numel(Y) < sn) return RAD_E_SHAPE;
     const int64_t total = ldi(cu, offlin(cu, S));
-    if (total <= 0 || numel(X) < total * n) return RAD_E_SHAPE;   /* zero rows is not a call */
+    if (total <= 0 || !mul2_ok(total, n, &tn) || numel(X) < tn) return RAD_E_SHAPE;   /* zero rows is not a call */
 
     AVX_PARALLEL_FOR_IF(S >= 2)
     for (int64_t s = 0; s < S; ++s) {
@@ -547,9 +579,11 @@ AVX_KERNEL(seg_softmax_pool) {
     const RadTensor *Sc = &a->t[0], *V = &a->t[1], *cu = &a->t[2], *Y = &a->t[3];
     const int64_t n = p_int(a, "n", 0);
     const int64_t S = numel(cu) - 1;
-    if (n <= 0 || S <= 0 || numel(Y) < S * n) return RAD_E_SHAPE;
+    int64_t sn = 0, tn = 0;
+    if (n <= 0 || S <= 0 || !mul2_ok(S, n, &sn) || numel(Y) < sn) return RAD_E_SHAPE;
     const int64_t total = ldi(cu, offlin(cu, S));
-    if (total <= 0 || numel(V) < total * n || numel(Sc) < total) return RAD_E_SHAPE;
+    if (total <= 0 || !mul2_ok(total, n, &tn) || numel(V) < tn || numel(Sc) < total)
+        return RAD_E_SHAPE;
 
     AVX_PARALLEL_FOR_IF(S >= 2)
     for (int64_t s = 0; s < S; ++s) {
@@ -584,10 +618,11 @@ AVX_KERNEL(pool_rows) {
     const int64_t rows_in = rows_of(X, n);
     if (rows_in <= 0 || rows_in % k) return RAD_E_SHAPE;
     const int64_t rows = rows_in / k;
-    if (numel(Y) < rows * n) return RAD_E_SHAPE;
+    int64_t rn = 0;
+    if (!mul2_ok(rows, n, &rn) || numel(Y) < rn) return RAD_E_SHAPE;
     const float inv = 1.0f / (float)k;
 
-    AVX_PARALLEL_FOR_IF(rows * n * k >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(rows_in * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         float* acc = scratch_f32((size_t)n);
         float* sx = scratch_f32_b((size_t)n);
@@ -615,7 +650,8 @@ AVX_KERNEL(pool_cols) {
     const float mult = p_f32(a, "mult", 1.0f);
     if (n <= 0 || k <= 0 || n % k) return RAD_E_SHAPE;
     const int64_t M = rows_of(X, n), nw = n / k;
-    if (M <= 0 || numel(Y) < M * nw) return RAD_E_SHAPE;
+    int64_t mnw = 0;
+    if (M <= 0 || !mul2_ok(M, nw, &mnw) || numel(Y) < mnw) return RAD_E_SHAPE;
     const float inv = 1.0f / (float)k;
 
     AVX_PARALLEL_FOR_IF(M * nw * k >= AVX_PAR_MIN)
@@ -644,14 +680,15 @@ AVX_KERNEL(point_fourier) {
     const int64_t n = p_int(a, "n", 0), F = p_int(a, "freqs", 0);
     const bool pi = p_int(a, "pi", 0) != 0;
     if (n <= 0 || F <= 0 || F > 30) return RAD_E_SHAPE;
-    const int64_t w = n * (2 * F + 1);
+    int64_t w = 0, mw = 0;
     const int64_t M = rows_of(X, n);
-    if (M <= 0 || numel(Y) < M * w) return RAD_E_SHAPE;
+    if (M <= 0 || !mul2_ok(n, 2 * F + 1, &w) || !mul2_ok(M, w, &mw) || numel(Y) < mw)
+        return RAD_E_SHAPE;
     float f[30];
     for (int64_t j = 0; j < F; ++j)
         f[j] = pi ? (float)std::ldexp(3.14159265358979323846, (int)j) : std::ldexp(1.0f, (int)j);
 
-    AVX_PARALLEL_FOR_IF(M * w >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(mw >= AVX_PAR_MIN)
     for (int64_t r = 0; r < M; ++r) {
         float* acc = scratch_f32((size_t)w);
         float* sx = scratch_f32_b((size_t)n);
@@ -713,15 +750,17 @@ AVX_KERNEL(scale_rows) {
     const int64_t n = p_int(a, "n", numel(y));
     if (n <= 0) return RAD_E_SHAPE;
     const int64_t rows = rows_of(y, n);
-    if (rows <= 0 || numel(x) < rows * n || numel(sc) < rows) return RAD_E_SHAPE;
-    if (ad && numel(ad) < rows * n) return RAD_E_SHAPE;
+    int64_t rn = 0;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || numel(x) < rn || numel(sc) < rows)
+        return RAD_E_SHAPE;
+    if (ad && numel(ad) < rn) return RAD_E_SHAPE;
     const char* act = p_str(a, "act", "none");
     const bool sig = act && !std::strcmp(act, "sigmoid");
     if (act && std::strcmp(act, "sigmoid") && std::strcmp(act, "none")) return RAD_E_INVAL;
 
     const int64_t ss = laststride(sc);
     const size_t tmpb = (size_t)n * sizeof(float) + 64;
-    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(rn >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         const float v0 = ldt(sc, r * ss);
         /* One value per row, so use libm's expf as the oracle does, not the vector polynomial. */
@@ -762,15 +801,18 @@ AVX_KERNEL(silu_mul) {
     const int64_t n = p_int(a, "n", numel(y));
     if (n <= 0) return RAD_E_SHAPE;
     const int64_t rows = rows_of(y, n);
-    if (rows <= 0 || numel(gu) < rows * 2 * n) return RAD_E_SHAPE;
+    int64_t n2 = 0, rn = 0, rn2 = 0;
+    if (rows <= 0 || !mul2_ok(2, n, &n2) || !mul2_ok(rows, n, &rn) ||
+        !mul2_ok(rows, n2, &rn2) || numel(gu) < rn2)
+        return RAD_E_SHAPE;
 
-    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(rn >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         /* One in_row over the whole 2n row: the halves are adjacent, and one conversion saves a
          * call and keeps the prefetcher on one stream. */
-        float* s = scratch_f32((size_t)(2 * n));
+        float* s = scratch_f32((size_t)n2);
         float* sy = scratch_f32_b((size_t)n);
-        const float* g = in_row(gu, rowoff(gu, r, 2 * n), 2 * n, s);
+        const float* g = in_row(gu, rowoff(gu, r, n2), n2, s);
         const float* u = g + n;
 #if AVX_LEVEL >= 2
         /* Keyed on the output dtype (see above). */
@@ -808,14 +850,17 @@ AVX_KERNEL(gelu_mul) {
     const int64_t n = p_int(a, "n", numel(y));
     if (n <= 0) return RAD_E_SHAPE;
     const int64_t rows = rows_of(y, n);
-    if (rows <= 0 || numel(gu) < rows * 2 * n) return RAD_E_SHAPE;
+    int64_t n2 = 0, rn = 0, rn2 = 0;
+    if (rows <= 0 || !mul2_ok(2, n, &n2) || !mul2_ok(rows, n, &rn) ||
+        !mul2_ok(rows, n2, &rn2) || numel(gu) < rn2)
+        return RAD_E_SHAPE;
 
-    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(rn >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         /* One in_row over the whole 2n row, as in silu_mul. */
-        float* s = scratch_f32((size_t)(2 * n));
+        float* s = scratch_f32((size_t)n2);
         float* sy = scratch_f32_b((size_t)n);
-        const float* g = in_row(gu, rowoff(gu, r, 2 * n), 2 * n, s);
+        const float* g = in_row(gu, rowoff(gu, r, n2), n2, s);
         const float* u = g + n;
         for (int64_t i = 0; i < n; ++i) {
             const float x = g[i];
@@ -1120,10 +1165,11 @@ AVX_KERNEL(softmax) {
     const int64_t n = p_int(a, "n", numel(y));
     if (n <= 0) return RAD_E_SHAPE;
     const int64_t rows = rows_of(y, n);
-    if (rows <= 0 || numel(x) < rows * n) return RAD_E_SHAPE;
+    int64_t rn = 0;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || numel(x) < rn) return RAD_E_SHAPE;
     const size_t tmpb = (size_t)n * 8 + 64;
 
-    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(rn >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         float* s  = scratch_f32((size_t)n);
         float* e  = scratch_f32_b((size_t)n);

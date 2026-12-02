@@ -1,6 +1,6 @@
 /* Host-only coverage of the BF16 row launch plan, without allocating multi-gigabyte matrices. */
 #include "rad_test.h"
-#include "../libr4d/r4d_bf16_gemm_rows.h"
+#include "../libr4d_hy4flash/r4d_bf16_gemm_rows.h"
 
 TEST(bf16_rows_deployment_budget_is_not_a_kernel_limit) {
     for (int64_t m :

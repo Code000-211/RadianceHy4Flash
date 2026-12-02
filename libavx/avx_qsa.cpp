@@ -228,13 +228,17 @@ AVX_KERNEL(qsa_score) {
     const RadTensor *q = &a->t[0], *bk = &a->t[1], *bt = &a->t[2], *cu = &a->t[3];
     const RadTensor *nc = &a->t[4], *o = &a->t[5];
     const int64_t n = p_int(a, "n", 0), heads = p_int(a, "heads", 0);
-    if (n <= 0 || heads <= 0) return RAD_E_SHAPE;
+    int64_t hn = 0;
+    if (n <= 0 || heads <= 0 || !mul2_ok(heads, n, &hn)) return RAD_E_SHAPE;
     if (bt->rank != 2 || o->rank != 2 || bk->rank < 2) return RAD_E_SHAPE;
     const int64_t M = o->shape[0], nb = std::min(bt->shape[1], o->shape[1]);
-    const int64_t n_seq = numel(cu) - 1, pages = bk->shape[0];
+    int64_t cu_nel = 0, nc_nel = 0, bk_nel = 0;
+    if (!numel_ok(cu, &cu_nel) || !numel_ok(nc, &nc_nel) || !numel_ok(bk, &bk_nel))
+        return RAD_E_SHAPE;
+    const int64_t n_seq = cu_nel - 1, pages = bk->shape[0];
     if (M <= 0 || nb <= 0 || n_seq <= 0 || pages <= 0) return RAD_E_SHAPE;
-    if (bt->shape[0] < n_seq || numel(nc) < n_seq || rows_of(q, heads * n) < M) return RAD_E_SHAPE;
-    if (numel(bk) / pages != n) return RAD_E_SHAPE;
+    if (bt->shape[0] < n_seq || nc_nel < n_seq || rows_of(q, hn) < M) return RAD_E_SHAPE;
+    if (bk_nel / pages != n) return RAD_E_SHAPE;
     if (!rows_dense(bk)) return RAD_E_STRIDE;
     const int64_t bt_rs = bt->stride[0], bt_cs = bt->stride[1];
     /* Every page id the launch will read must name a page of `bk`. */
@@ -861,8 +865,11 @@ AVX_KERNEL(dflash_conv) {
     if (x->data == o->data) return RAD_E_INVAL;
     if (x->rank != 2 || o->rank != 2) return RAD_E_SHAPE;
     const int64_t T = x->shape[0], H = x->shape[1];
-    if (T <= 0 || o->shape[0] != T || o->shape[1] != H || H != NG * group) return RAD_E_SHAPE;
-    if (numel(bs) < taps * H) return RAD_E_SHAPE;
+    int64_t ng_group = 0, taps_H = 0, taps_ng = 0, bs_nel = 0;
+    if (T <= 0 || o->shape[0] != T || o->shape[1] != H || !mul2_ok(NG, group, &ng_group) ||
+        H != ng_group || !mul2_ok(taps, H, &taps_H) || !mul2_ok(taps, NG, &taps_ng) ||
+        !numel_ok(bs, &bs_nel) || bs_nel < taps_H)
+        return RAD_E_SHAPE;
     ConvJob j{};
     j.x = x; j.dl = dl; j.bs = bs; j.o = o;
     j.T = T; j.H = H; j.taps = taps; j.group = group; j.NG = NG; j.bsz = bsz;
@@ -871,7 +878,7 @@ AVX_KERNEL(dflash_conv) {
         if (dl->shape[0] < T || dl->shape[1] < taps || dl->shape[2] < NG) return RAD_E_SHAPE;
         j.d_rs = dl->stride[0]; j.d_ts = dl->stride[1]; j.d_gs = dl->stride[2];
     } else if (dl->rank == 2) {
-        if (dl->shape[0] < T || dl->shape[1] < taps * NG) return RAD_E_SHAPE;
+        if (dl->shape[0] < T || dl->shape[1] < taps_ng) return RAD_E_SHAPE;
         j.d_rs = dl->stride[0]; j.d_gs = dl->stride[1]; j.d_ts = NG * j.d_gs;
     } else {
         return RAD_E_SHAPE;

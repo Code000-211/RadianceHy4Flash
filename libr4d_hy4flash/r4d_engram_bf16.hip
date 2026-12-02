@@ -399,17 +399,23 @@ extern "C" int r4d_rad_engram_ids(const RadArgs* a, RadStream s) {
     if (pad < 0 || pad >= msize) return R4D_NO(RAD_E_INVAL);
     const long long ctx = ngram - 1;
     /* `tok` holds the step's rows, then the A tokens whose ids go to `ahead` (i32 [A, heads]). */
-    const long long A = ahead ? r4d_numel(ahead) / heads : 0;
-    if (ahead && (!eg_i32(ahead) || ahead->rank != 2 || ahead->shape[1] != heads ||
-                  ahead->stride[1] != 1))
+    if (ahead && (!eg_i32(ahead) || ahead->rank != 2 || ahead->shape[0] < 1 ||
+                  ahead->shape[1] != heads || ahead->stride[1] != 1 ||
+                  ahead->stride[0] < heads))
+        return R4D_NO(RAD_E_SHAPE);
+    const long long A = ahead ? ahead->shape[0] : 0;
+    if (tok->rank < 1 || tok->rank > RAD_MAX_RANK || !r4d_contig(tok) || !r4d_contig(cu) ||
+        cu->rank != 1 || cu->shape[0] < 2 || cu->shape[0] - 1 > INT32_MAX)
         return R4D_NO(RAD_E_SHAPE);
     const long long M = r4d_numel(tok) - A;
-    if (tok->rank < 1 || M < 1 || M > INT32_MAX / 64 || !r4d_contig(tok) || !r4d_contig(cu) ||
-        cu->rank != 1 || cu->shape[0] < 2 || r4d_numel(pos) < M || r4d_numel(map) < msize ||
+    if (M < 1 || M > INT32_MAX / 64 || r4d_numel(pos) < M || r4d_numel(map) < msize ||
         r4d_numel(mult) < ngram || r4d_numel(vsz) < heads || r4d_numel(off) < heads ||
-        r4d_numel(mask) < M || st->rank < 2 || st->rank > 3 || (st->rank == 3 && st->shape[1] != 1) ||
+        r4d_numel(mask) < M || st->rank < 2 || st->rank > 3 || st->shape[0] < 1 ||
+        (st->rank == 3 && (st->shape[1] != 1 || st->stride[1] < 0)) ||
         st->shape[st->rank - 1] < ctx || st->stride[st->rank - 1] != 1 ||
-        ids->rank != 2 || ids->shape[0] < M || ids->shape[1] != heads || ids->stride[1] != 1)
+        st->stride[0] < st->shape[st->rank - 1] || !r4d_i32_ok(st->shape[st->rank - 1]) ||
+        ids->rank != 2 || ids->shape[0] < M || ids->shape[1] != heads || ids->stride[1] != 1 ||
+        ids->stride[0] < heads)
         return R4D_NO(RAD_E_SHAPE);
     if (!r4d_contig(pos) || !r4d_contig(map) || !r4d_contig(mult) || !r4d_contig(vsz) ||
         !r4d_contig(off) || !r4d_contig(mask) || (nacc && !r4d_contig(nacc)) ||
@@ -465,16 +471,20 @@ extern "C" int r4d_rad_engram_norm(const RadArgs* a, RadStream s) {
     if (!eg_bf16(e) || (!eg_bf16(gain) && !eg_f32(gain)) || !eg_bf16(y)) return R4D_NO(RAD_E_DTYPE);
     const long long H = r4d_geti_or(a, "heads", 0), n = r4d_geti_or(a, "n", 0);
     const float eps = (float)r4d_getf(a, "eps", -1.0);
-    if (H < 1 || n < 1 || !std::isfinite(eps) || eps < 0) return R4D_NO(RAD_E_SHAPE);
+    long long hn = 0;
+    if (H < 1 || n < 1 || !std::isfinite(eps) || eps < 0 || !r4d_mul_ok(H, n, &hn))
+        return R4D_NO(RAD_E_SHAPE);
     long long M = 0, My = 0;
-    const long long ep = r4d_rows_pitch(e, H * n, &M), yp = r4d_rows_pitch(y, H * n, &My);
+    const long long ep = r4d_rows_pitch(e, hn, &M), yp = r4d_rows_pitch(y, hn, &My);
     if (ep < 0 || yp < 0) return R4D_NO(RAD_E_STRIDE);
-    if (M < 1 || My != M || (M * H + 7) / 8 > INT32_MAX || r4d_numel(gain) != H * n)
+    long long mh = 0;
+    if (M < 1 || My != M || !r4d_mul_ok(M, H, &mh) || 1 + (mh - 1) / 8 > INT32_MAX ||
+        r4d_numel(gain) != hn || !r4d_u32_ok(M) || !r4d_u32_ok(H) || !r4d_u32_ok(n))
         return R4D_NO(RAD_E_SHAPE);
     if (!r4d_contig(gain)) return R4D_NO(RAD_E_STRIDE);
     const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
 #define R4D_EGN_K(W_, C_)                                                                        \
-    R4D_EMIT(s, (engram_norm_kernel<W_, C_>), dim3((uint32_t)((M * H + 7) / 8)), dim3(256), 0,   \
+    R4D_EMIT(s, (engram_norm_kernel<W_, C_>), dim3((uint32_t)(1 + (mh - 1) / 8)), dim3(256), 0,  \
              (const uint16_t*)e->data, (const W_*)gain->data, (uint16_t*)y->data, (uint32_t)M,   \
              (uint32_t)H, (uint32_t)n, eps, (uint64_t)ep, (uint64_t)yp)
     if (eg_f32(gain)) return ch ? R4D_EGN_K(float, r4dchain) : R4D_EGN_K(float, R4dUnchained);
@@ -496,14 +506,15 @@ extern "C" int r4d_rad_engram_gate(const RadArgs* a, RadStream s) {
         return R4D_NO(RAD_E_DTYPE);
     const long long n = r4d_geti_or(a, "n", 0), hc = r4d_geti_or(a, "hc", 0);
     const float eps = (float)r4d_getf(a, "eps", -1.0);
-    if (n < 1 || hc < 1 || hc > 8 || !std::isfinite(eps) || eps < 0) return R4D_NO(RAD_E_SHAPE);
-    const long long W = hc * n;
+    long long W = 0;
+    if (n < 1 || hc < 1 || hc > 8 || !std::isfinite(eps) || eps < 0 || !r4d_mul_ok(hc, n, &W))
+        return R4D_NO(RAD_E_SHAPE);
     long long M = 0, Mk = 0, Mv = 0;
     const long long hp = r4d_rows_pitch(h, W, &M), kp = r4d_rows_pitch(key, W, &Mk),
                     vp = r4d_rows_pitch(val, n, &Mv);
     if (hp < 0 || kp < 0 || vp < 0) return R4D_NO(RAD_E_STRIDE);
     if (M < 1 || Mk != M || Mv != M || r4d_numel(mask) < M || r4d_numel(wk) != W ||
-        r4d_numel(wq) != W || r4d_numel(wv) != n || r4d_numel(wb) != W)
+        r4d_numel(wq) != W || r4d_numel(wv) != n || r4d_numel(wb) != W || !r4d_u32_ok(M))
         return R4D_NO(RAD_E_SHAPE);
     if (!r4d_contig(mask) || !r4d_contig(wk) || !r4d_contig(wq) || !r4d_contig(wv) ||
         !r4d_contig(wb))

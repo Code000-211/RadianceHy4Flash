@@ -1,13 +1,10 @@
-/* host_experts_test.cpp -- Qwen3.8-Flash-Next's routed feed-forward, declared for a CPU-only engine
+/* host_experts_test.cpp -- Hy4-flash's routed feed-forward, declared for a CPU-only engine
  * against libavx alone (`--kernels libavx` on the host backend).
  *
  * The block is arch/common/rad_block_moe_fp8.h with the connection around it
- * (arch/common/rad_block_hc.h), declared as qwen4exp_fp8 declares them, at a small geometry with
- * the served container's structure and encodings (data/recipes/qwen4exp-w4nl64-i8-hc8m.recipe):
- * the connection's read writing the rotated E4M3 codes and the int8 plain codes, the router, its
- * top-k and the sort with two protected experts, the codebook experts' grouped GEMMs, the rotated
- * gated quantiser between them, the protected experts' bf16 pair, the int8 shared expert and its
- * gate, the gather with the shared arm folded in, and the connection's write. Every op must resolve
+ * (arch/common/rad_block_hc.h), declared as hyv4flash declares them with clamped SwiGLU and
+ * fused rotated-int8 quantisation (`swiglu_clamped_had_quant_i8g`), at a small geometry with
+ * codebook experts (`w4nl64a8h`, `w4nl32a8h`) and an int8 shared expert. Every op must resolve
  * to a libavx host row, and every codebook view of several planes must be stored in the joined
  * form both host libraries read (abi/rad_planes.h). The mixing matrices are plain bf16 here; their
  * E4M3 form is a separate weight's concern.
@@ -82,7 +79,7 @@ int sources(const char* dtype, const std::string& name, WeightSource* out) {
 
 RadModelMeta meta() {
     RadModelMeta m{};
-    m.arch_id  = "qwen4exp";
+    m.arch_id  = "hyv4flash";
     m.name     = "host-experts";
     m.quant    = "";
     m.n_layers = 1;
@@ -101,7 +98,7 @@ RadBuildCtx ctx() {
     return c;
 }
 
-/* The connection and the block on `b`, as qwen4exp_fp8 declares one layer's feed-forward. */
+/* The connection and the block on `b`, as hyv4flash declares one layer's feed-forward. */
 int declare_layer(RadBuilder* b, MoeFP8* mlp, HyperConn* hc) {
     Names nm;
     Geom g;
@@ -121,6 +118,8 @@ int declare_layer(RadBuilder* b, MoeFP8* mlp, HyperConn* hc) {
     mc.n_ff_exp = kFF;
     mc.n_ff_shared = kFF;
     mc.rows = kTok;
+    mc.swiglu_limit = 10.0;
+    mc.swiglu_quant_i8 = 1;
     MoeFP8::Src ms{};
     RAD_ARCH_TRY(moe_expert_sources(b, nm, "format", "model.layers.0.mlp.experts", &ms));
     RAD_ARCH_TRY(MoeFP8::probe(b, nm, 0, ms, &mc));
@@ -188,14 +187,12 @@ int declare_layer(RadBuilder* b, MoeFP8* mlp, HyperConn* hc) {
 
 /* Every op of the layer resolves to libavx with no other kernel library loaded, at each codebook
  * dtype, and each codebook view of several planes is stored joined. */
-TEST(flash_next_experts_declare_on_libavx_alone) {
+TEST(hyv4flash_experts_declare_on_libavx_alone) {
     Registry reg;
     const int st = reg.load_dir(home() + "/kernels", { "libavx" });
     if (st == RAD_E_IO || !reg.plugin("libavx")) ARTIFACT_MISSING(home() + "/kernels/libavx.so");
-    /* The routed arm at int8 activations writes its gated product with gated_had_quant_i8g, which
-     * libavx has no row for. */
-    if (!reg.schema("gated_had_quant_i8g"))
-        SKIP("libavx declares no gated_had_quant_i8g, the int8 routed arm's gated quantiser");
+    if (!reg.schema("swiglu_clamped_had_quant_i8g"))
+        ARTIFACT_MISSING(home() + "/kernels/libavx.so (missing swiglu_clamped_had_quant_i8g)");
     for (const char* dtype : { "w4nl64a8h", "w4nl32a8h" }) {
         Builder b(reg, meta(), ctx());
         b.set_sources([dtype](const std::string& name, const Program&, WeightSource* out) {
@@ -232,7 +229,7 @@ TEST(flash_next_experts_declare_on_libavx_alone) {
             }
         }
         for (const char* want : { "hc_read", "hc_write", "gemm_nt", "router_topk", "moe_scatter",
-                                  "moe_gemm_q", "silu_mul", "moe_gemm",
+                                  "moe_gemm_q", "swiglu_clamped_had_quant_i8g", "moe_gemm",
                                   "gemm_nt_q", "moe_gather" })
             if (!ops.count(want)) {
                 fprintf(stderr, "    %s: the layer declares no '%s'\n", dtype, want);

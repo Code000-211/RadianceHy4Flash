@@ -55,7 +55,9 @@ static inline int fill_paged_row(const RadArgs* a, R4DArgs* r, int expect_head_d
     const RadTensor* o  = r4d_opt(a, AP_OUT);
     if (!q || !kv || !bt || !su || !o) return R4D_NO(RAD_E_INVAL);
 
-    if (q->rank < 2 || o->rank < 2 || bt->rank != 2 || su->rank < 1) return R4D_NO(RAD_E_SHAPE);
+    if (q->rank < 2 || q->rank > RAD_MAX_RANK || o->rank < 2 || o->rank > RAD_MAX_RANK ||
+        bt->rank != 2 || su->rank < 1 || su->rank > RAD_MAX_RANK)
+        return R4D_NO(RAD_E_SHAPE);
     if (kv->rank != 4) return R4D_NO(RAD_E_SHAPE);
 
     /* The query may be [tokens, n_head, head_dim] or flattened to [tokens, n_head*head_dim]
@@ -65,13 +67,21 @@ static inline int fill_paged_row(const RadArgs* a, R4DArgs* r, int expect_head_d
     const long long total_q  = q->shape[0];
     const long long num_seqs = bt->shape[0];
     if (num_seqs <= 0 || total_q <= 0 || head_dim <= 0) return R4D_NO(RAD_E_SHAPE);
-    if (r4d_numel(q) % (total_q * head_dim)) return R4D_NO(RAD_E_SHAPE);
-    const long long q_heads = r4d_numel(q) / (total_q * head_dim);
-    if (q_heads <= 0) return R4D_NO(RAD_E_SHAPE);
+    long long thd = 0;
+    const long long q_nel = r4d_numel(q);
+    if (q_nel <= 0 || !r4d_mul_ok(total_q, head_dim, &thd) || q_nel % thd)
+        return R4D_NO(RAD_E_SHAPE);
+    const long long q_heads = q_nel / thd;
+    long long qhd = 0, tqhd = 0;
+    if (q_heads <= 0 || !r4d_mul_ok(q_heads, head_dim, &qhd) ||
+        !r4d_mul_ok(total_q, qhd, &tqhd))
+        return R4D_NO(RAD_E_SHAPE);
     /* Ragged exactly when cu_seqlens is present; see the note above fill_paged. */
     const bool ragged = (cu != nullptr) && cu->data;
     if (ragged) {
-        if (cu->rank != 1 || cu->shape[0] != num_seqs + 1) return R4D_NO(RAD_E_SHAPE);
+        long long nsp1 = 0;
+        if (cu->rank != 1 || !r4d_add_ok(num_seqs, 1LL, &nsp1) || cu->shape[0] != nsp1)
+            return R4D_NO(RAD_E_SHAPE);
         if (!r4d_contig(cu)) return R4D_NO(RAD_E_STRIDE);
     } else if (total_q % num_seqs) {
         return R4D_NO(RAD_E_SHAPE);
@@ -83,12 +93,13 @@ static inline int fill_paged_row(const RadArgs* a, R4DArgs* r, int expect_head_d
     long long q_ld = 0;
     if (q_pitched && !r4d_contig(q)) {
         q_ld = r4d_row_pitch(q);
-        if (q_ld < q_heads * head_dim || q_ld % 4) return R4D_NO(RAD_E_STRIDE);
+        if (q_ld < qhd || q_ld % 4) return R4D_NO(RAD_E_STRIDE);
     } else if (!r4d_contig(q)) {
         return R4D_NO(RAD_E_STRIDE);
     }
     if (!r4d_contig(o)) return R4D_NO(RAD_E_STRIDE);
-    if (o->shape[0] != total_q || r4d_numel(o) != total_q * q_heads * head_dim)
+    const long long o_nel = r4d_numel(o);
+    if (o->shape[0] != total_q || o_nel <= 0 || o_nel != tqhd)
         return R4D_NO(RAD_E_SHAPE);
     if (su->shape[0] != num_seqs) return R4D_NO(RAD_E_SHAPE);
     if (!r4d_contig(bt) || !r4d_contig(su)) return R4D_NO(RAD_E_STRIDE);
@@ -96,11 +107,14 @@ static inline int fill_paged_row(const RadArgs* a, R4DArgs* r, int expect_head_d
     /* The KV cache is pitched (kv_block_stride, kv_head_stride), so a padded cache is legal.
      * Each (block, head) slot must be dense, because the kernel walks it with vector loads. */
     const long long block_size = kv->shape[2];
+    if (kv->shape[0] <= 0 || kv->shape[1] <= 0 || block_size <= 0) return R4D_NO(RAD_E_SHAPE);
     if (kv->stride[3] != 1) return R4D_NO(RAD_E_STRIDE);
     if (kv->stride[2] != row) return R4D_NO(RAD_E_STRIDE);
     if (kv->shape[3] != row) return R4D_NO(RAD_E_SHAPE);
-    /* The kernels divide q_heads by kv_heads for the GQA factor. */
-    if (kv->shape[1] <= 0) return R4D_NO(RAD_E_SHAPE);
+    long long min_kv_s1 = 0, min_kv_s0 = 0;
+    if (!r4d_mul_ok(block_size, row, &min_kv_s1) || kv->stride[1] < min_kv_s1 ||
+        !r4d_mul_ok(kv->shape[1], kv->stride[1], &min_kv_s0) || kv->stride[0] < min_kv_s0)
+        return R4D_NO(RAD_E_STRIDE);
 
     /* 16-byte alignment for 128-bit loads. */
     if (!r4d_aligned(q->data, 16) || !r4d_aligned(o->data, 16) || !r4d_aligned(kv->data, 16))
@@ -129,6 +143,16 @@ static inline int fill_paged_row(const RadArgs* a, R4DArgs* r, int expect_head_d
      * max_q_len, and total_q is a sum of lengths, so both are >= the true maximum. The min keeps
      * decode legal (band bound 10 * gqa 6 = 60 rows fits a 64-row workgroup; total_q alone would
      * be refused with -4). A loose bound only costs workgroups that exit on their first compare. */
+    const long long window_ll = r4d_geti_or(a, "window", 0);
+    const long long causal_ll = r4d_geti_or(a, "causal", 1);
+    long long mc = r4d_geti_or(a, "max_ctx", 0);
+    if (mc <= 0) {
+        if (!r4d_mul_ok(bt->shape[1], block_size, &mc)) return R4D_NO(RAD_E_SHAPE);
+    }
+    if (!r4d_i32_ok(total_q) || !r4d_i32_ok(q_heads) || !r4d_i32_ok(kv->shape[1]) ||
+        !r4d_i32_ok(head_dim) || !r4d_i32_ok(block_size) || !r4d_i32_ok(bt->shape[1]) ||
+        !r4d_i32_ok(window_ll) || !r4d_i32_ok(causal_ll) || !r4d_i32_ok(mc))
+        return R4D_NO(RAD_E_SHAPE);
     r->q_len       = (int)(total_q / num_seqs);
     if (ragged) {
         const long long band = r4d_geti_or(a, "q_len", total_q);
@@ -141,8 +165,8 @@ static inline int fill_paged_row(const RadArgs* a, R4DArgs* r, int expect_head_d
     r->max_blocks  = (int)bt->shape[1];
     r->kv_block_stride = (long)kv->stride[0];
     r->kv_head_stride  = (long)kv->stride[1];
-    r->window      = (int)r4d_geti_or(a, "window", 0);
-    r->causal      = (int)r4d_geti_or(a, "causal", 1);
+    r->window      = (int)window_ll;
+    r->causal      = (int)causal_ll;
     r->causal_seq  = nullptr;
 
     /* Softmax scale; defaults to 1/sqrt(head_dim). */
@@ -150,8 +174,6 @@ static inline int fill_paged_row(const RadArgs* a, R4DArgs* r, int expect_head_d
 
     /* max_ctx is the host-visible context bound for the split law (seqused_k is device-side).
      * Block-table width times block size is a safe upper bound. */
-    long long mc = r4d_geti_or(a, "max_ctx", 0);
-    if (mc <= 0) mc = (long long)r->max_blocks * block_size;
     r->max_ctx = (int)mc;
 
     /* Set by the caller from the tuned `splits`; 0 means libr4d's own split law. */

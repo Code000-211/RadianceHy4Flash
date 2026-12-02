@@ -19,7 +19,7 @@ struct Library {
     void* h;
     Library() {
         const char* home = std::getenv("RADIANCE_HOME");
-        h = dlopen((std::string(home ? home : "") + "/kernels/libr4d.so").c_str(),
+        h = dlopen((std::string(home ? home : "") + "/kernels/libr4d_hy4flash.so").c_str(),
                    RTLD_NOW | RTLD_LOCAL);
         if (!h) throw std::runtime_error(dlerror());
     }
@@ -139,7 +139,7 @@ void run(int M, int N, int K, const std::vector<std::array<int, 4>>& configs) {
 TEST(bf16_capacity_preserves_existing_kernel_selection) {
     if (!device()) SKIP("requires real device");
     rad::Registry r;
-    REQUIRE_EQ(r.load_dir(home() + "/kernels", {"libr4d", "libref"}), RAD_OK);
+    REQUIRE_EQ(r.load_dir(home() + "/kernels", {"libr4d_hy4flash", "libref"}), RAD_OK);
     // Nomic/Qwen projection widths, a narrow output, and a vision-style K tail. Enlarging
     // the row range must preserve the old small/prefill ladder, including its seam values.
     struct Case { int m, n, k; const char* name; };

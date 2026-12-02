@@ -33,6 +33,7 @@ static inline int r4d_raw_status(int rc, const char* file, int line) {
 static inline int seqs_of(const RadTensor* cu, int* out) {
     if (!cu || cu->rank != 1 || cu->shape[0] < 2) return R4D_NO(RAD_E_SHAPE);
     if (!r4d_contig(cu)) return R4D_NO(RAD_E_STRIDE);
+    if (cu->shape[0] - 1 > INT_MAX) return R4D_NO(RAD_E_SHAPE);
     *out = (int)(cu->shape[0] - 1);
     return RAD_OK;
 }
@@ -49,10 +50,21 @@ static inline int gdn_dims_ok(void) {
 /* Elements between consecutive `width`-wide rows: the second-to-last stride of a [.., heads, width]
  * tensor, or `width` for a dense flattened [tokens, heads*width] one. Negative otherwise. */
 static inline long long gn_row_pitch(const RadTensor* t, long long width) {
-    if (!t || t->rank < 1) return -1;
+    if (!t || t->rank < 1 || t->rank > RAD_MAX_RANK || width <= 0) return -1;
+    for (uint32_t i = 0; i < t->rank; ++i)
+        if (t->shape[i] <= 0) return -1;
+    if (t->rank == 1) return r4d_contig(t) ? width : -1;
     if (t->shape[t->rank - 1] == width) {
         if (t->stride[t->rank - 1] != 1) return -1;
-        return t->rank >= 2 ? t->stride[t->rank - 2] : width;
+        const long long pitch = t->stride[t->rank - 2];
+        if (pitch < width) return -1;
+        long long acc = pitch;
+        for (int i = (int)t->rank - 3; i >= 0; --i) {
+            if (__builtin_mul_overflow(acc, (long long)t->shape[i + 1], &acc)) return -1;
+            if (t->stride[i] < 0) return -1;
+            if (t->shape[i] != 1 && t->stride[i] != acc) return -1;
+        }
+        return pitch;
     }
     return r4d_contig(t) ? width : -1;
 }

@@ -28,7 +28,7 @@ import argparse, json, os, subprocess, sys, time, urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.environ.get("BUILD", "/src/build")
 MODELS = os.environ.get("MODELS", os.path.expanduser("~/models"))
-MODEL = os.environ.get("MODEL", "/models/qwen3.8-next-flash-fp8-iq4r-moe.rad")
+MODEL = os.environ.get("MODEL", "/models/hy4-flash-iqr-v4-u3.rad")
 OUT = os.environ.get("OUT", "/tmp/radiance-kv-multiturn")
 BASE = ["--model", MODEL, "--tp", "2", "--tp-wire", "exact", "--max-num-seqs", "2",
         "--max-model-len", "65536",
@@ -164,7 +164,7 @@ def run_arm(tag, port, flags):
             for _ in range(2):
                 try:
                     a = http(port, "/v1/chat/completions",
-                             {"model": "qwen4exp", "temperature": 0, "seed": 12345,
+                             {"model": "hy4-flash", "temperature": 0, "seed": 12345,
                               "max_tokens": MAX_TOKENS, "ignore_eos": True,
                               "chat_template_kwargs": {"enable_thinking": False}, "messages": msgs})
                     break

@@ -52,7 +52,8 @@ void Scheduler::queue_erase(std::vector<int32_t>& q, int32_t slot) {
 
 /* ------------------------------------------------------------------ init */
 int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCache* pc,
-                    const std::vector<BatchBuilder::RankIO>& ranks, const ChunkGeometry* geo) {
+                    const std::vector<BatchBuilder::RankIO>& ranks, const ChunkGeometry* geo,
+                    CvecCastState* cvec_cast) {
     if (!kv || !pc) return RAD_E_INVAL;
     prog_ = &prog;
     cfg_ = cfg;
@@ -328,7 +329,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     draft_est_.clear();
     draft_est_.reserve((size_t)cfg.max_seqs);
 
-    RAD_TRY(builder_.init(prog, cfg, geo_, kvgeom_, ranks));
+    RAD_TRY(builder_.init(prog, cfg, geo_, kvgeom_, ranks, cvec_cast));
     /* The builder's bound, not a second derivation: the block tables were sized for it. */
     ctx_limit_ = builder_.max_ctx();
     /* The pool's own bound on one sequence, searched once (can_ever_fit is monotonic in the
@@ -3205,6 +3206,7 @@ const RadBatch* Scheduler::step() {
             queue_insert(waiting_, s.slot);
         }
         plan_.reset();
+        group_ = ChunkGroup{};
         step_open_ = false;
         return nullptr;
     }
@@ -3549,6 +3551,10 @@ const RadBatch* Scheduler::step_next_locked() {
      * priority order. Walk that order to the chunk: what comes before it has its row in
      * plan_next_ already (it sampled a token, or was a last chunk) and takes its budget; what
      * comes after it is what busy_cap holds the chunk back for. */
+    int32_t pf_entry_idx = -1;
+    int64_t pf_ckpt = -1;
+    int32_t pf_ckpt_tok = -1;
+    int64_t pf_want = 0;
     if (pf_slot >= 0) {
         int64_t budget_at_pf = budget0, behind_dec = 0, behind_pf = 0;
         if (share_step) {
@@ -3618,11 +3624,10 @@ const RadBatch* Scheduler::step_next_locked() {
         n.is_prefill     = true;
         n.produces_token = (start + want >= target);
         n.ckpt_restore   = ps.ckpt_src;   /* consumed once by this step's chunk */
-        ps.ckpt_src      = -1;
-        ps.n_draft       = 0;
-        ps.sched_tokens  = (int32_t)want;
-        if (ps.req) { ps.req->n_draft = 0; ps.req->draft = nullptr; ps.req->draft_parent = nullptr; }
-        if (ckpt > 0) reserve_ckpt(n, pr, ckpt, (int32_t)(ckpt - start - 1));
+        pf_entry_idx = (int32_t)plan_next_.e.size();
+        pf_ckpt = ckpt;
+        pf_ckpt_tok = (int32_t)(ckpt - start - 1);
+        pf_want = want;
         /* step() plans the decode rows before the prompt chunks, so this row follows the decode
          * rows planned above (an admission, which the full step also places last, follows it). */
         plan_next_.e.push_back(n);
@@ -3633,9 +3638,12 @@ const RadBatch* Scheduler::step_next_locked() {
     /* The step after this one admits with what the running rows leave it: the same budget and
      * the same queue the full step would find. */
     int32_t admit_slot = -1;
+    int32_t admit_entry_idx = -1;
+    int32_t admit_prev_card = -1;
     if (admit_head) {
         const int32_t slot = waiting_[0];
         SchedReq& s = *reqs_[(size_t)slot];
+        admit_prev_card = s.card;
         const int64_t room = budget0 - plan_next_.n_tok;
         const int64_t areserve =
             share_step && !s.req->embed && waiting_.size() > 1 &&
@@ -3667,18 +3675,24 @@ const RadBatch* Scheduler::step_next_locked() {
         n.is_prefill     = true;
         n.produces_token = (r.n_computed + s.sched_tokens >= s.seq_len());
         n.ckpt_restore   = s.ckpt_src;
-        s.ckpt_src       = -1;
-        r.n_draft        = 0;
-        r.draft          = nullptr;
-        r.draft_parent   = nullptr;
-        if (s.pending_ckpt > 0)
-            reserve_ckpt(n, r, s.pending_ckpt, (int32_t)(s.pending_ckpt - r.n_computed - 1));
-        s.entry = (int32_t)plan_next_.e.size();
+        admit_entry_idx = (int32_t)plan_next_.e.size();
+        s.entry_next = admit_entry_idx;
         plan_next_.e.push_back(n);
         plan_next_.n_tok += s.sched_tokens;
         queue_insert(running_, slot);
         queue_erase(waiting_, slot);
         admit_slot = slot;
+    }
+
+    if (pf_entry_idx >= 0 && pf_ckpt > 0) {
+        SchedReq& ps = *reqs_[(size_t)pf_slot];
+        reserve_ckpt(plan_next_.e[(size_t)pf_entry_idx], *ps.req, pf_ckpt, pf_ckpt_tok);
+    }
+    if (admit_entry_idx >= 0) {
+        SchedReq& asr = *reqs_[(size_t)admit_slot];
+        if (asr.pending_ckpt > 0)
+            reserve_ckpt(plan_next_.e[(size_t)admit_entry_idx], *asr.req, asr.pending_ckpt,
+                         (int32_t)(asr.pending_ckpt - asr.req->n_computed - 1));
     }
 
     plan_next_.phase        = plan_next_.e.size() > n_dec ? RAD_PHASE_MIXED : RAD_PHASE_DECODE;
@@ -3698,20 +3712,45 @@ const RadBatch* Scheduler::step_next_locked() {
     }
     const RadBatch* b = builder_.build(plan_next_, *kv_, step_);
     if (!b) {
-        /* A failed staging hands the admission back to the queue, as step() does. */
+        /* A failed staging hands the admission back to the queue, as step() does, and rolls back
+         * checkpoint counters and admission state cleanly. */
         for (StepEntry& e : plan_next_.e) {
+            if (e.ckpt_slot >= 0 && m_.checkpoints_written > 0) --m_.checkpoints_written;
             SchedReq& s = *reqs_[(size_t)e.slot];
             s.entry_next = -1;
             if (e.slot != admit_slot) continue;
             if (e.ckpt_restore >= 0) undo_hit(s);
+            if (admit_prev_card < 0 && s.card >= 0) {
+                free_cards_.push_back(s.card);
+                s.card = -1;
+            }
             s.running = false;
+            s.sched_tokens = 0;
+            s.pending_ckpt = -1;
             s.req->state = ReqState::Waiting;
+            if (m_.admitted > 0) --m_.admitted;
             queue_erase(running_, s.slot);
             queue_insert(waiting_, s.slot);
             admit_slot = -1;
         }
         plan_next_.reset();
         return nullptr;
+    }
+    if (pf_slot >= 0) {
+        SchedReq& ps = *reqs_[(size_t)pf_slot];
+        ps.ckpt_src     = -1;
+        ps.n_draft      = 0;
+        ps.sched_tokens = (int32_t)pf_want;
+        if (ps.req) { ps.req->n_draft = 0; ps.req->draft = nullptr; ps.req->draft_parent = nullptr; }
+    }
+    if (admit_slot >= 0) {
+        SchedReq& asr = *reqs_[(size_t)admit_slot];
+        asr.ckpt_src = -1;
+        if (asr.req) {
+            asr.req->n_draft      = 0;
+            asr.req->draft        = nullptr;
+            asr.req->draft_parent = nullptr;
+        }
     }
     for (size_t i = 0; i < plan_next_.e.size(); ++i)
         reqs_[(size_t)plan_next_.e[i].slot]->entry_next = (int32_t)i;

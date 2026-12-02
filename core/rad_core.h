@@ -805,8 +805,8 @@ struct Request {
 
     /* Words the plugin reads on the step that samples the prompt's first token
      * (RadBatch::plugin_words): word 0 is the engine's, the rest the caller's. At most
-     * Program::plugin_words of them, which the server checks before submission; clef's are laid
-     * out by abi/rad_clef.h. Empty for every other request. */
+     * Program::plugin_words of them, which the server checks before submission. Empty for every
+     * other request. */
     std::vector<int32_t> plugin_words;
 
     /* An embedding request: the whole prompt in one step, never split (a bidirectional encoder

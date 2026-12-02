@@ -24,7 +24,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="${BUILD:-$ROOT/build}"
-MODEL="${MODEL:-/models/qwen3.8-next-flash-fp8-iq4r-moe.rad}"
+MODEL="${MODEL:-/models/hy4-flash-iqr-v4-u3.rad}"
 PORT="${PORT:-8124}"
 OUT="${OUT:-/tmp/radiance-kv-union}"
 # The measurement arms climb 32768 -> 131072 tokens (8 192 -> 32 768 blocks of 4), starting at the
@@ -127,7 +127,7 @@ run_arm() {  local arm="$1" prompt="$2" ctx="$3" maxtok="$4"; shift 4
 
   local prompt_text
   prompt_text=$(cat "$prompt")
-  printf '{"model":"qwen4exp","temperature":0,"seed":%s,"max_tokens":%s,"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":"%s"}]}' \
+  printf '{"model":"hy4-flash","temperature":0,"seed":%s,"max_tokens":%s,"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":"%s"}]}' \
     "$SEED" "$maxtok" "$prompt_text" > "$req"
   # The wall time of the answer: time_starttransfer is the first token, i.e. the prefill's cost, on
   # an arm that succeeds; a failed arm reports the time to the refusal, which is the whole prefill.

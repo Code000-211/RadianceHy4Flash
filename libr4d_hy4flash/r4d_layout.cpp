@@ -24,10 +24,31 @@
 #include "r4d_par.h"
 #include "r4d_enc.h"
 
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <vector>
+
+namespace {
+inline bool l_mul_ok(long long a, long long b, long long* out) {
+    if (a < 0 || b < 0) return false;
+    return !__builtin_mul_overflow(a, b, out);
+}
+inline bool l_mul3_ok(long long a, long long b, long long c, long long* out) {
+    long long ab = 0;
+    return l_mul_ok(a, b, &ab) && l_mul_ok(ab, c, out);
+}
+inline bool l_numel_ok(const RadTensor& t, long long* out) {
+    if (t.rank > RAD_MAX_RANK) return false;
+    long long n = 1;
+    for (uint32_t i = 0; i < t.rank; ++i) {
+        if (t.shape[i] < 0 || !l_mul_ok(n, t.shape[i], &n)) return false;
+    }
+    *out = n;
+    return true;
+}
+}  /* namespace */
 
 /* ------------------------------------------------------------------ half-precision
  *
@@ -305,7 +326,10 @@ int sz_layout(const WGeom& g, const RadEncoding* enc, const int* sel, const RadT
         return RAD_E_SHAPE;
     for (int i = 0; i < n; ++i)
         if (!dims(pl[i], g.N, nsz)) return RAD_E_SHAPE;
-    fill(out, tag, dt, g.N / R4D_NTILE, nsz * R4D_NTILE, g.N * nsz * bytes_each);
+    long long r1 = 0, bytes = 0;
+    if (!l_mul_ok(nsz, R4D_NTILE, &r1) || !l_mul3_ok(g.N, nsz, (long long)bytes_each, &bytes))
+        return RAD_E_SHAPE;
+    fill(out, tag, dt, g.N / R4D_NTILE, r1, bytes);
     return RAD_OK;
 }
 
@@ -393,8 +417,9 @@ int w4_enc_layout(const RadParam* p, int n_p, int operand, const RadEncoding* en
                          R4D_DT_W4_SZ, 4, out);
     if (operand != Q_B) return RAD_E_UNSUPPORTED;
     if (!selects(enc, sel, n, "codes") || !dims(pl[0], g.N, g.K)) return RAD_E_SHAPE;
-    fill(out, asym ? "r4d.w4u.frag.g128" : "r4d.w4.frag.g128", R4D_DT_W4_FRAG, g.N, g.K,
-         g.N * g.K / 2);
+    long long bytes = 0;
+    if (!l_mul_ok(g.N, g.K / 2, &bytes)) return RAD_E_SHAPE;
+    fill(out, asym ? "r4d.w4u.frag.g128" : "r4d.w4.frag.g128", R4D_DT_W4_FRAG, g.N, g.K, bytes);
     return RAD_OK;
 }
 
@@ -424,10 +449,10 @@ extern "C" int r4d_rad_relayout_w4(const RadParam* p, int n_p, int operand, cons
     WGeom g;
     const int rc = w4_enc_layout(p, n_p, operand, enc, sel, pl, n, &L, &g);
     if (rc != RAD_OK) return rc;
-    if (dst_bytes != L.bytes) return RAD_E_SHAPE;
+    const bool asym = operand == Q_BSCALE && w4_asym(p, n_p);
+    if (!dst || dst_bytes != L.bytes || !pl[0].data || (asym && !pl[1].data)) return RAD_E_SHAPE;
     std::memset(dst, 0, (size_t)dst_bytes);
     if (operand == Q_BSCALE) {
-        const bool asym = w4_asym(p, n_p);
         /* A rotated (ParoQuant) grid's zero must fit a 4-bit code. */
         if (asym && std::strncmp(enc->transform, "givens", RAD_ENC_STR) == 0 &&
             !sz_zeros_fit(g, pl[1], 4)) return RAD_E_FORMAT;
@@ -454,9 +479,10 @@ extern "C" int r4d_rad_unrelayout_w4(const RadParam* p, int n_p, int operand,
     WGeom g;
     const int rc = w4_enc_layout(p, n_p, operand, enc, sel, pl, n, &L, &g);
     if (rc != RAD_OK) return rc;
-    if (src_bytes != L.bytes) return RAD_E_SHAPE;
+    const bool asym = operand == Q_BSCALE && w4_asym(p, n_p);
+    if (!src || src_bytes != L.bytes || !pl[0].data || (asym && !pl[1].data)) return RAD_E_SHAPE;
     if (operand == Q_BSCALE) {
-        sz_read(g, (const uint32_t*)src, pl, w4_asym(p, n_p));
+        sz_read(g, (const uint32_t*)src, pl, asym);
         return RAD_OK;
     }
     const uint32_t* wq = (const uint32_t*)src;
@@ -497,7 +523,9 @@ int w5_enc_layout(const RadParam* p, int n_p, int operand, const RadEncoding* en
         return sz_layout(g, enc, sel, pl, n, true, "r4d.w5.sz.g128", R4D_DT_W4_SZ, 4, out);
     if (operand != Q_B) return RAD_E_UNSUPPORTED;
     if (!selects(enc, sel, n, "codes") || !dims(pl[0], g.N, g.K)) return RAD_E_SHAPE;
-    fill(out, "r4d.w5.frag.g128", R4D_DT_W4_FRAG, g.N, g.K, g.N * g.K * 5 / 8);
+    long long bytes = 0;
+    if (!l_mul3_ok(g.N, g.K / 8, 5LL, &bytes)) return RAD_E_SHAPE;
+    fill(out, "r4d.w5.frag.g128", R4D_DT_W4_FRAG, g.N, g.K, bytes);
     return RAD_OK;
 }
 }  /* namespace */
@@ -514,7 +542,8 @@ extern "C" int r4d_rad_relayout_w5(const RadParam* p, int n_p, int operand, cons
     WGeom g;
     const int rc = w5_enc_layout(p, n_p, operand, enc, sel, pl, n, &L, &g);
     if (rc != RAD_OK) return rc;
-    if (dst_bytes != L.bytes) return RAD_E_SHAPE;
+    if (!dst || dst_bytes != L.bytes || !pl[0].data || (operand == Q_BSCALE && !pl[1].data))
+        return RAD_E_SHAPE;
     std::memset(dst, 0, (size_t)dst_bytes);
     if (operand == Q_BSCALE) {
         if (!sz_zeros_fit(g, pl[1], 5)) return RAD_E_FORMAT;
@@ -550,7 +579,8 @@ extern "C" int r4d_rad_unrelayout_w5(const RadParam* p, int n_p, int operand, co
     WGeom g;
     const int rc = w5_enc_layout(p, n_p, operand, enc, sel, pl, n, &L, &g);
     if (rc != RAD_OK) return rc;
-    if (src_bytes != L.bytes) return RAD_E_SHAPE;
+    if (!src || src_bytes != L.bytes || !pl[0].data || (operand == Q_BSCALE && !pl[1].data))
+        return RAD_E_SHAPE;
     if (operand == Q_BSCALE) {
         sz_read(g, (const uint32_t*)src, pl, true);
         return RAD_OK;
@@ -600,7 +630,9 @@ int gd_geom(const RadParam* p, int n_p, const RadEncoding* enc, const int* sel, 
     *K = r4d_pgeti_or(p, n_p, "n", 0);
     *P = r4d_pgeti_or(p, n_p, "parts", 1);
     if (*K <= 0 || *K % GD_GROUP || *P < 1) return RAD_E_SHAPE;
-    if (!dims(pl[0], *P * (*K / GD_GROUP), GD_GROUP * GD_GROUP) || pl[0].dtype != RAD_F16) return RAD_E_SHAPE;
+    long long pk_grp = 0;
+    if (!l_mul_ok(*P, *K / GD_GROUP, &pk_grp)) return RAD_E_SHAPE;
+    if (!dims(pl[0], pk_grp, GD_GROUP * GD_GROUP) || pl[0].dtype != RAD_F16) return RAD_E_SHAPE;
     return RAD_OK;
 }
 }  /* namespace */
@@ -612,7 +644,9 @@ extern "C" int r4d_rad_layout_gdense(const RadParam* p, int n_p, int operand, co
     long long P, K;
     const int rc = gd_geom(p, n_p, enc, sel, pl, n, &P, &K);
     if (rc != RAD_OK) return rc;
-    fill(out, "r4d.givens.dense.g128", RAD_F16, P * K, GD_GROUP, P * K * GD_GROUP * 2);
+    long long r0 = 0, bytes = 0;
+    if (!l_mul_ok(P, K, &r0) || !l_mul3_ok(r0, GD_GROUP, 2LL, &bytes)) return RAD_E_SHAPE;
+    fill(out, "r4d.givens.dense.g128", RAD_F16, r0, GD_GROUP, bytes);
     return RAD_OK;
 }
 
@@ -622,7 +656,7 @@ extern "C" int r4d_rad_relayout_gdense(const RadParam* p, int n_p, int operand, 
     RadLayout L;
     int rc = r4d_rad_layout_gdense(p, n_p, operand, enc, sel, pl, n, &L);
     if (rc != RAD_OK) return rc;
-    if (dst_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
+    if (!dst || dst_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
     std::memcpy(dst, pdata(pl[0]), (size_t)L.bytes);
     return RAD_OK;
 }
@@ -646,8 +680,9 @@ int w8_enc_layout(const RadParam* p, int n_p, int operand, const RadEncoding* en
                    : sz_layout(g, enc, sel, pl, n, false, "r4d.w8a8.s.g128", R4D_DT_W8_S, 2, out);
     if (operand != Q_B) return RAD_E_UNSUPPORTED;
     if (!selects(enc, sel, n, "codes") || !dims(pl[0], g.N, g.K)) return RAD_E_SHAPE;
-    fill(out, a16 ? "r4d.w8a16.frag.g128" : "r4d.w8a8.frag.g128", R4D_DT_W8_FRAG, g.N, g.K,
-         g.N * g.K);
+    long long bytes = 0;
+    if (!l_mul_ok(g.N, g.K, &bytes)) return RAD_E_SHAPE;
+    fill(out, a16 ? "r4d.w8a16.frag.g128" : "r4d.w8a8.frag.g128", R4D_DT_W8_FRAG, g.N, g.K, bytes);
     return RAD_OK;
 }
 
@@ -666,7 +701,7 @@ int w8_relayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
     WGeom g;
     const int rc = w8_enc_layout(p, n_p, operand, enc, sel, pl, n, &L, &g, a16);
     if (rc != RAD_OK) return rc;
-    if (dst_bytes != L.bytes) return RAD_E_SHAPE;
+    if (!dst || dst_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
     std::memset(dst, 0, (size_t)dst_bytes);
     if (operand == Q_BSCALE) {
         if (a16) {
@@ -731,7 +766,9 @@ int w2_enc_layout(const RadParam* p, int n_p, int operand, const RadEncoding* en
         return sz_layout(g, enc, sel, pl, n, true, "r4d.w2a8.sz.g128", R4D_DT_W4_SZ, 4, out);
     if (operand != Q_B) return RAD_E_UNSUPPORTED;
     if (!selects(enc, sel, n, "codes") || !dims(pl[0], g.N, g.K)) return RAD_E_SHAPE;
-    fill(out, "r4d.w2a8.frag.g128", R4D_DT_W2_FRAG, g.N, g.K, g.N * g.K / 4);
+    long long bytes = 0;
+    if (!l_mul_ok(g.N, g.K / 4, &bytes)) return RAD_E_SHAPE;
+    fill(out, "r4d.w2a8.frag.g128", R4D_DT_W2_FRAG, g.N, g.K, bytes);
     return RAD_OK;
 }
 
@@ -759,7 +796,8 @@ extern "C" int r4d_rad_relayout_w2a8(const RadParam* p, int n_p, int operand,
     WGeom g;
     const int rc = w2_enc_layout(p, n_p, operand, enc, sel, pl, n, &L, &g);
     if (rc != RAD_OK) return rc;
-    if (dst_bytes != L.bytes) return RAD_E_SHAPE;
+    if (!dst || dst_bytes != L.bytes || !pl[0].data || (operand == Q_BSCALE && !pl[1].data))
+        return RAD_E_SHAPE;
     if (operand == Q_BSCALE) {
         std::memset(dst, 0, (size_t)dst_bytes);
         sz_write(g, pl, -1, (uint32_t*)dst);
@@ -785,7 +823,8 @@ extern "C" int r4d_rad_unrelayout_w2a8(const RadParam* p, int n_p, int operand,
     WGeom g;
     const int rc = w2_enc_layout(p, n_p, operand, enc, sel, pl, n, &L, &g);
     if (rc != RAD_OK) return rc;
-    if (src_bytes != L.bytes) return RAD_E_SHAPE;
+    if (!src || src_bytes != L.bytes || !pl[0].data || (operand == Q_BSCALE && !pl[1].data))
+        return RAD_E_SHAPE;
     if (operand == Q_BSCALE) {
         sz_read(g, (const uint32_t*)src, pl, true);
         return RAD_OK;
@@ -841,13 +880,20 @@ int mx_enc_layout(const RadParam* p, int n_p, int operand, const RadEncoding* en
     const long long nblk = g.K / R4D_MXFP4_GROUP;
     if (operand == Q_BSCALE || operand == Q_BREF) {
         if (!selects(enc, sel, n, "scale") || !dims(pl[0], g.N, nblk)) return RAD_E_SHAPE;
-        if (operand == Q_BSCALE) fill(out, "r4d.mxfp4.e8m0", R4D_DT_E8M0, nblk, g.N, nblk * g.N);
-        else                     fill(out, "r4d.mxfp4.wref", R4D_DT_E8M0, g.N, 1, g.N);
+        if (operand == Q_BSCALE) {
+            long long sb = 0;
+            if (!l_mul_ok(nblk, g.N, &sb)) return RAD_E_SHAPE;
+            fill(out, "r4d.mxfp4.e8m0", R4D_DT_E8M0, nblk, g.N, sb);
+        } else {
+            fill(out, "r4d.mxfp4.wref", R4D_DT_E8M0, g.N, 1, g.N);
+        }
         return RAD_OK;
     }
     if (operand != Q_B) return RAD_E_UNSUPPORTED;
     if (!selects(enc, sel, n, "codes") || !dims(pl[0], g.N, g.K)) return RAD_E_SHAPE;
-    fill(out, "r4d.mxfp4.frag.g32", R4D_DT_MXFP4_FRAG, g.N, g.K, g.N * g.K / 2);
+    long long bytes = 0;
+    if (!l_mul_ok(g.N, g.K / 2, &bytes)) return RAD_E_SHAPE;
+    fill(out, "r4d.mxfp4.frag.g32", R4D_DT_MXFP4_FRAG, g.N, g.K, bytes);
     return RAD_OK;
 }
 
@@ -866,7 +912,7 @@ extern "C" int r4d_rad_relayout_mxfp4(const RadParam* p, int n_p, int operand,
     WGeom g;
     const int rc = mx_enc_layout(p, n_p, operand, enc, sel, pl, n, &L, &g);
     if (rc != RAD_OK) return rc;
-    if (dst_bytes != L.bytes) return RAD_E_SHAPE;
+    if (!dst || dst_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
     const long long nblk = g.K / R4D_MXFP4_GROUP;
     uint8_t* d = (uint8_t*)dst;
     if (operand == Q_BSCALE || operand == Q_BREF) {
@@ -949,11 +995,14 @@ int moew4_enc_layout(const RadParam* p, int n_p, int operand, const RadEncoding*
     if (gout) *gout = g;
     if (operand == Q_BSCALE) {
         if (g64) {
+            long long sr1 = 0, sbytes = 0;
+            if (!l_mul_ok(g64, g.K / g.group, &sr1) || !l_mul_ok(g.N, sr1, &sbytes))
+                return RAD_E_SHAPE;
             if (!selects(enc, sel, n, "scale", "scale.1") ||
-                !dims(pl[0], g.N, g64 * g.K / g.group) || !dims(pl[1], 1, 1))
+                !dims(pl[0], g.N, sr1) || !dims(pl[1], 1, 1))
                 return RAD_E_SHAPE;
             fill(out, g64 == 4 ? "r4d.moew4nh32.s" : "r4d.moew4nh64.s", RAD_F8E4M3, g.N,
-                 g64 * g.K / g.group, g.N * g64 * g.K / g.group);
+                 sr1, sbytes);
             return RAD_OK;
         }
         if (!selects(enc, sel, n, "scale") || !dims(pl[0], g.N, g.K / g.group)) return RAD_E_SHAPE;
@@ -966,17 +1015,23 @@ int moew4_enc_layout(const RadParam* p, int n_p, int operand, const RadEncoding*
     if (!dims(pl[0], g.N, g.K)) return RAD_E_SHAPE;
     if (!g64 && (g.N % 16 || g.K % 64)) return RAD_E_SHAPE;
     if (w6) {
-        fill(out, "r4d.moew6nh64.w", R4D_DT_MOEW6, g.N, g.K, g.N * (g.K / 4) * 3);
+        long long bytes = 0;
+        if (g.K % 4 != 0 || !l_mul3_ok(g.N, g.K / 4, 3LL, &bytes)) return RAD_E_SHAPE;
+        fill(out, "r4d.moew6nh64.w", R4D_DT_MOEW6, g.N, g.K, bytes);
         return RAD_OK;
     }
     if (w5) {
-        fill(out, "r4d.moew5nh64.w", R4D_DT_MOEW5, g.N, g.K, g.N * (g.K / 8) * 5);
+        long long bytes = 0;
+        if (g.K % 8 != 0 || !l_mul3_ok(g.N, g.K / 8, 5LL, &bytes)) return RAD_E_SHAPE;
+        fill(out, "r4d.moew5nh64.w", R4D_DT_MOEW5, g.N, g.K, bytes);
         return RAD_OK;
     }
+    long long bytes = 0;
+    if (g.K % 2 != 0 || !l_mul_ok(g.N, g.K / 2, &bytes)) return RAD_E_SHAPE;
     fill(out, g64 == 4 ? "r4d.moew4nh32.w" : g64 ? "r4d.moew4nh64.w"
                     : nl ? "r4d.moew4nh.w.t16k64.g128"
                     : moe_w4_rot(p, n_p) ? "r4d.moew4h.w.t16k64.g128" : "r4d.moew4.w.t16k64.g128",
-         R4D_DT_MOEW4, g.N, g.K, g.N * g.K / 2);
+         R4D_DT_MOEW4, g.N, g.K, bytes);
     return RAD_OK;
 }
 
@@ -1181,6 +1236,10 @@ int moew4_relayout_by(MoeViewFn view, const RadParam* p, int n_p, int operand,
     if (rc == RAD_OK) rc = moew4_enc_layout(v.p, v.n, v.operand, enc, sel, pl, n, &L, &g);
     if (rc != RAD_OK) return rc;
     if (dst_bytes != L.bytes) return RAD_E_SHAPE;
+    if (!dst || !pl[0].data) return RAD_E_INVAL;
+    if ((v.operand == Q_BSCALE || moe_w6(v.p, v.n) || moe_w5(v.p, v.n) || moe_w4_nl(v.p, v.n)) &&
+        !pl[1].data)
+        return RAD_E_INVAL;
     if (v.operand == Q_BSCALE) {                     /* g64 forms: the second level is fixed */
         float s2 = 0.0f;
         std::memcpy(&s2, pdata(pl[1]), sizeof s2);
@@ -1220,6 +1279,10 @@ int moew4_unrelayout_by(MoeViewFn view, const RadParam* p, int n_p, int operand,
     if (rc == RAD_OK) rc = moew4_enc_layout(v.p, v.n, v.operand, enc, sel, pl, n, &L, &g);
     if (rc != RAD_OK) return rc;
     if (src_bytes != L.bytes) return RAD_E_SHAPE;
+    if (!src || !pl[0].data) return RAD_E_INVAL;
+    if ((v.operand == Q_BSCALE || moe_w6(v.p, v.n) || moe_w5(v.p, v.n) || moe_w4_nl(v.p, v.n)) &&
+        !pl[1].data)
+        return RAD_E_INVAL;
     if (v.operand == Q_BSCALE) {
         std::memcpy(pl[0].data, src, (size_t)L.bytes);
         std::memcpy(pl[1].data, &kW4G64Scale, sizeof kW4G64Scale);
@@ -1319,8 +1382,9 @@ int conv_geom(const RadParam* p, int n_p, const RadTensor* pl, int n, long long*
     *cin = r4d_pgeti_or(p, n_p, "cin", 0);
     *k = r4d_pgeti_or(p, n_p, "k", 0);
     if (n != 1 || !pl || *cout <= 0 || *cin <= 0 || *k <= 0) return RAD_E_SHAPE;
-    if (pl[0].dtype != RAD_BF16 || pl[0].rank != 2 ||
-        pl[0].shape[0] * pl[0].shape[1] != *cout * *cin * *k * *k)
+    long long kk = 0, cikk = 0, want = 0, have = 0;
+    if (!l_mul_ok(*k, *k, &kk) || !l_mul_ok(*cin, kk, &cikk) || !l_mul_ok(*cout, cikk, &want) ||
+        pl[0].dtype != RAD_BF16 || pl[0].rank != 2 || !l_numel_ok(pl[0], &have) || have != want)
         return RAD_E_SHAPE;
     return RAD_OK;
 }
@@ -1336,7 +1400,11 @@ extern "C" int r4d_rad_layout_conv_tap(const RadParam* p, int n_p, int operand,
     long long co, ci, k;
     const int rc = conv_geom(p, n_p, pl, n, &co, &ci, &k);
     if (rc != RAD_OK) return rc;
-    fill(out, "r4d.conv.tap_major", RAD_BF16, co, k * k * ci, co * k * k * ci * 2);
+    long long kk = 0, r1 = 0, tot = 0, bytes = 0;
+    if (!l_mul_ok(k, k, &kk) || !l_mul_ok(kk, ci, &r1) || !l_mul_ok(co, r1, &tot) ||
+        !l_mul_ok(tot, 2LL, &bytes))
+        return RAD_E_SHAPE;
+    fill(out, "r4d.conv.tap_major", RAD_BF16, co, r1, bytes);
     return RAD_OK;
 }
 
@@ -1347,9 +1415,10 @@ extern "C" int r4d_rad_relayout_conv_tap(const RadParam* p, int n_p, int operand
     RadLayout L;
     const int rc = r4d_rad_layout_conv_tap(p, n_p, operand, enc, sel, pl, n, &L);
     if (rc != RAD_OK) return rc;
-    if (dst_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
+    if (!dst || dst_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
     long long co, ci, k;
-    conv_geom(p, n_p, pl, n, &co, &ci, &k);
+    const int grc = conv_geom(p, n_p, pl, n, &co, &ci, &k);
+    if (grc != RAD_OK) return grc;
     const uint16_t* s = (const uint16_t*)pl[0].data;
     uint16_t* d = (uint16_t*)dst;
     const long long kk = k * k;
@@ -1371,9 +1440,10 @@ extern "C" int r4d_rad_unrelayout_conv_tap(const RadParam* p, int n_p, int opera
     RadLayout L;
     const int rc = r4d_rad_layout_conv_tap(p, n_p, operand, enc, sel, pl, n, &L);
     if (rc != RAD_OK) return rc;
-    if (src_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
+    if (!src || src_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
     long long co, ci, k;
-    conv_geom(p, n_p, pl, n, &co, &ci, &k);
+    const int grc = conv_geom(p, n_p, pl, n, &co, &ci, &k);
+    if (grc != RAD_OK) return grc;
     const uint16_t* s = (const uint16_t*)src;
     uint16_t* d = (uint16_t*)pl[0].data;
     const long long kk = k * k;
@@ -1397,8 +1467,9 @@ int conv3d_geom(const RadParam* p, int n_p, const RadTensor* pl, int n, long lon
     *cin = r4d_pgeti_or(p, n_p, "cin", 0);
     const long long k = r4d_pgeti_or(p, n_p, "k", 0), kt = r4d_pgeti_or(p, n_p, "kt", 0);
     if (n != 1 || !pl || *cout <= 0 || *cin <= 0 || k <= 0 || kt <= 0) return RAD_E_SHAPE;
-    *taps = kt * k * k;
-    if (pl[0].dtype != RAD_BF16 || rad_tensor_numel(&pl[0]) != *cout * *cin * *taps)
+    long long want = 0, have = 0;
+    if (!l_mul3_ok(kt, k, k, taps) || !l_mul3_ok(*cout, *cin, *taps, &want) ||
+        pl[0].dtype != RAD_BF16 || !l_numel_ok(pl[0], &have) || have != want)
         return RAD_E_SHAPE;
     return RAD_OK;
 }
@@ -1414,7 +1485,10 @@ extern "C" int r4d_rad_layout_conv3d_tap(const RadParam* p, int n_p, int operand
     long long co, ci, taps;
     const int rc = conv3d_geom(p, n_p, pl, n, &co, &ci, &taps);
     if (rc != RAD_OK) return rc;
-    fill(out, "r4d.conv3d.tap_major", RAD_BF16, co, taps * ci, co * taps * ci * 2);
+    long long r1 = 0, tot = 0, bytes = 0;
+    if (!l_mul_ok(taps, ci, &r1) || !l_mul_ok(co, r1, &tot) || !l_mul_ok(tot, 2LL, &bytes))
+        return RAD_E_SHAPE;
+    fill(out, "r4d.conv3d.tap_major", RAD_BF16, co, r1, bytes);
     return RAD_OK;
 }
 
@@ -1425,9 +1499,10 @@ extern "C" int r4d_rad_relayout_conv3d_tap(const RadParam* p, int n_p, int opera
     RadLayout L;
     const int rc = r4d_rad_layout_conv3d_tap(p, n_p, operand, enc, sel, pl, n, &L);
     if (rc != RAD_OK) return rc;
-    if (dst_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
+    if (!dst || dst_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
     long long co, ci, taps;
-    conv3d_geom(p, n_p, pl, n, &co, &ci, &taps);
+    const int grc = conv3d_geom(p, n_p, pl, n, &co, &ci, &taps);
+    if (grc != RAD_OK) return grc;
     const uint16_t* s = (const uint16_t*)pl[0].data;
     uint16_t* d = (uint16_t*)dst;
     for (long long o = 0; o < co; ++o)
@@ -1444,9 +1519,10 @@ extern "C" int r4d_rad_unrelayout_conv3d_tap(const RadParam* p, int n_p, int ope
     RadLayout L;
     const int rc = r4d_rad_layout_conv3d_tap(p, n_p, operand, enc, sel, pl, n, &L);
     if (rc != RAD_OK) return rc;
-    if (src_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
+    if (!src || src_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
     long long co, ci, taps;
-    conv3d_geom(p, n_p, pl, n, &co, &ci, &taps);
+    const int grc = conv3d_geom(p, n_p, pl, n, &co, &ci, &taps);
+    if (grc != RAD_OK) return grc;
     const uint16_t* s = (const uint16_t*)src;
     uint16_t* d = (uint16_t*)pl[0].data;
     for (long long o = 0; o < co; ++o)
@@ -1470,7 +1546,10 @@ int conv1d_geom(const RadParam* p, int n_p, const RadTensor* pl, int n, long lon
     *cin = r4d_pgeti_or(p, n_p, "cin", 0);
     *k = r4d_pgeti_or(p, n_p, "k", 0);
     if (n != 1 || !pl || *cout <= 0 || *cin <= 0 || *k <= 0) return RAD_E_SHAPE;
-    if (pl[0].dtype != RAD_BF16 || rad_tensor_numel(&pl[0]) != *cout * *cin * *k) return RAD_E_SHAPE;
+    long long want = 0, have = 0;
+    if (!l_mul3_ok(*cout, *cin, *k, &want) || pl[0].dtype != RAD_BF16 ||
+        !l_numel_ok(pl[0], &have) || have != want)
+        return RAD_E_SHAPE;
     return RAD_OK;
 }
 /* The transposed convolution's kernel is `k` = 2 stride (the default) or stride: `taps` = k /
@@ -1480,11 +1559,15 @@ int convt_geom(const RadParam* p, int n_p, const RadTensor* pl, int n, long long
     *cout = r4d_pgeti_or(p, n_p, "cout", 0);
     *cin = r4d_pgeti_or(p, n_p, "cin", 0);
     *s = r4d_pgeti_or(p, n_p, "stride", 0);
-    const long long k = r4d_pgeti_or(p, n_p, "k", 2 * *s);
-    if (n != 1 || !pl || *cout <= 0 || *cin <= 0 || *s <= 0 || (k != *s && k != 2 * *s))
-        return RAD_E_SHAPE;
+    if (n != 1 || !pl || *cout <= 0 || *cin <= 0 || *s <= 0) return RAD_E_SHAPE;
+    long long s2 = 0;
+    if (!l_mul_ok(2LL, *s, &s2)) return RAD_E_SHAPE;
+    const long long k = r4d_pgeti_or(p, n_p, "k", s2);
+    if (k != *s && k != s2) return RAD_E_SHAPE;
     *taps = k / *s;
-    if (pl[0].dtype != RAD_BF16 || rad_tensor_numel(&pl[0]) != *cin * *cout * k)
+    long long want = 0, have = 0;
+    if (!l_mul3_ok(*cin, *cout, k, &want) || pl[0].dtype != RAD_BF16 ||
+        !l_numel_ok(pl[0], &have) || have != want)
         return RAD_E_SHAPE;
     return RAD_OK;
 }
@@ -1500,7 +1583,10 @@ extern "C" int r4d_rad_layout_conv1d_tap(const RadParam* p, int n_p, int operand
     long long co, ci, k;
     const int rc = conv1d_geom(p, n_p, pl, n, &co, &ci, &k);
     if (rc != RAD_OK) return rc;
-    fill(out, "r4d.conv1d.tap_major", RAD_BF16, co, k * ci, co * k * ci * 2);
+    long long r1 = 0, tot = 0, bytes = 0;
+    if (!l_mul_ok(k, ci, &r1) || !l_mul_ok(co, r1, &tot) || !l_mul_ok(tot, 2LL, &bytes))
+        return RAD_E_SHAPE;
+    fill(out, "r4d.conv1d.tap_major", RAD_BF16, co, r1, bytes);
     return RAD_OK;
 }
 
@@ -1511,9 +1597,10 @@ extern "C" int r4d_rad_relayout_conv1d_tap(const RadParam* p, int n_p, int opera
     RadLayout L;
     const int rc = r4d_rad_layout_conv1d_tap(p, n_p, operand, enc, sel, pl, n, &L);
     if (rc != RAD_OK) return rc;
-    if (dst_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
+    if (!dst || dst_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
     long long co, ci, k;
-    conv1d_geom(p, n_p, pl, n, &co, &ci, &k);
+    const int grc = conv1d_geom(p, n_p, pl, n, &co, &ci, &k);
+    if (grc != RAD_OK) return grc;
     const uint16_t* s = (const uint16_t*)pl[0].data;
     uint16_t* d = (uint16_t*)dst;
     for (long long o = 0; o < co; ++o)
@@ -1529,9 +1616,10 @@ extern "C" int r4d_rad_unrelayout_conv1d_tap(const RadParam* p, int n_p, int ope
     RadLayout L;
     const int rc = r4d_rad_layout_conv1d_tap(p, n_p, operand, enc, sel, pl, n, &L);
     if (rc != RAD_OK) return rc;
-    if (src_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
+    if (!src || src_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
     long long co, ci, k;
-    conv1d_geom(p, n_p, pl, n, &co, &ci, &k);
+    const int grc = conv1d_geom(p, n_p, pl, n, &co, &ci, &k);
+    if (grc != RAD_OK) return grc;
     const uint16_t* s = (const uint16_t*)src;
     uint16_t* d = (uint16_t*)pl[0].data;
     for (long long o = 0; o < co; ++o)
@@ -1550,7 +1638,11 @@ extern "C" int r4d_rad_layout_convt_phase(const RadParam* p, int n_p, int operan
     long long co, ci, st, tp;
     const int rc = convt_geom(p, n_p, pl, n, &co, &ci, &st, &tp);
     if (rc != RAD_OK) return rc;
-    fill(out, "r4d.convt1d.phase_major", RAD_BF16, st * co, tp * ci, st * co * tp * ci * 2);
+    long long r0 = 0, r1 = 0, tot = 0, bytes = 0;
+    if (!l_mul_ok(st, co, &r0) || !l_mul_ok(tp, ci, &r1) || !l_mul_ok(r0, r1, &tot) ||
+        !l_mul_ok(tot, 2LL, &bytes))
+        return RAD_E_SHAPE;
+    fill(out, "r4d.convt1d.phase_major", RAD_BF16, r0, r1, bytes);
     return RAD_OK;
 }
 
@@ -1561,9 +1653,10 @@ extern "C" int r4d_rad_relayout_convt_phase(const RadParam* p, int n_p, int oper
     RadLayout L;
     const int rc = r4d_rad_layout_convt_phase(p, n_p, operand, enc, sel, pl, n, &L);
     if (rc != RAD_OK) return rc;
-    if (dst_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
+    if (!dst || dst_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
     long long co, ci, st, tp;
-    convt_geom(p, n_p, pl, n, &co, &ci, &st, &tp);
+    const int grc = convt_geom(p, n_p, pl, n, &co, &ci, &st, &tp);
+    if (grc != RAD_OK) return grc;
     const uint16_t* s = (const uint16_t*)pl[0].data;
     uint16_t* d = (uint16_t*)dst;
     const long long K = tp * st;
@@ -1582,9 +1675,10 @@ extern "C" int r4d_rad_unrelayout_convt_phase(const RadParam* p, int n_p, int op
     RadLayout L;
     const int rc = r4d_rad_layout_convt_phase(p, n_p, operand, enc, sel, pl, n, &L);
     if (rc != RAD_OK) return rc;
-    if (src_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
+    if (!src || src_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
     long long co, ci, st, tp;
-    convt_geom(p, n_p, pl, n, &co, &ci, &st, &tp);
+    const int grc = convt_geom(p, n_p, pl, n, &co, &ci, &st, &tp);
+    if (grc != RAD_OK) return grc;
     const uint16_t* s = (const uint16_t*)src;
     uint16_t* d = (uint16_t*)pl[0].data;
     const long long K = tp * st;
@@ -1611,7 +1705,10 @@ int conv1d_geom_f32(const RadParam* p, int n_p, const RadTensor* pl, int n, long
     *cin = r4d_pgeti_or(p, n_p, "cin", 0);
     *k = r4d_pgeti_or(p, n_p, "k", 0);
     if (n != 1 || !pl || *cout <= 0 || *cin <= 0 || *k <= 0) return RAD_E_SHAPE;
-    if (pl[0].dtype != RAD_F32 || rad_tensor_numel(&pl[0]) != *cout * *cin * *k) return RAD_E_SHAPE;
+    long long want = 0, have = 0;
+    if (!l_mul3_ok(*cout, *cin, *k, &want) || pl[0].dtype != RAD_F32 ||
+        !l_numel_ok(pl[0], &have) || have != want)
+        return RAD_E_SHAPE;
     return RAD_OK;
 }
 int convt_geom_f32(const RadParam* p, int n_p, const RadTensor* pl, int n, long long* cout,
@@ -1619,10 +1716,14 @@ int convt_geom_f32(const RadParam* p, int n_p, const RadTensor* pl, int n, long 
     *cout = r4d_pgeti_or(p, n_p, "cout", 0);
     *cin = r4d_pgeti_or(p, n_p, "cin", 0);
     *s = r4d_pgeti_or(p, n_p, "stride", 0);
-    *k = r4d_pgeti_or(p, n_p, "k", 2 * *s);
-    if (n != 1 || !pl || *cout <= 0 || *cin <= 0 || *s <= 0 || *k < *s) return RAD_E_SHAPE;
-    *taps = (*k + *s - 1) / *s;
-    if (pl[0].dtype != RAD_F32 || rad_tensor_numel(&pl[0]) != *cin * *cout * *k)
+    if (n != 1 || !pl || *cout <= 0 || *cin <= 0 || *s <= 0) return RAD_E_SHAPE;
+    const long long k_def = (*s <= LLONG_MAX / 2) ? (2LL * *s) : -1;
+    *k = r4d_pgeti_or(p, n_p, "k", k_def);
+    if (*k < *s) return RAD_E_SHAPE;
+    *taps = 1 + (*k - 1) / *s;
+    long long want = 0, have = 0;
+    if (!l_mul3_ok(*cin, *cout, *k, &want) || pl[0].dtype != RAD_F32 ||
+        !l_numel_ok(pl[0], &have) || have != want)
         return RAD_E_SHAPE;
     return RAD_OK;
 }
@@ -1638,7 +1739,10 @@ extern "C" int r4d_rad_layout_conv1d_tap_f32(const RadParam* p, int n_p, int ope
     long long co, ci, k;
     const int rc = conv1d_geom_f32(p, n_p, pl, n, &co, &ci, &k);
     if (rc != RAD_OK) return rc;
-    fill(out, "r4d.conv1d.tap_major.f32", RAD_F32, co, k * ci, co * k * ci * 4);
+    long long r1 = 0, tot = 0, bytes = 0;
+    if (!l_mul_ok(k, ci, &r1) || !l_mul_ok(co, r1, &tot) || !l_mul_ok(tot, 4LL, &bytes))
+        return RAD_E_SHAPE;
+    fill(out, "r4d.conv1d.tap_major.f32", RAD_F32, co, r1, bytes);
     return RAD_OK;
 }
 
@@ -1649,9 +1753,10 @@ extern "C" int r4d_rad_relayout_conv1d_tap_f32(const RadParam* p, int n_p, int o
     RadLayout L;
     const int rc = r4d_rad_layout_conv1d_tap_f32(p, n_p, operand, enc, sel, pl, n, &L);
     if (rc != RAD_OK) return rc;
-    if (dst_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
+    if (!dst || dst_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
     long long co, ci, k;
-    conv1d_geom_f32(p, n_p, pl, n, &co, &ci, &k);
+    const int grc = conv1d_geom_f32(p, n_p, pl, n, &co, &ci, &k);
+    if (grc != RAD_OK) return grc;
     const float* s = (const float*)pl[0].data;
     float* d = (float*)dst;
     for (long long o = 0; o < co; ++o)
@@ -1667,9 +1772,10 @@ extern "C" int r4d_rad_unrelayout_conv1d_tap_f32(const RadParam* p, int n_p, int
     RadLayout L;
     const int rc = r4d_rad_layout_conv1d_tap_f32(p, n_p, operand, enc, sel, pl, n, &L);
     if (rc != RAD_OK) return rc;
-    if (src_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
+    if (!src || src_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
     long long co, ci, k;
-    conv1d_geom_f32(p, n_p, pl, n, &co, &ci, &k);
+    const int grc = conv1d_geom_f32(p, n_p, pl, n, &co, &ci, &k);
+    if (grc != RAD_OK) return grc;
     const float* s = (const float*)src;
     float* d = (float*)pl[0].data;
     for (long long o = 0; o < co; ++o)
@@ -1688,7 +1794,11 @@ extern "C" int r4d_rad_layout_convt_phase_f32(const RadParam* p, int n_p, int op
     long long co, ci, st, k, tp;
     const int rc = convt_geom_f32(p, n_p, pl, n, &co, &ci, &st, &k, &tp);
     if (rc != RAD_OK) return rc;
-    fill(out, "r4d.convt1d.phase_major.f32", RAD_F32, st * co, tp * ci, st * co * tp * ci * 4);
+    long long r0 = 0, r1 = 0, tot = 0, bytes = 0;
+    if (!l_mul_ok(st, co, &r0) || !l_mul_ok(tp, ci, &r1) || !l_mul_ok(r0, r1, &tot) ||
+        !l_mul_ok(tot, 4LL, &bytes))
+        return RAD_E_SHAPE;
+    fill(out, "r4d.convt1d.phase_major.f32", RAD_F32, r0, r1, bytes);
     return RAD_OK;
 }
 
@@ -1699,9 +1809,10 @@ extern "C" int r4d_rad_relayout_convt_phase_f32(const RadParam* p, int n_p, int 
     RadLayout L;
     const int rc = r4d_rad_layout_convt_phase_f32(p, n_p, operand, enc, sel, pl, n, &L);
     if (rc != RAD_OK) return rc;
-    if (dst_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
+    if (!dst || dst_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
     long long co, ci, st, k, tp;
-    convt_geom_f32(p, n_p, pl, n, &co, &ci, &st, &k, &tp);
+    const int grc = convt_geom_f32(p, n_p, pl, n, &co, &ci, &st, &k, &tp);
+    if (grc != RAD_OK) return grc;
     const float* s = (const float*)pl[0].data;
     float* d = (float*)dst;
     for (long long r = 0; r < st; ++r)
@@ -1721,9 +1832,10 @@ extern "C" int r4d_rad_unrelayout_convt_phase_f32(const RadParam* p, int n_p, in
     RadLayout L;
     const int rc = r4d_rad_layout_convt_phase_f32(p, n_p, operand, enc, sel, pl, n, &L);
     if (rc != RAD_OK) return rc;
-    if (src_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
+    if (!src || src_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
     long long co, ci, st, k, tp;
-    convt_geom_f32(p, n_p, pl, n, &co, &ci, &st, &k, &tp);
+    const int grc = convt_geom_f32(p, n_p, pl, n, &co, &ci, &st, &k, &tp);
+    if (grc != RAD_OK) return grc;
     const float* s = (const float*)src;
     float* d = (float*)pl[0].data;
     for (long long r = 0; r < st; ++r)

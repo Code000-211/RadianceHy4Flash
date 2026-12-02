@@ -22,7 +22,7 @@ It also reports how many rows were rejected, how many of them closed an indexer 
 (--window) and the dense limit (--dense-limit), so a green run says what it covered.
 
     tools/hy4flash_rollback_gate.py --build build --rad model.rad --preset mini --prompt-lens 30,31,32,33 --gen 24
-    ... --gpu --tp 2 --kernels libr4d,libavx --rad gpu-mini.rad --preset gpu-mini --prompt-ids P.json:p2052 ...
+    ... --gpu --tp 2 --kernels libr4d_hy4flash,libavx --rad gpu-mini.rad --preset gpu-mini --prompt-ids P.json:p2052 ...
 
 Host runs set the fake-rank environment; --gpu runs the servers under flock gpu.lock (held while a server lives).
 --test-ring DELTA (RADIANCE_HY4_TEST_RING) resizes the indexer tail ring of the speculative runs: the probes must then
@@ -249,7 +249,7 @@ def main():
     ap.add_argument("--depth", type=int, default=5, help="--spec-ngram K")
     ap.add_argument("--tp", type=int, default=1)
     ap.add_argument("--gpu", action="store_true")
-    ap.add_argument("--kernels", default=None, help="default libref (host) / libr4d,libavx (--gpu)")
+    ap.add_argument("--kernels", default=None, help="default libref (host) / libr4d_hy4flash,libavx (--gpu)")
     ap.add_argument("--prefix-cache", action="store_true", help="prefix cache on; each case resumes from a warm cache (second turn)")
     ap.add_argument("--notap-modes", default=None, help="modes that also run without taps (default: all selected; '' none)")
     ap.add_argument("--no-taps", action="store_true", help="production path only: text and logprobs, no state probes")
@@ -268,7 +268,7 @@ def main():
     ap.add_argument("--dfly-extra", default="", help="extra server flags of the dfly modes, e.g. "
                     "'--draft-coupling on --draft-verify traversal --draft-depth adaptive' (WP13.8)")
     a = ap.parse_args()
-    a.kernels = a.kernels or ("libr4d,libavx" if a.gpu else "libref")
+    a.kernels = a.kernels or ("libr4d_hy4flash,libavx" if a.gpu else "libref")
     a.work = a.work or os.path.join(a.build, "rollback_gate")
     os.makedirs(a.work, exist_ok=True)
     kinds, eng = PRESETS[a.preset]

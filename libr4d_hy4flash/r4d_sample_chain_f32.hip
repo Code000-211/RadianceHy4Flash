@@ -376,24 +376,35 @@ extern "C" int r4d_rad_sample_chain(const RadArgs* a, RadStream s) {
     const RadTensor* u  = r4d_opt(a, SC_U);
     const RadTensor* dr = r4d_opt(a, SC_DRAW);
     if (!lg || !u || !dr) return R4D_NO(RAD_E_INVAL);
+    if (lg->dtype != RAD_F32 || u->dtype != RAD_F32 || dr->dtype != RAD_U32 ||
+        (qy && qy->dtype != RAD_U32))
+        return R4D_NO(RAD_E_DTYPE);
+    if (!r4d_contig(u) || !r4d_contig(dr) || (qy && !r4d_contig(qy)))
+        return R4D_NO(RAD_E_STRIDE);
     if (lg->rank != 2) return R4D_NO(RAD_E_SHAPE);
     const long long M = lg->shape[0], V = lg->shape[1];
     if (M < 1 || V < 1) return R4D_NO(RAD_E_SHAPE);
     /* Two uniforms per position, one for each draw; a caller supplying M would read past its own
      * buffer. */
-    if (r4d_numel(u) < 2 * M) return R4D_NO(RAD_E_SHAPE);
+    long long m2 = 0;
+    if (!r4d_mul_ok(2LL, M, &m2) || r4d_numel(u) < m2) return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(dr) < M) return R4D_NO(RAD_E_SHAPE);
     if (qy && r4d_numel(qy) < M) return R4D_NO(RAD_E_SHAPE);
     /* The head writes [M][V] or [V][M], and the kernel reads both, so the strides come from the
      * tensor. */
     const long long rs = lg->stride[1], cs = lg->stride[0];
-    if (rs < 1 || cs < 1) return R4D_NO(RAD_E_STRIDE);
+    long long vrs = 0, mcs = 0;
+    if (!((rs >= 1 && r4d_mul_ok(V, rs, &vrs) && cs >= vrs) ||
+          (cs >= 1 && r4d_mul_ok(M, cs, &mcs) && rs >= mcs)))
+        return R4D_NO(RAD_E_STRIDE);
 
     const double temp = r4d_getf(a, "temp", 1.0);
     const double topp = r4d_getf(a, "p", 1.0);
     const double minp = r4d_getf(a, "min_p", 0.0);
     const long long topk = r4d_geti_or(a, "k", 0);
-    if (topk < 0) return R4D_NO(RAD_E_SHAPE);
+    if (topk < 0 || !r4d_i32_ok(M) || !r4d_i32_ok(V) || !r4d_i32_ok(rs) || !r4d_i32_ok(cs) ||
+        !r4d_i32_ok(topk))
+        return R4D_NO(RAD_E_SHAPE);
 
     const int e = r4d_sample_chain_f32(r4d_addr(lg), r4d_addr(qy), r4d_addr(u), r4d_addr(dr),
                                        (int)M, (int)V, (int)rs, (int)cs,

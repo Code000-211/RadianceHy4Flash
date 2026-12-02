@@ -73,13 +73,14 @@ AVX_KERNEL(hc_enter) {
     const RadTensor* h = &a->t[1];
     const int64_t n = p_int(a, "n", 0);
     const int64_t hc = p_int(a, "hc", 0);
-    if (n <= 0 || hc <= 1) return RAD_E_SHAPE;
-    const int64_t rows = numel(x) / n;
-    if (rows <= 0 || numel(h) < rows * hc * n) return RAD_E_SHAPE;
+    int64_t hn = 0, total = 0;
+    if (n <= 0 || hc <= 1 || !mul2_ok(hc, n, &hn)) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(x, n);
+    if (rows <= 0 || !mul2_ok(rows, hn, &total) || numel(h) < total) return RAD_E_SHAPE;
 
-    AVX_PARALLEL_FOR_IF(rows * hc * n >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(total >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
-        const int64_t xb = rowoff(x, r, n), hb = rowoff(h, r, hc * n);
+        const int64_t xb = rowoff(x, r, n), hb = rowoff(h, r, hn);
         const int64_t hs = laststride(h);
         float* buf = scratch_f32((size_t)n);
         const float* v = in_row(x, xb, n, buf);
@@ -115,36 +116,46 @@ AVX_KERNEL(hc_read) {
     const int64_t lr = p_int(a, "lowrank", 0);
     const float eps = p_f32(a, "eps", 1e-6f);
     const float wadd = p_f32(a, "wadd", 0.0f);
-    if (n <= 0 || hc <= 1 || lr <= 0) return RAD_E_SHAPE;
-    const int64_t hn = hc * n;
+    int64_t hn = 0, rn = 0, rhn = 0, lrhn = 0, hclr = 0, rlr = 0;
+    if (n <= 0 || hc <= 1 || lr <= 0 || !mul2_ok(hc, n, &hn) ||
+        !mul2_ok(lr, hn, &lrhn) || !mul2_ok(hc, lr, &hclr))
+        return RAD_E_SHAPE;
 
-    const int64_t rows = numel(h) / hn;
-    if (rows <= 0 || numel(x) < rows * n || numel(w) < hn) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(h, hn);
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || !mul2_ok(rows, hn, &rhn) ||
+        !mul2_ok(rows, lr, &rlr) || numel(x) < rn || numel(w) < hn)
+        return RAD_E_SHAPE;
     /* Plain mixing matrices, or codes and a scale joined (`mix` e4m3), libref's reading: a plain
      * matrix's dtype is what its gate is narrowed to, a joined one's gates are narrowed to h's. */
     avxp::ScaledRows jd, ju;
     const bool jdown = avxp::is_joined(down), jup = avxp::is_joined(up);
     if (jdown) {
         if (const int st = avxp::scaled_rows(down, lr, hn, &jd); st != RAD_OK) return st;
-    } else if (numel(down) < lr * hn) {
+    } else if (numel(down) < lrhn) {
         return RAD_E_SHAPE;
     }
     if (jup) {
         if (const int st = avxp::scaled_rows(up, hn, lr, &ju); st != RAD_OK) return st;
-    } else if (numel(up) < hn * lr) {
+    } else if (numel(up) < lrhn) {
         return RAD_E_SHAPE;
     }
     const uint32_t ddt = jdown ? h->dtype : down->dtype, udt = jup ? h->dtype : up->dtype;
-    if (injw && numel(injw) < hc * hn) return RAD_E_SHAPE;
-    /* An inject weight without an `inj` output (consumed by hc_write) is a caller error. */
-    if (injw && (!inj || !inj->data || numel(inj) < rows * hc)) return RAD_E_SHAPE;
+    int64_t hchn = 0, rhc = 0;
+    if (injw) {
+        if (!mul2_ok(hc, hn, &hchn) || numel(injw) < hchn) return RAD_E_SHAPE;
+        /* An inject weight without an `inj` output (consumed by hc_write) is a caller error. */
+        if (!inj || !inj->data || !mul2_ok(rows, hc, &rhc) || numel(inj) < rhc)
+            return RAD_E_SHAPE;
+    }
 
     int64_t g = 0, ngrp = 0;
     if (q && q->data) {
         g = p_int(a, "group", 0);
         if (g <= 0 || g > n) g = n;
-        ngrp = (n + g - 1) / g;
-        if (numel(q) < rows * n || !s || !s->data || numel(s) < rows * ngrp) return RAD_E_SHAPE;
+        ngrp = (n - 1) / g + 1;
+        int64_t rngrp = 0;
+        if (numel(q) < rn || !s || !s->data || !mul2_ok(rows, ngrp, &rngrp) || numel(s) < rngrp)
+            return RAD_E_SHAPE;
     }
     /* The rotated form is had_quant_act_fp8 of the stored `x`, or had_quant_act_i8g into an int8
      * buffer: each scale group is rotated whole, so the group must be a power of two that tiles
@@ -152,21 +163,32 @@ AVX_KERNEL(hc_read) {
     int64_t rg = 0;
     if (rq && rq->data) {
         rg = p_int(a, "group", 0);
-        if (!pow2(rg) || n % rg != 0 || !rs || !rs->data || numel(rq) < rows * n ||
-            numel(rs) < rows * (n / rg))
+        int64_t rrgrp = 0;
+        if (!pow2(rg) || n % rg != 0 || !rs || !rs->data || numel(rq) < rn ||
+            !mul2_ok(rows, n / rg, &rrgrp) || numel(rs) < rrgrp)
             return RAD_E_SHAPE;
         if (rg > AVX_HAD_MAX) return RAD_E_UNSUPPORTED;
     }
 
     /* The gain, the inject rows (hc of them, widened once), and the token rows' norms N [rows][hn],
      * gates D [rows][lr] and mixes X [rows][n], in one scratch_raw block (see header). */
-    auto pad = [](size_t v) { return (v + 15) & ~(size_t)15; };
     const size_t o_gain = 0;
-    const size_t o_inj  = pad(o_gain + (size_t)hn);
-    const size_t o_N    = pad(o_inj + (injw ? (size_t)hc * (size_t)hn : 0));
-    const size_t o_D    = pad(o_N + (size_t)rows * (size_t)hn);
-    const size_t o_X    = pad(o_D + (size_t)rows * (size_t)lr);
-    const size_t total  = o_X + (size_t)rows * (size_t)n + 16;
+    size_t total = (size_t)hn;
+    auto next_off = [&](size_t sz, size_t* off) -> bool {
+        size_t p = 0;
+        if (__builtin_add_overflow(total, (size_t)15, &p)) return false;
+        p &= ~(size_t)15;
+        *off = p;
+        return !__builtin_add_overflow(p, sz, &total);
+    };
+    size_t o_inj = 0, o_N = 0, o_D = 0, o_X = 0;
+    if (!next_off(injw ? (size_t)hchn : 0, &o_inj) ||
+        !next_off((size_t)rhn, &o_N) ||
+        !next_off((size_t)rlr, &o_D) ||
+        !next_off((size_t)rn, &o_X) ||
+        __builtin_add_overflow(total, (size_t)16, &total) ||
+        total > SIZE_MAX / sizeof(float))
+        return RAD_E_SHAPE;
     float* blk = (float*)scratch_raw(total * sizeof(float));
     float* gain = blk + o_gain;
     float* iw = blk + o_inj;
@@ -209,7 +231,9 @@ AVX_KERNEL(hc_read) {
 
     /* ---- the read gate's first product, hc*n -> lowrank, and the silu, one row of `down` at a
      * time against every token row. */
-    AVX_PARALLEL_FOR_IF(rows * lr * hn >= 65536)
+    int64_t par_work = 0;
+    const bool par_mix = !mul2_ok(rows, lrhn, &par_work) || par_work >= 65536;
+    AVX_PARALLEL_FOR_IF(par_mix)
     for (int64_t j = 0; j < lr; ++j) {
         float* wr = scratch_f32((size_t)hn);
         plane_row(down, jdp, j, hn, wr);
@@ -221,9 +245,9 @@ AVX_KERNEL(hc_read) {
 
     /* ---- the second product, lowrank -> hc*n, its sigmoid, and the mix: the mean over the
      * streams. Output column i reads `up` rows c*n + i of every stream c. */
-    AVX_PARALLEL_FOR_IF(rows * lr * hn >= 65536)
+    AVX_PARALLEL_FOR_IF(par_mix)
     for (int64_t i = 0; i < n; ++i) {
-        float* ur = scratch_f32((size_t)(hc * lr));
+        float* ur = scratch_f32((size_t)hclr);
         for (int64_t c = 0; c < hc; ++c) plane_row(up, jup_p, c * n + i, lr, ur + c * lr);
         for (int64_t r = 0; r < rows; ++r) {
             const float* N = NP + r * hn;
@@ -300,12 +324,14 @@ AVX_KERNEL(hc_write) {
 
     const int64_t n = p_int(a, "n", 0);
     const int64_t hc = p_int(a, "hc", 0);
-    if (n <= 0 || hc <= 1) return RAD_E_SHAPE;
-    const int64_t hn = hc * n;
-    const int64_t rows = numel(y) / n;
-    if (rows <= 0 || numel(h) < rows * hn || numel(inj) < rows * hc) return RAD_E_SHAPE;
+    int64_t hn = 0, rhn = 0, rhc = 0;
+    if (n <= 0 || hc <= 1 || !mul2_ok(hc, n, &hn)) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(y, n);
+    if (rows <= 0 || !mul2_ok(rows, hn, &rhn) || !mul2_ok(rows, hc, &rhc) ||
+        numel(h) < rhn || numel(inj) < rhc)
+        return RAD_E_SHAPE;
 
-    AVX_PARALLEL_FOR_IF(rows * hn >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(rhn >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t yb = rowoff(y, r, n), hb = rowoff(h, r, hn), ib = rowoff(inj, r, hc);
         const int64_t hs = laststride(h), is = laststride(inj);
@@ -353,19 +379,21 @@ AVX_KERNEL(hc_project) {
     const int64_t vsep = p_int(a, "vsep", 0);
     if (vsep != 0 && vsep != n) return RAD_E_INVAL;
     const int64_t vrows = vsep != 0 ? hc : 1;
-    if (n <= 0 || hc <= 1 || numel(v) < vrows * n) return RAD_E_SHAPE;
-    const int64_t hn = hc * n;
-    const int64_t rows = numel(h) / hn;
-    if (rows <= 0 || numel(on) < rows) return RAD_E_SHAPE;
+    int64_t hn = 0, vn = 0, rhn = 0, rhc = 0;
+    if (n <= 0 || hc <= 1 || !mul2_ok(hc, n, &hn) || !mul2_ok(vrows, n, &vn) || numel(v) < vn)
+        return RAD_E_SHAPE;
+    const int64_t rows = rows_of(h, hn);
+    if (rows <= 0 || !mul2_ok(rows, hn, &rhn) || !mul2_ok(rows, hc, &rhc) || numel(on) < rows)
+        return RAD_E_SHAPE;
 
     /* One copy of the whole table (one row, or hc rows for a per-stream package) up front: the
      * loop below is parallel over rows * streams and must not touch shared scratch. */
     const int64_t vb = rowoff(v, 0, n);
-    float* vbuf = scratch_f32_c((size_t) (vrows * n));
-    const float* vtab = in_row(v, vb, vrows * n, vbuf);
+    float* vbuf = scratch_f32_c((size_t) vn);
+    const float* vtab = in_row(v, vb, vn, vbuf);
 
-    AVX_PARALLEL_FOR_IF(rows * hn >= AVX_PAR_MIN)
-    for (int64_t k = 0; k < rows * hc; ++k) {
+    AVX_PARALLEL_FOR_IF(rhn >= AVX_PAR_MIN)
+    for (int64_t k = 0; k < rhc; ++k) {
         const int64_t r = k / hc, c = k % hc;
         if (ldi(on, offlin(on, r)) == 0) continue;
         const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
@@ -417,17 +445,19 @@ AVX_KERNEL(hc_add) {
     const int64_t vsep = p_int(a, "vsep", 0);
     if (vsep != 0 && vsep != n) return RAD_E_INVAL;
     const int64_t vrows = vsep != 0 ? hc : 1;
-    if (n <= 0 || hc <= 1 || numel(v) < vrows * n) return RAD_E_SHAPE;
-    const int64_t hn = hc * n;
-    const int64_t rows = numel(h) / hn;
-    if (rows <= 0 || numel(on) < rows) return RAD_E_SHAPE;
+    int64_t hn = 0, vn = 0, rhn = 0, rhc = 0;
+    if (n <= 0 || hc <= 1 || !mul2_ok(hc, n, &hn) || !mul2_ok(vrows, n, &vn) || numel(v) < vn)
+        return RAD_E_SHAPE;
+    const int64_t rows = rows_of(h, hn);
+    if (rows <= 0 || !mul2_ok(rows, hn, &rhn) || !mul2_ok(rows, hc, &rhc) || numel(on) < rows)
+        return RAD_E_SHAPE;
 
     const int64_t vb = rowoff(v, 0, n);
-    float* vbuf = scratch_f32_c((size_t) (vrows * n));
-    const float* vtab = in_row(v, vb, vrows * n, vbuf);
+    float* vbuf = scratch_f32_c((size_t) vn);
+    const float* vtab = in_row(v, vb, vn, vbuf);
 
-    AVX_PARALLEL_FOR_IF(rows * hn >= AVX_PAR_MIN)
-    for (int64_t k = 0; k < rows * hc; ++k) {
+    AVX_PARALLEL_FOR_IF(rhn >= AVX_PAR_MIN)
+    for (int64_t k = 0; k < rhc; ++k) {
         const int64_t r = k / hc, c = k % hc;
         const int64_t flag = ldi(on, offlin(on, r));
         if (flag == 0) continue;
@@ -465,15 +495,19 @@ AVX_KERNEL(hc_cast_route) {
     const int64_t n_routes = p_int(a, "n_routes", 0), max_slots = p_int(a, "max_slots", 0);
     const float min_margin = p_f32(a, "min_margin", 0.0f);
     if (n <= 0 || hc <= 1 || n_routes < 1 || n_routes > 8 || max_slots < 1) return RAD_E_SHAPE;
-    const int64_t hn = hc * n;
-    const int64_t rows = numel(h) / hn;
+    int64_t hn = 0, rtbl_w = 0, need_rtbl = 0;
+    if (!mul2_ok(hc, n, &hn) || !mul2_ok(1 + n_routes, hn, &rtbl_w) ||
+        !add2_ok(rtbl_w, n_routes, &need_rtbl))
+        return RAD_E_SHAPE;
+    const int64_t rows = rows_of(h, hn);
     if (rows <= 0 || numel(on) < rows || numel(seq_route) < max_slots) return RAD_E_SHAPE;
-    if (numel(rtbl) < (1 + n_routes) * hn + n_routes) return RAD_E_SHAPE;
+    if (numel(rtbl) < need_rtbl) return RAD_E_SHAPE;
+    if (rtbl->dtype != RAD_F32 || on->dtype != RAD_I32 || seq_route->dtype != RAD_I32)
+        return RAD_E_DTYPE;
 
+    const bool rt_contig = (rtbl->rank == 1 && rtbl->stride[0] == 1);
     const float* rt = (const float*)rtbl->data;
-    const float* mu = rt;
-    const float* bias = rt + (1 + n_routes) * hn;
-    int32_t* sr = (int32_t*)seq_route->data;
+    const int64_t hs = laststride(h);
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t flag = ldi(on, offlin(on, r));
         if ((flag & 0xF) != 1) continue;
@@ -481,26 +515,38 @@ AVX_KERNEL(hc_cast_route) {
         if (slot < 0 || slot >= max_slots) continue;
         const int64_t hb = rowoff(h, r, hn);
         float* hbuf = scratch_f32((size_t)hn);
-        const float* hr = in_row(h, hb, hn, hbuf);
+        const float* hr = nullptr;
+        if (hs == 1) {
+            hr = in_row(h, hb, hn, hbuf);
+        } else {
+            for (int64_t j = 0; j < hn; ++j) hbuf[j] = ldt(h, hb + j * hs);
+            hr = hbuf;
+        }
         double ss = 0.0;
         for (int64_t j = 0; j < hn; ++j) {
-            const double d = (double)hr[j] - (double)mu[j];
+            const float mj = rt_contig ? rt[j] : ldt(rtbl, offlin(rtbl, j));
+            const double d = (double)hr[j] - (double)mj;
             ss += d * d;
         }
         const double inv = 1.0 / std::sqrt(ss + 1e-12);
         int32_t best = -1;
         double best_s = -1e30, second_s = -1e30;
         for (int64_t c = 0; c < n_routes; ++c) {
-            const float* wc = rt + (1 + c) * hn;
+            const int64_t wbase = (1 + c) * hn;
             double acc = 0.0;
-            for (int64_t j = 0; j < hn; ++j)
-                acc += ((double)hr[j] - (double)mu[j]) * (double)wc[j];
-            const double sc = (double)bias[c] + acc * inv;
+            for (int64_t j = 0; j < hn; ++j) {
+                const float mj = rt_contig ? rt[j] : ldt(rtbl, offlin(rtbl, j));
+                const float wj = rt_contig ? rt[wbase + j] : ldt(rtbl, offlin(rtbl, wbase + j));
+                acc += ((double)hr[j] - (double)mj) * (double)wj;
+            }
+            const float b = rt_contig ? rt[(1 + n_routes) * hn + c]
+                                      : ldt(rtbl, offlin(rtbl, (1 + n_routes) * hn + c));
+            const double sc = (double)b + acc * inv;
             if (sc > best_s) { second_s = best_s; best_s = sc; best = (int32_t)c; }
             else if (sc > second_s) { second_s = sc; }
         }
         if (n_routes > 1 && (best_s - second_s) < (double)min_margin) best = -1;
-        sr[slot] = best;
+        st_int_dt(seq_route->dtype, seq_route->data, offlin(seq_route, slot), best);
     }
     return RAD_OK;
 }
@@ -517,27 +563,44 @@ AVX_KERNEL(hc_cast_add) {
     const int64_t max_slots = p_int(a, "max_slots", 0);
     const float sc = p_f32(a, "scale", 1.0f);
     if (n <= 0 || hc <= 1 || n_routes < 1 || n_experts < 1 || max_slots < 1) return RAD_E_SHAPE;
-    const int64_t hn = hc * n;
-    const int64_t rows = numel(h) / hn;
-    if (rows <= 0 || numel(v) < n_experts * hn || numel(on) < rows ||
-        numel(seq_route) < max_slots || numel(rmap) < n_routes * 3)
+    int64_t hn = 0, need_v = 0, need_rmap = 0;
+    if (!mul2_ok(hc, n, &hn) || !mul2_ok(n_experts, hn, &need_v) ||
+        !mul2_ok(n_routes, 3, &need_rmap))
         return RAD_E_SHAPE;
+    const int64_t rows = rows_of(h, hn);
+    if (rows <= 0 || numel(v) < need_v || numel(on) < rows ||
+        numel(seq_route) < max_slots || numel(rmap) < need_rmap)
+        return RAD_E_SHAPE;
+    if (v->dtype != RAD_F32 || on->dtype != RAD_I32 || seq_route->dtype != RAD_I32 ||
+        rmap->dtype != RAD_I32)
+        return RAD_E_DTYPE;
     const float* vt = (const float*)v->data;
-    const int32_t* sr = (const int32_t*)seq_route->data;
-    const int32_t* rm = (const int32_t*)rmap->data;
+    const int64_t hs = laststride(h), vs = laststride(v);
+    const bool v_rows_ok = v->rank >= 2 && v->shape[v->rank - 1] == n;
+    const bool v_fast = (vs == 1 && (v_rows_ok || v->rank <= 1));
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t flag = ldi(on, offlin(on, r));
         const int64_t phase = flag & 0xF;
         if (phase < 2 || phase > 4) continue;
         const int64_t slot = (flag >> 8) & 0xFFF;
         if (slot < 0 || slot >= max_slots) continue;
-        const int32_t route = sr[slot];
+        const int64_t route = ldi(seq_route, offlin(seq_route, slot));
         if (route < 0 || route >= n_routes) continue;
-        const int32_t expert = rm[route * 3 + (phase - 2)];
+        const int64_t expert = ldi(rmap, offlin(rmap, route * 3 + (phase - 2)));
         if (expert < 0 || expert >= n_experts) continue;
         const int64_t hb = rowoff(h, r, hn);
         for (int64_t c = 0; c < hc; ++c) {
-            const float* vec = vt + ((int64_t)expert * hc + c) * n;
+            const int64_t vr = (int64_t)expert * hc + c;
+            if (hs != 1 || !v_fast) {
+                const int64_t vb = v_rows_ok ? rowoff(v, vr, n) : 0;
+                for (int64_t i = 0; i < n; ++i) {
+                    const int64_t j = hb + (c * n + i) * hs;
+                    const float vv = v_rows_ok ? ldt(v, vb + i * vs) : ldt(v, offlin(v, vr * n + i));
+                    stt(h, j, ldt(h, j) + sc * vv);
+                }
+                continue;
+            }
+            const float* vec = vt + (v_rows_ok ? rowoff(v, vr, n) : vr * n);
             const int64_t base = hb + c * n;
             float* hv = scratch_f32((size_t)n);
             const float* row = in_row(h, base, n, hv);
@@ -594,31 +657,44 @@ AVX_KERNEL(mtp_enter) {
     const int64_t ngroup = p_int(a, "ngroup", hc);
     if (n <= 0 || hc <= 1) return RAD_E_SHAPE;
     if (ngroup != 1 && ngroup != hc) return RAD_E_SHAPE;
-    const int64_t hn = hc * n;
+    int64_t hn = 0, nn = 0, rn = 0, rhn = 0;
+    if (!mul2_ok(hc, n, &hn) || !mul2_ok(n, n, &nn)) return RAD_E_SHAPE;
 
-    const int64_t rows = numel(h) / hn;
-    if (rows <= 0 || numel(e) < rows * n || numel(x) < rows * hn) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(h, hn);
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || !mul2_ok(rows, hn, &rhn) ||
+        numel(e) < rn || numel(x) < rhn)
+        return RAD_E_SHAPE;
     if (numel(w_h) < hn || numel(w_e) < n) return RAD_E_SHAPE;
     /* Plain fc matrices, or codes and a scale joined (`fc` e4m3), as hc_read's. */
     avxp::ScaledRows jh, je;
     const bool jfh = avxp::is_joined(fc_h), jfe = avxp::is_joined(fc_e);
     if (jfh) {
         if (const int st = avxp::scaled_rows(fc_h, n, n, &jh); st != RAD_OK) return st;
-    } else if (numel(fc_h) < n * n) {
+    } else if (numel(fc_h) < nn) {
         return RAD_E_SHAPE;
     }
     if (jfe) {
         if (const int st = avxp::scaled_rows(fc_e, n, n, &je); st != RAD_OK) return st;
-    } else if (numel(fc_e) < n * n) {
+    } else if (numel(fc_e) < nn) {
         return RAD_E_SHAPE;
     }
 
-    auto pad = [](size_t v) { return (v + 15) & ~(size_t)15; };
     const size_t o_gh = 0;
-    const size_t o_ge = pad(o_gh + (size_t)hn);
-    const size_t o_nh = pad(o_ge + (size_t)n);
-    const size_t o_ne = pad(o_nh + (size_t)rows * (size_t)hn);
-    const size_t total = o_ne + (size_t)rows * (size_t)n + 16;
+    size_t total = (size_t)hn;
+    auto next_off = [&](size_t sz, size_t* off) -> bool {
+        size_t p = 0;
+        if (__builtin_add_overflow(total, (size_t)15, &p)) return false;
+        p &= ~(size_t)15;
+        *off = p;
+        return !__builtin_add_overflow(p, sz, &total);
+    };
+    size_t o_ge = 0, o_nh = 0, o_ne = 0;
+    if (!next_off((size_t)n, &o_ge) ||
+        !next_off((size_t)rhn, &o_nh) ||
+        !next_off((size_t)rn, &o_ne) ||
+        __builtin_add_overflow(total, (size_t)16, &total) ||
+        total > SIZE_MAX / sizeof(float))
+        return RAD_E_SHAPE;
     float* blk = (float*)scratch_raw(total * sizeof(float));
     float* gh = blk + o_gh;
     float* ge = blk + o_ge;
@@ -638,7 +714,7 @@ AVX_KERNEL(mtp_enter) {
 
     /* Phase one: both norms into the panels, rounded to their source tensor's dtype (the
      * reference model's `.type_as(x)`). */
-    AVX_PARALLEL_FOR_IF(rows * hn >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(rhn >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         float* buf = scratch_f32((size_t)hn);
         float* tmp = scratch_f32_b((size_t)hn);
@@ -667,7 +743,7 @@ AVX_KERNEL(mtp_enter) {
 
     /* Phase two: one output column at a time, so each weight row is widened once. */
     const int64_t xs = laststride(x);
-    AVX_PARALLEL_FOR_IF(rows * hc * n >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(rhn >= AVX_PAR_MIN)
     for (int64_t i = 0; i < n; ++i) {
         float* fh = scratch_f32((size_t)n);
         float* fe = scratch_f32_b((size_t)n);

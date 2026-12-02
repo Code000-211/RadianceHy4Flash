@@ -53,6 +53,21 @@ struct KernelMeta {
  * "amdgcn-amd-amdhsa--gfx10-3-generic"), each with its modes ("gfx942:sramecc+:xnack-"). The
  * bundle has no total length, so it is walked entry by entry. Compressed bundles are refused;
  * nothing in this tree builds one. */
+struct BundleEntry {
+    uint64_t off  = 0;
+    uint64_t size = 0;
+    std::string triple;
+};
+
+struct BundleToc {
+    std::vector<BundleEntry> entries;
+    std::string err;
+};
+
+bool parse_bundle_toc(const void* bundle, BundleToc* toc, size_t max_bytes = SIZE_MAX);
+bool match_bundle_toc(const BundleToc& toc, const std::vector<std::string>& isas,
+                      const BundleEntry** out, std::string* why);
+
 bool bundle_code_object(const void* bundle, const std::vector<std::string>& isas, const void** out,
                         size_t* out_size, std::string* why);
 

@@ -95,23 +95,20 @@ static int d_state_chunk_seq(const DeriveInput& in, int32_t* out, int64_t cap, i
  *
  * All zeros is the ordinary model, byte for byte: the op skips a zero row without writing, so a
  * request that did not ask for the vector computes what it computes with no vector loaded. */
-static bool                 g_cvec_cast_enabled     = false;
-static int64_t              g_cvec_cast_think_after = 24;
-static std::vector<int32_t> g_cvec_cast_route_slots;
-
-void cvec_set_cast_mode(bool enabled, int64_t think_after) {
-    g_cvec_cast_enabled     = enabled;
-    g_cvec_cast_think_after = std::max<int64_t>(0, think_after);
-    g_cvec_cast_route_slots.clear();
+void cvec_set_cast_mode(CvecCastState* st, bool enabled, int64_t think_after) {
+    if (!st) return;
+    st->enabled     = enabled;
+    st->think_after = std::max<int64_t>(0, think_after);
+    st->route_slots.clear();
 }
 
-std::vector<int32_t> cvec_take_cast_route_slots() {
+std::vector<int32_t> cvec_take_cast_route_slots(CvecCastState* st) {
     std::vector<int32_t> out;
-    out.swap(g_cvec_cast_route_slots);
+    if (st) out.swap(st->route_slots);
     return out;
 }
 
-CvecGate cvec_gate_from_env() {
+CvecGate cvec_gate_from_env(const CvecCastState* st) {
     static const CvecGate env_g = []() {
         CvecGate out;
         if (const char* e = std::getenv("RADIANCE_CVEC_THINK_ONLY"))
@@ -127,8 +124,10 @@ CvecGate cvec_gate_from_env() {
         return out;
     }();
     CvecGate g = env_g;
-    g.cast_mode        = g_cvec_cast_enabled;
-    g.cast_think_after = g_cvec_cast_think_after;
+    if (st) {
+        g.cast_mode        = st->enabled;
+        g.cast_think_after = std::max<int64_t>(0, st->think_after);
+    }
     return g;
 }
 
@@ -211,7 +210,7 @@ static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap
      * across steps and a row outside them would otherwise keep the previous step's flag -- which
      * would steer a request that did not ask for it. The fill is a memset of a few KiB. */
     std::memset(out, 0, (size_t) in.n_tok * sizeof(int32_t));
-    const CvecGate g = cvec_gate_from_env();
+    const CvecGate g = cvec_gate_from_env(in.cvec_cast);
     static const bool cast_trace = []() {
         const char* e = std::getenv("RADIANCE_CAST_TRACE");
         return e && *e && e[0] != '0';
@@ -226,7 +225,7 @@ static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap
             const int32_t f = cvec_row_flag(e.req, pos, g);
             if (g.cast_mode && f > 0) {
                 out[k] = (1 << 20) | ((slot & 0xFFF) << 8) | (f & 0xF);
-                if (cast_trace && f == 1) g_cvec_cast_route_slots.push_back(slot);
+                if (cast_trace && f == 1 && in.cvec_cast) in.cvec_cast->route_slots.push_back(slot);
             } else {
                 out[k] = f;
             }

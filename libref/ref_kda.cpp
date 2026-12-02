@@ -45,9 +45,13 @@ int ref_kda_update(const RadArgs* a, RadStream) {
     if (q.rank < 2 || cu.rank != 1 || cu.dtype != RAD_I32 || cu.shape[0] < 2) return RAD_E_SHAPE;
     const int64_t T = q.shape[0], N = cu.shape[0] - 1;
     if (T < 1) return RAD_E_SHAPE;
+    int64_t hk = 0, hv = 0, alog_nel = 0, bias_nel = 0;
+    if (!mul2_ok(H, K, &hk) || !mul2_ok(H, V, &hv) || !numel_ok(&alog, &alog_nel) ||
+        !numel_ok(&bias, &bias_nel))
+        return RAD_E_SHAPE;
     if (!headed(q, T, H, K) || !headed(k, T, H, K) || !headed(v, T, H, V) || !headed(g, T, H, K) ||
-        !headed(beta, T, H, 1) || !headed(out, T, H, V) || numel(&alog) != H ||
-        numel(&bias) != H * K || state.rank != 4 || state.dtype != RAD_F32 || state.shape[1] != H ||
+        !headed(beta, T, H, 1) || !headed(out, T, H, V) || alog_nel != H ||
+        bias_nel != hk || state.rank != 4 || state.dtype != RAD_F32 || state.shape[1] != H ||
         state.shape[2] != V || state.shape[3] != K || idx.dtype != RAD_I32 || idx.rank != 2 ||
         idx.shape[0] < N || idx.shape[1] < 1 ||
         (accepted && (accepted->dtype != RAD_I32 || numel(accepted) < N)) ||

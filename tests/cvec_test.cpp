@@ -13,6 +13,7 @@
 #include "rad_test.h"
 
 #include "cvec.h"
+#include "device/device.h"
 
 #include <algorithm>
 #include <cmath>
@@ -511,6 +512,179 @@ TEST(additive_mode_preserves_raw_values_negative_scales_and_distinct_salt) {
                               R"({"mode":"add","scale":-1.0,"layer_range":[1,3]})");
     CHECK(gap_r.rc < 0);
     CHECK(gap_r.err.find("2") != std::string::npos);
+}
+
+/* CAST mode (`mode: "cast"`): tests valid GGUF+JSON loading, device buffer packing/upload/view,
+ * and schema validation rejecting OOB route_map expert IDs, negative think_after/min_margin,
+ * wrong router_layer/rank, missing router tensors, and malformed layer_range/scale. */
+TEST(cast_mode_loads_packs_device_layout_and_validates_schema) {
+    const int64_t n = 16, layers = 4, n_routes = 2, n_experts = 3, hc = 4;
+    const int64_t hn = hc * n;
+    const int64_t rank = hc * n_experts;
+
+    auto make_cast = [&](int64_t router_n_routes, int64_t dir_rank, bool with_router,
+                         bool per_stream = true) {
+        GgufWriter w;
+        w.strs.push_back({ "general.architecture", "controlvector" });
+        w.strs.push_back({ "controlvector.model_hint", "hyv4flash" });
+        w.ints.push_back({ "controlvector.layer_count", (int32_t) layers });
+        if (per_stream) w.ints.push_back({ "controlvector.per_stream", 1 });
+        if (with_router) {
+            std::vector<float> mu((size_t) (n * hc));
+            for (int64_t i = 0; i < (int64_t) mu.size(); ++i) mu[(size_t) i] = 0.01f * (float) (i + 1);
+            w.tensors.push_back({ "router.mu", std::move(mu), hc });
+
+            std::vector<float> rw((size_t) (n * hc * router_n_routes));
+            for (int64_t i = 0; i < (int64_t) rw.size(); ++i) rw[(size_t) i] = -0.02f * (float) (i + 1);
+            w.tensors.push_back({ "router.w", std::move(rw), hc * router_n_routes });
+        }
+        for (int l = 1; l <= layers; ++l) {
+            std::vector<float> d((size_t) (n * dir_rank));
+            for (int64_t k = 0; k < dir_rank; ++k)
+                for (int64_t i = 0; i < n; ++i)
+                    d[(size_t) (k * n + i)] = 0.5f * (float) (l + k) + 0.01f * (float) i;
+            w.tensors.push_back({ "direction." + std::to_string(l), std::move(d), dir_rank });
+        }
+        return w;
+    };
+
+    auto load_cast = [&](const GgufWriter& w, const std::string& leaf, const std::string& json) {
+        const std::string path = radtest::tmp_path(leaf);
+        w.write(path);
+        const std::string side = path.substr(0, path.find_last_of('.')) + ".json";
+        {
+            std::ofstream f(side, std::ios::binary | std::ios::trunc);
+            f << json;
+        }
+        Loaded out;
+        out.rc = rad::control_vector_load(path, "hyv4flash", n, 6, &out.cv, &out.err, hc);
+        return out;
+    };
+
+    const std::string valid_json = R"({
+        "mode": "cast",
+        "scale": -0.75,
+        "layer_range": [1, 4],
+        "cast": {
+            "router_layer": 2,
+            "n_routes": 2,
+            "n_experts": 3,
+            "think_after": 12,
+            "min_margin": 0.25,
+            "router_bias": [0.1, -0.2],
+            "route_map": [[0, 1, -1], [2, -1, 0]],
+            "route_names": ["r0", "r1"]
+        }
+    })";
+    const Loaded ok_cast = load_cast(make_cast(n_routes, rank, true), "cast-valid.gguf", valid_json);
+    CHECK_OK(ok_cast.rc);
+    CHECK_EQ(ok_cast.cv.mode, (int64_t) RAD_CVEC_MODE_CAST);
+    CHECK_EQ(ok_cast.cv.is_cast(), true);
+    CHECK_EQ(ok_cast.cv.cast_router_layer, (int64_t) 2);
+    CHECK_EQ(ok_cast.cv.cast_n_routes, n_routes);
+    CHECK_EQ(ok_cast.cv.cast_n_experts, n_experts);
+    CHECK_EQ(ok_cast.cv.cast_think_after, (int64_t) 12);
+    CHECK_NEAR(ok_cast.cv.cast_min_margin, 0.25f, 1e-6);
+    CHECK_NEAR(ok_cast.cv.user_scale, -0.75f, 1e-6);
+    CHECK_EQ(ok_cast.cv.cast_rmap.size(), (size_t) 6);
+    CHECK_EQ(ok_cast.cv.cast_rmap[2], -1);
+    CHECK_EQ(ok_cast.cv.cast_rmap[3], 2);
+    CHECK_EQ(ok_cast.cv.cast_route_names.size(), (size_t) 2);
+    CHECK_EQ(ok_cast.cv.cast_router.size(), (size_t) ((1 + n_routes) * hn + n_routes));
+    CHECK_NEAR(ok_cast.cv.cast_router[(size_t) ((1 + n_routes) * hn + 0)], 0.1f, 1e-6);
+    CHECK_NEAR(ok_cast.cv.cast_router[(size_t) ((1 + n_routes) * hn + 1)], -0.2f, 1e-6);
+
+    /* Salt must differ from ADD mode on identical direction tensors. */
+    const Loaded add_same = load_cast(make_cast(n_routes, rank, false), "cast-vs-add.gguf",
+                                      R"({"mode":"add","scale":-0.75,"layer_range":[1,4]})");
+    CHECK_OK(add_same.rc);
+    CHECK(rad::control_vector_salt(ok_cast.cv) != rad::control_vector_salt(add_same.cv));
+
+    /* Verify control_vector_upload + control_vector_view layout packing & seq_route init (-1). */
+    const float* d_buf = rad::control_vector_upload(ok_cast.cv, 0);
+    CHECK(d_buf != nullptr);
+    if (d_buf) {
+        const RadControlVector view = rad::control_vector_view(ok_cast.cv, d_buf);
+        CHECK_EQ(view.mode, (int64_t) RAD_CVEC_MODE_CAST);
+        CHECK_EQ(view.cast_router_layer, (int64_t) 2);
+        CHECK_EQ(view.cast_n_routes, n_routes);
+        CHECK_EQ(view.cast_n_experts, n_experts);
+        CHECK_EQ(view.cast_think_after, (int64_t) 12);
+        CHECK_EQ(view.cast_max_slots, rad::kCastMaxSlots);
+        CHECK_NEAR(view.cast_min_margin, 0.25f, 1e-6);
+        CHECK(view.cast_router != nullptr);
+        CHECK(view.cast_rmap != nullptr);
+        CHECK(view.cast_seq_route != nullptr);
+        CHECK_EQ(((uintptr_t) view.cast_router - (uintptr_t) view.dir) & 63, (uintptr_t) 0);
+        CHECK_EQ(((uintptr_t) view.cast_rmap - (uintptr_t) view.dir) & 63, (uintptr_t) 0);
+        CHECK_EQ(((uintptr_t) view.cast_seq_route - (uintptr_t) view.dir) & 63, (uintptr_t) 0);
+
+        std::vector<float> got_rt(ok_cast.cv.cast_router.size());
+        std::vector<int32_t> got_rm(ok_cast.cv.cast_rmap.size());
+        std::vector<int32_t> got_sr((size_t) rad::kCastMaxSlots, 0);
+        RadStream st = nullptr;
+        CHECK_OK(rad_stream_create(&st, 0));
+        CHECK_OK(rad_memcpy_async(got_rt.data(), view.cast_router, got_rt.size() * 4, st));
+        CHECK_OK(rad_memcpy_async(got_rm.data(), view.cast_rmap, got_rm.size() * 4, st));
+        CHECK_OK(rad_memcpy_async(got_sr.data(), view.cast_seq_route, got_sr.size() * 4, st));
+        CHECK_OK(rad_stream_sync(st));
+        rad_stream_destroy(st);
+        for (size_t i = 0; i < got_rt.size(); ++i) CHECK_EQ(got_rt[i], ok_cast.cv.cast_router[i]);
+        for (size_t i = 0; i < got_rm.size(); ++i) CHECK_EQ(got_rm[i], ok_cast.cv.cast_rmap[i]);
+        for (int32_t s : got_sr) CHECK_EQ(s, -1);
+        rad_dev_free((void*) d_buf, RAD_MEM_DEVICE);
+    }
+
+    /* Rejections: OOB route_map expert IDs (99 and -2). */
+    const Loaded oob_hi = load_cast(make_cast(n_routes, rank, true), "cast-oob-hi.gguf",
+        R"({"mode":"cast","scale":1.0,"layer_range":[1,4],"cast":{"router_layer":2,"n_routes":2,"n_experts":3,"think_after":0,"min_margin":0.0,"router_bias":[0,0],"route_map":[[0,99,-1],[1,2,0]]}})");
+    CHECK(oob_hi.rc < 0);
+    CHECK(oob_hi.err.find("route_map") != std::string::npos);
+
+    const Loaded oob_lo = load_cast(make_cast(n_routes, rank, true), "cast-oob-lo.gguf",
+        R"({"mode":"cast","scale":1.0,"layer_range":[1,4],"cast":{"router_layer":2,"n_routes":2,"n_experts":3,"think_after":0,"min_margin":0.0,"router_bias":[0,0],"route_map":[[0,-2,-1],[1,2,0]]}})");
+    CHECK(oob_lo.rc < 0);
+
+    /* Rejections: negative think_after and negative min_margin. */
+    const Loaded neg_ta = load_cast(make_cast(n_routes, rank, true), "cast-neg-ta.gguf",
+        R"({"mode":"cast","scale":1.0,"layer_range":[1,4],"cast":{"router_layer":2,"n_routes":2,"n_experts":3,"think_after":-5,"min_margin":0.0,"router_bias":[0,0],"route_map":[[0,1,-1],[2,1,0]]}})");
+    CHECK(neg_ta.rc < 0);
+
+    const Loaded neg_mm = load_cast(make_cast(n_routes, rank, true), "cast-neg-mm.gguf",
+        R"({"mode":"cast","scale":1.0,"layer_range":[1,4],"cast":{"router_layer":2,"n_routes":2,"n_experts":3,"think_after":0,"min_margin":-0.1,"router_bias":[0,0],"route_map":[[0,1,-1],[2,1,0]]}})");
+    CHECK(neg_mm.rc < 0);
+
+    /* Rejections: wrong router_layer (0 or >= n_model_layers), wrong rank, missing router tensors. */
+    const Loaded bad_rl0 = load_cast(make_cast(n_routes, rank, true), "cast-rl0.gguf",
+        R"({"mode":"cast","scale":1.0,"layer_range":[1,4],"cast":{"router_layer":0,"n_routes":2,"n_experts":3,"think_after":0,"min_margin":0.0,"router_bias":[0,0],"route_map":[[0,1,-1],[2,1,0]]}})");
+    CHECK(bad_rl0.rc < 0);
+
+    const Loaded bad_rl6 = load_cast(make_cast(n_routes, rank, true), "cast-rl6.gguf",
+        R"({"mode":"cast","scale":1.0,"layer_range":[1,4],"cast":{"router_layer":6,"n_routes":2,"n_experts":3,"think_after":0,"min_margin":0.0,"router_bias":[0,0],"route_map":[[0,1,-1],[2,1,0]]}})");
+    CHECK(bad_rl6.rc < 0);
+
+    const Loaded bad_rank = load_cast(make_cast(n_routes, hc * 2, true), "cast-bad-rank.gguf", valid_json);
+    CHECK(bad_rank.rc < 0);
+
+    const Loaded no_router = load_cast(make_cast(n_routes, rank, false), "cast-no-router.gguf", valid_json);
+    CHECK(no_router.rc < 0);
+
+    /* Rejections: malformed layer_range and non-finite/non-numeric scale must return RAD_E_FORMAT. */
+    const Loaded bad_lr = load_cast(make_cast(n_routes, rank, true), "cast-bad-lr.gguf",
+        R"({"mode":"cast","scale":1.0,"layer_range":[1,2,3],"cast":{"router_layer":2,"n_routes":2,"n_experts":3,"think_after":0,"min_margin":0.0,"router_bias":[0,0],"route_map":[[0,1,-1],[2,1,0]]}})");
+    CHECK_EQ(bad_lr.rc, (int) RAD_E_FORMAT);
+
+    const Loaded bad_lr_type = load_cast(make_cast(n_routes, rank, true), "cast-bad-lrt.gguf",
+        R"({"mode":"cast","scale":1.0,"layer_range":["1","4"],"cast":{"router_layer":2,"n_routes":2,"n_experts":3,"think_after":0,"min_margin":0.0,"router_bias":[0,0],"route_map":[[0,1,-1],[2,1,0]]}})");
+    CHECK_EQ(bad_lr_type.rc, (int) RAD_E_FORMAT);
+
+    const Loaded bad_scale = load_cast(make_cast(n_routes, rank, true), "cast-bad-scale.gguf",
+        R"({"mode":"cast","scale":"not_a_number","layer_range":[1,4],"cast":{"router_layer":2,"n_routes":2,"n_experts":3,"think_after":0,"min_margin":0.0,"router_bias":[0,0],"route_map":[[0,1,-1],[2,1,0]]}})");
+    CHECK_EQ(bad_scale.rc, (int) RAD_E_FORMAT);
+
+    const Loaded inf_scale = load_cast(make_cast(n_routes, rank, true), "cast-inf-scale.gguf",
+        R"({"mode":"cast","scale":1e309,"layer_range":[1,4],"cast":{"router_layer":2,"n_routes":2,"n_experts":3,"think_after":0,"min_margin":0.0,"router_bias":[0,0],"route_map":[[0,1,-1],[2,1,0]]}})");
+    CHECK_EQ(inf_scale.rc, (int) RAD_E_FORMAT);
 }
 
 RAD_TEST_MAIN()

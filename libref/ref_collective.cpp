@@ -110,7 +110,10 @@ static int publish(int rank, int world, const RadTensor* x, int64_t nel) {
 /* Staging, so a rank does not overwrite its buffer while a peer still reads it. Uses the arena's
  * scratch when large enough, else the per-thread workspace (for direct callers that pass none). */
 static float* staging(const RadArgs* a, int64_t nel) {
-    if (a->scratch && a->scratch_bytes >= nel * (int64_t)sizeof(float))
+    int64_t bytes = 0;
+    if (a && a->scratch && nel > 0 &&
+        !__builtin_mul_overflow(nel, (int64_t)sizeof(float), &bytes) &&
+        a->scratch_bytes >= bytes)
         return (float*)a->scratch;
     return ws_get((size_t)nel);
 }
@@ -121,13 +124,17 @@ int ref_collective_init(const RadParam* p, int n_p, int rank, int world_size,
                         void** out) {
     /* The geometry's world size wins: declare states it and RadBuildCtx divided the model by it
      * (spec §9). */
-    int ws = world_size;
-    for (int i = 0; i < n_p; ++i)
-        if (p[i].key && std::strcmp(p[i].key, "world_size") == 0 && p[i].kind == RAD_P_INT)
-            ws = (int)p[i].ival;
+    int64_t ws = world_size;
+    if (p) {
+        for (int i = 0; i < n_p; ++i)
+            if (p[i].key && std::strcmp(p[i].key, "world_size") == 0 && p[i].kind == RAD_P_INT)
+                ws = p[i].ival;
+    }
     if (out) *out = nullptr;
-    if (ws <= 1) return RAD_OK;
-    RAD_REF_TRY(join(rank, ws, true));
+    if (ws <= 0) return RAD_E_SHAPE;
+    if (ws > REF_MAX_RANKS) return RAD_E_UNSUPPORTED;
+    if (ws == 1) return RAD_OK;
+    RAD_REF_TRY(join(rank, (int)ws, true));
     if (out) *out = &group();
     return RAD_OK;
 }
@@ -145,10 +152,21 @@ void ref_collective_fini(void* inst) {
 extern "C" void ref_collective_timeout_ms(int ms) { g_timeout_ms.store(ms > 0 ? ms : 30000); }
 
 int64_t ref_all_reduce_scratch(const RadArgs* a) {
+    if (!a) return RAD_E_INVAL;
     const int64_t ws = p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
-    if (ws <= 1) return 0;
-    const int64_t nel = p_int(a, "numel", a->n_t > 0 ? numel(&a->t[0]) : 0);
-    return nel * (int64_t)sizeof(float);
+    if (ws <= 0) return RAD_E_SHAPE;
+    if (ws > REF_MAX_RANKS) return RAD_E_UNSUPPORTED;
+    if (ws == 1) return 0;
+    int64_t nel = 0;
+    if (p_find(a, "numel")) {
+        nel = p_int(a, "numel", 0);
+        if (nel < 0) return RAD_E_SHAPE;
+    } else if (a->n_t > 0) {
+        if (!a->t || !numel_ok(&a->t[0], &nel)) return RAD_E_SHAPE;
+    }
+    int64_t bytes = 0;
+    if (nel > 0 && __builtin_mul_overflow(nel, (int64_t)sizeof(float), &bytes)) return RAD_E_SHAPE;
+    return bytes;
 }
 
 /* ------------------------------------------------------------------ all_reduce */
@@ -159,24 +177,30 @@ int ref_all_reduce(const RadArgs* a, RadStream) {
     if (!have(a, 1)) return RAD_E_INVAL;
     const RadTensor* x = &a->t[0];
     const RadTensor* y = t_in(a, 1);
+    int64_t x_nel = 0, y_nel = 0;
+    if (!numel_ok(x, &x_nel)) return RAD_E_SHAPE;
     /* The message is the operand; `numel` is the band. See band_rows in ref_common.h. */
-    const int64_t nel = band_rows(numel(x), p_int(a, "numel", 0));
+    const int64_t nel = band_rows(x_nel, p_int(a, "numel", 0));
     if (nel <= 0) return RAD_E_SHAPE;
-    if (y && numel(y) < nel) return RAD_E_SHAPE;
+    if (y && (!numel_ok(y, &y_nel) || y_nel < nel)) return RAD_E_SHAPE;
     const RadTensor* dst = y ? y : x;
 
-    const int world = (int)p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    const int64_t world = p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    if (world <= 0) return RAD_E_SHAPE;
+    if (world > REF_MAX_RANKS) return RAD_E_UNSUPPORTED;
     if (world <= 1) {
         /* x already holds the answer; copy it to a separate destination if one was given. */
         if (y) for (int64_t i = 0; i < nel; ++i) stt(y, offlin(y, i), ldt(x, offlin(x, i)));
         return RAD_OK;
     }
-    RAD_REF_TRY(publish(a->rank, world, x, nel));
+    int64_t scratch_need = 0;
+    if (__builtin_mul_overflow(nel, (int64_t)sizeof(float), &scratch_need)) return RAD_E_SHAPE;
+    RAD_REF_TRY(publish(a->rank, (int)world, x, nel));
     Group& g = group();
     float* acc = staging(a, nel);
     for (int64_t i = 0; i < nel; ++i) {
         float s = 0.0f;
-        for (int r = 0; r < world; ++r) s += ld_dt(g.dt[r], g.slot[r], i);
+        for (int r = 0; r < (int)world; ++r) s += ld_dt(g.dt[r], g.slot[r], i);
         acc[i] = s;
     }
 
@@ -197,14 +221,19 @@ int ref_all_reduce(const RadArgs* a, RadStream) {
 int ref_all_gather(const RadArgs* a, RadStream) {
     if (!have(a, 2)) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *y = &a->t[1];
+    int64_t x_nel = 0, y_nel = 0, nw = 0;
+    if (!numel_ok(x, &x_nel) || !numel_ok(y, &y_nel)) return RAD_E_SHAPE;
     /* The contribution is the operand; `numel` is the band. See band_rows in ref_common.h. */
-    const int64_t nel = band_rows(numel(x), p_int(a, "numel", 0));
-    const int world = (int)p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
-    if (nel <= 0 || numel(y) < nel * world) return RAD_E_SHAPE;
+    const int64_t nel = band_rows(x_nel, p_int(a, "numel", 0));
+    const int64_t world = p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    if (nel <= 0 || world <= 0 || !mul2_ok(nel, world, &nw) || y_nel < nw) return RAD_E_SHAPE;
+    if (world > REF_MAX_RANKS) return RAD_E_UNSUPPORTED;
     /* A byte copy needs whole-byte elements; sub-byte codes are refused (no caller gathers packed
      * weights). */
     const int64_t esz = rad_dtype_bytes(x->dtype, 1);
     if (esz <= 0 || y->dtype != x->dtype) return RAD_E_DTYPE;
+    const int64_t row = p_int(a, "row", 0);
+    if (row < 0 || (row > 0 && nel % row)) return RAD_E_SHAPE;
 
     if (world <= 1) {
         for (int64_t i = 0; i < nel; ++i)
@@ -213,14 +242,12 @@ int ref_all_gather(const RadArgs* a, RadStream) {
         return RAD_OK;
     }
 
-    RAD_REF_TRY(publish(a->rank, world, x, nel));
+    RAD_REF_TRY(publish(a->rank, (int)world, x, nel));
     Group& g = group();
     /* Placement. `row` absent (or the whole message) is plain concatenation; present, it is
      * row-interleaved, x [rows][row] into y [rows][world][row], the form the vocab-parallel
      * candidate merge reads (one row of candidates per sampled position at one stride). */
-    const int64_t row = p_int(a, "row", 0);
-    if (row < 0 || (row > 0 && nel % row)) return RAD_E_SHAPE;
-    for (int r = 0; r < world; ++r)
+    for (int r = 0; r < (int)world; ++r)
         for (int64_t i = 0; i < nel; ++i) {
             const int64_t o = (row > 0 && row < nel)
                                   ? (i / row) * (world * row) + (int64_t)r * row + (i % row)

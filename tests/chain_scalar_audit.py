@@ -1,24 +1,37 @@
 #!/usr/bin/env python3
-"""chain_scalar_audit.py BUILD_DIR OUT_DIR [--check]
+"""chain_scalar_audit.py BUILD_DIR OUT_DIR [--check] [--require-r4d]
 
 A chained wait ends with an acquire: the agent-scope fence for the vector caches and, unless the kernel's wait is the
-variant that leaves it out, `s_dcache_inv` for the scalar data cache (libr4d/r4d_chain.h). A kernel may use that
+variant that leaves it out, `s_dcache_inv` for the scalar data cache (libr4d_hy4flash/r4d_chain.h). A kernel may use that
 variant only when nothing it reads behind the wait goes through a scalar load. This audit compiles every HIP unit that
 holds a chained kernel to gfx1201 assembly with the build's own flags (compile_commands.json) and checks each chained
 (`r4dchain`) kernel: one that has no `s_dcache_inv` must have no scalar load, from a base other than the kernel
 argument segment (s[0:1]), behind its in-kernel acquire (`global_inv` at device or system scope).
 
 --list also lists the kernels that keep it, with their scalar-load counts.
---check exits 1 when a kernel breaks that rule. Without it the kernels that skip the instruction are listed."""
+--check exits 1 when a kernel breaks that rule. Without it the kernels that skip the instruction are listed.
+--require-r4d requires >0 libr4d_hy4flash .hip units and >0 audited chained kernels."""
 import json, sys, os, re, shlex, subprocess, concurrent.futures as cf
 
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
 bd, out = os.path.abspath(args[0]), os.path.abspath(args[1])
 check = "--check" in sys.argv
+require_r4d = "--require-r4d" in sys.argv
 os.makedirs(out, exist_ok=True)
 cc = json.load(open(bd + "/compile_commands.json"))
+has_hip = any(e["file"].endswith(".hip") for e in cc)
 units = [e for e in cc if e["file"].endswith(".hip") and
-         ("/libr4d/" in e["file"] or "/core/device/" in e["file"] or "/core/sched/" in e["file"])]
+         ("/libr4d_hy4flash/" in e["file"] or "/core/device/" in e["file"] or "/core/sched/" in e["file"])]
+r4d_units = [e for e in units if "/libr4d_hy4flash/" in e["file"]]
+if not units:
+    if require_r4d or has_hip:
+        print("FAIL chain_scalar_audit: 0 matching .hip units in compile_commands.json", file=sys.stderr)
+        sys.exit(1)
+    print("chained kernels 0: no .hip units to audit (HIP OFF)")
+    sys.exit(0)
+if require_r4d and not r4d_units:
+    print("FAIL chain_scalar_audit: --require-r4d set but 0 /libr4d_hy4flash/ .hip units found", file=sys.stderr)
+    sys.exit(1)
 
 
 def sregs(t):
@@ -57,7 +70,9 @@ def run(e):
 
 
 with cf.ThreadPoolExecutor(int(os.environ.get("J", "24"))) as ex:
-    sfs = [s for s in ex.map(run, units) if s]
+    results = list(ex.map(run, units))
+compile_fail = sum(1 for s in results if s is None)
+sfs = [s for s in results if s]
 bad = nk = skip = keep = 0
 for fn in sorted(sfs):
     cur = None
@@ -120,6 +135,12 @@ for fn in sorted(sfs):
             bad += 1
         print("%s skips s_dcache_inv: %-90s scalar loads behind the acquire: %d %s" %
               ("BAD" if r["after"] else "ok ", r["name"][:90], r["after"], r["ex"]))
-print("chained kernels %d: keep s_dcache_inv %d, skip it %d, of those with a scalar load behind the acquire %d" %
-      (nk, keep, skip, bad))
+print("audited %d unit(s) (%d libr4d_hy4flash); chained kernels %d: keep s_dcache_inv %d, skip it %d, of those with a scalar load behind the acquire %d" %
+      (len(sfs), len(r4d_units), nk, keep, skip, bad))
+if compile_fail:
+    print("FAIL chain_scalar_audit: %d unit(s) failed compilation" % compile_fail, file=sys.stderr)
+    sys.exit(1)
+if (require_r4d or has_hip) and nk == 0:
+    print("FAIL chain_scalar_audit: 0 chained kernels audited", file=sys.stderr)
+    sys.exit(1)
 sys.exit(1 if (check and bad) else 0)

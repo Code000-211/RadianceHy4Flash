@@ -2,7 +2,7 @@
  * "Hy4-flash"): independent hyper-connections, absorbed MLA with a sink, non-absorbed attention
  * with a sink, the compressed indexer's pooling and score, and Engram.
  *
- * The semantics are the design notes' (hy4flash/kernels/*.md), checked against Hugging Face
+ * The semantics are the design notes' (hy4flash kernel design notes), checked against Hugging Face
  * transformers at c2ec8505 (HYV4Flash*). Conventions of this file, which are libref's:
  *
  *   * f32 accumulation in a fixed order (keys ascending, then columns ascending), no FMA
@@ -649,9 +649,11 @@ int ref_gate_mul(const RadArgs* a, RadStream) {
     const int64_t n = p_int(a, "n", 0);
     if (n < 1 || y.rank < 1) return RAD_E_SHAPE;
     const int64_t M = rows_of(&y, n);
-    if (M < 1 || numel(&x) < M * n || numel(&g) < M * n || y.shape[y.rank - 1] != n)
+    int64_t mn = 0, x_nel = 0, g_nel = 0;
+    if (M < 1 || !mul2_ok(M, n, &mn) || !numel_ok(&x, &x_nel) || !numel_ok(&g, &g_nel) ||
+        x_nel < mn || g_nel < mn || y.shape[y.rank - 1] != n)
         return RAD_E_SHAPE;
-    REF_PAR_FOR(M * n)
+    REF_PAR_FOR(mn)
     for (int64_t r = 0; r < M; ++r) {
         const int64_t xb = rowoff(&x, r, n), gb = rowoff(&g, r, n), yb = rowoff(&y, r, n);
         for (int64_t i = 0; i < n; ++i)
@@ -1109,13 +1111,19 @@ int ref_engram_ids(const RadArgs* a, RadStream) {
     if (heads < 1 || ngram < 2 || ngram > 8 || heads % (ngram - 1) || msize < 1) return RAD_E_SHAPE;
     if (pad < 0 || pad >= msize) return RAD_E_INVAL;
     const int64_t per = heads / (ngram - 1), ctx = ngram - 1;
-    if (tok.rank < 1 || numel(&tok) < 1 || numel(&map) < msize || numel(&mult) < ngram ||
-        numel(&vsz) < heads || numel(&off) < heads || cu.rank != 1 || cu.shape[0] < 2)
+    int64_t tok_nel = 0, map_nel = 0, mult_nel = 0, vsz_nel = 0, off_nel = 0, ahead_nel = 0;
+    if (tok.rank < 1 || !numel_ok(&tok, &tok_nel) || tok_nel < 1 || !numel_ok(&map, &map_nel) ||
+        map_nel < msize || !numel_ok(&mult, &mult_nel) || mult_nel < ngram ||
+        !numel_ok(&vsz, &vsz_nel) || vsz_nel < heads || !numel_ok(&off, &off_nel) ||
+        off_nel < heads || cu.rank != 1 || cu.shape[0] < 2)
         return RAD_E_SHAPE;
-    const int64_t A = ahead ? numel(ahead) / heads : 0;
-    const int64_t M = numel(&tok) - A, n_seq = cu.shape[0] - 1;
-    if (M < 1 || numel(&pos) < M || ids.rank != 2 || ids.shape[0] < M || ids.shape[1] != heads ||
-        numel(&mask) < M || st.rank < 2 || st.shape[st.rank - 1] < ctx ||
+    if (ahead && !numel_ok(ahead, &ahead_nel)) return RAD_E_SHAPE;
+    const int64_t A = ahead ? ahead_nel / heads : 0;
+    const int64_t M = tok_nel - A, n_seq = cu.shape[0] - 1;
+    int64_t pos_nel = 0, mask_nel = 0;
+    if (M < 1 || !numel_ok(&pos, &pos_nel) || pos_nel < M || ids.rank != 2 || ids.shape[0] < M ||
+        ids.shape[1] != heads || !numel_ok(&mask, &mask_nel) || mask_nel < M || st.rank < 2 ||
+        st.shape[st.rank - 1] < ctx ||
         (ahead && (ahead->rank != 2 || ahead->shape[1] != heads || cu_at(&cu, n_seq) != M)))
         return RAD_E_SHAPE;
     for (int64_t h = 0; h < heads; ++h)
@@ -1205,9 +1213,11 @@ int ref_engram_norm(const RadArgs* a, RadStream) {
     if (H < 1 || n < 1 || !std::isfinite(eps) || eps < 0 || e.rank != 2 || e.shape[0] < 1)
         return RAD_E_SHAPE;
     const int64_t M = e.shape[0];
-    if (!matrix(e, M, H * n) || !matrix(y, M, H * n) || gain.rank != 1 || numel(&gain) != H * n)
+    int64_t hn = 0, mhn = 0, gain_nel = 0;
+    if (!mul2_ok(H, n, &hn) || !mul2_ok(M, hn, &mhn) || !matrix(e, M, hn) || !matrix(y, M, hn) ||
+        gain.rank != 1 || !numel_ok(&gain, &gain_nel) || gain_nel != hn)
         return RAD_E_SHAPE;
-    REF_PAR_FOR(M * H * n)
+    REF_PAR_FOR(mhn)
     for (int64_t m = 0; m < M; ++m)
         for (int64_t h = 0; h < H; ++h) {
             double sq = 0;
@@ -1234,12 +1244,17 @@ int ref_engram_gate(const RadArgs* a, RadStream) {
     const float eps = p_f32(a, "eps", 0);
     if (n < 1 || hc < 1 || !std::isfinite(eps) || eps < 0 || h.rank != 2 || h.shape[0] < 1)
         return RAD_E_SHAPE;
-    const int64_t M = h.shape[0], W = hc * n;
-    if (!matrix(h, M, W) || !matrix(key, M, W) || !matrix(val, M, n) || numel(&mask) < M ||
-        numel(&wk) != W || numel(&wq) != W || numel(&wv) != n || numel(&wb) != W)
+    const int64_t M = h.shape[0];
+    int64_t W = 0, mw4 = 0, mask_nel = 0, wk_nel = 0, wq_nel = 0, wv_nel = 0, wb_nel = 0;
+    if (!mul2_ok(hc, n, &W) || !mul3_ok(M, W, 4, &mw4) || !numel_ok(&mask, &mask_nel) ||
+        !numel_ok(&wk, &wk_nel) || !numel_ok(&wq, &wq_nel) || !numel_ok(&wv, &wv_nel) ||
+        !numel_ok(&wb, &wb_nel))
+        return RAD_E_SHAPE;
+    if (!matrix(h, M, W) || !matrix(key, M, W) || !matrix(val, M, n) || mask_nel < M ||
+        wk_nel != W || wq_nel != W || wv_nel != n || wb_nel != W)
         return RAD_E_SHAPE;
     const float inv_sqrt_n = (float)std::pow((double)n, -0.5);
-    REF_PAR_FOR(M * hc * n * 4)
+    REF_PAR_FOR(mw4)
     for (int64_t m = 0; m < M; ++m) {
         if (!ld_idx(&mask, m)) continue;
         std::vector<float> main((size_t)n);

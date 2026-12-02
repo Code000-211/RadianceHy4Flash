@@ -72,10 +72,11 @@ int tiles_of(const RadArgs* a, const RadTensor* segs, const RadTensor* geom, int
     g->Hp = at(geom, RAD_VGEOM_LAT_H) / patch;
     g->Wp = at(geom, RAD_VGEOM_LAT_W) / patch;
     const int64_t vr = g->R - g->v0;
+    int64_t fhw = 0, TT = 0, nt = 0;
     if (g->F <= 0 || g->Hp <= 0 || g->Wp <= 0 || g->F > vr || g->Hp > vr || g->Wp > vr ||
-        g->F * g->Hp * g->Wp != vr)
+        !mul3_ok(g->F, g->Hp, g->Wp, &fhw) || fhw != vr)
         return RAD_E_SHAPE;
-    const int64_t TT = g->tt * g->th * g->tw;
+    if (!mul3_ok(g->tt, g->th, g->tw, &TT)) return RAD_E_SHAPE;
     g->start.clear();
     g->len.clear();
     for (int64_t s = 0; s + 1 < n_seg; ++s)
@@ -83,11 +84,11 @@ int tiles_of(const RadArgs* a, const RadTensor* segs, const RadTensor* geom, int
             g->start.push_back(r);
             g->len.push_back(std::min(TT, e - r));
         }
-    g->nb = (g->Hp + g->th - 1) / g->th;
-    g->nc = (g->Wp + g->tw - 1) / g->tw;
+    g->nb = (g->Hp - 1) / g->th + 1;
+    g->nc = (g->Wp - 1) / g->tw + 1;
     g->P = (int64_t)g->start.size();
-    g->V = (g->F + g->tt - 1) / g->tt * g->nb * g->nc;
-    g->N = g->P + g->V;
+    nt = (g->F - 1) / g->tt + 1;
+    if (!mul3_ok(nt, g->nb, g->nc, &g->V) || !add2_ok(g->P, g->V, &g->N)) return RAD_E_SHAPE;
     const double keep = (1.0 - sparsity) * (double)g->V;
     g->k = std::max<int64_t>(1, std::min<int64_t>((int64_t)std::ceil(keep), g->V));
     return RAD_OK;
@@ -198,8 +199,9 @@ int common(const RadArgs* a, const RadTensor* q, const RadTensor* segs, const Ra
     c->hd = p_int(a, "head_dim", 0);
     if (c->hd <= 0) return RAD_E_SHAPE;
     c->nh = heads_in(q, c->hd);
-    if (c->nh <= 0) return RAD_E_SHAPE;
-    return tiles_of(a, segs, geom, numel(q) / (c->nh * c->hd), &c->g);
+    int64_t nhhd = 0, q_nel = 0;
+    if (c->nh <= 0 || !mul2_ok(c->nh, c->hd, &nhhd) || !numel_ok(q, &q_nel)) return RAD_E_SHAPE;
+    return tiles_of(a, segs, geom, q_nel / nhhd, &c->g);
 }
 
 int caps(const RadTensor* sel, const RadTensor* co, Call* c) {
@@ -534,7 +536,11 @@ AVX_KERNEL(vsa_select) {
     Call c;
     if (const int rc = common(a, q, segs, geom, &c); rc < 0) return rc;
     const Tiles& g = c.g;
-    const int64_t hd = c.hd, nh = c.nh, need = g.R * nh * hd;
+    const int64_t hd = c.hd, nh = c.nh;
+    int64_t need = 0, nhn = 0, per_s = 0;
+    if (!mul3_ok(g.R, nh, hd, &need) || !mul2_ok(nh, g.N, &nhn) ||
+        !mul3_ok(nh, g.N, hd, &per_s))
+        return RAD_E_SHAPE;
     if (numel(k) < need || (v && numel(v) < need)) return RAD_E_SHAPE;
     if (const int rc = caps(sel, co, &c); rc < 0) return rc;
     const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)hd));
@@ -543,20 +549,24 @@ AVX_KERNEL(vsa_select) {
     const int64_t N = g.N, P = g.P, V = g.V, kk = g.k;
     /* The scores run in whole vectors across tiles, through zero key columns up to Np: from tile
      * 0 for the coarse branch, else from the last multiple of the width at or below P. */
-    const int64_t Np = (N + VF_N - 1) / VF_N * VF_N;
+    int64_t np_num = 0, Np = 0, kt_sz = 0, nh_hd = 0, np_nph = 0;
+    if (!add2_ok(N, VF_N - 1, &np_num) || !mul2_ok(np_num / VF_N, VF_N, &Np) ||
+        !mul3_ok(nh, hd, Np, &kt_sz) || !mul2_ok(nh, hd, &nh_hd) ||
+        !mul2_ok(nh, Np, &np_nph))
+        return RAD_E_SHAPE;
     const int64_t j0 = co ? 0 : P / VF_N * VF_N;
 
     /* The tile means [n_head][N][hd], and the key means transposed, [n_head][hd][Np]. Kept at
      * their high-water size; the parallel regions read them through pointers taken here. */
     static thread_local std::vector<float> pool;
-    const size_t per = (size_t)(nh * N * hd);
-    pool.resize(per * (co ? 3 : 2) + (size_t)(nh * hd * Np));
+    const size_t per = (size_t)per_s;
+    pool.resize(per * (size_t)(co ? 3 : 2) + (size_t)kt_sz);
     float* qp = pool.data();
     float* kp = qp + per;
     float* vp = co ? kp + per : nullptr;
     float* kt = kp + per * (co ? 2 : 1);
 
-    AVX_PARALLEL_FOR_IF(nh * g.R * hd >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(need >= AVX_PAR_MIN)
     for (int64_t u = 0; u < nh * N; ++u) {
         const int64_t h = u / N, j = u % N;
         float* scr = scratch_f32((size_t)(hd + 16));
@@ -581,7 +591,10 @@ AVX_KERNEL(vsa_select) {
             for (; d < hd; ++d) mu[d] /= n;
         }
     }
-    AVX_PARALLEL_FOR_IF(nh * Np * hd >= AVX_PAR_MIN)
+    int64_t par2 = 0, par3 = 0;
+    if (!mul2_ok(np_nph, hd, &par2)) par2 = INT64_MAX;
+    if (!mul3_ok(nhn, Np, hd, &par3)) par3 = INT64_MAX;
+    AVX_PARALLEL_FOR_IF(par2 >= AVX_PAR_MIN)
     for (int64_t hdd = 0; hdd < nh * hd; ++hdd) {
         const int64_t h = hdd / hd, d = hdd % hd;
         float* kr = kt + hdd * Np;
@@ -590,7 +603,7 @@ AVX_KERNEL(vsa_select) {
     }
 
     const int64_t kc = c.kc, scap = c.scap, ccap = c.ccap, ss = laststride(sel);
-    AVX_PARALLEL_FOR_IF(nh * N * Np * hd >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(par3 >= AVX_PAR_MIN)
     for (int64_t u = 0; u < nh * N; ++u) {
         const int64_t h = u / N, i = u % N;
         if (i < P && !co) continue;
@@ -659,9 +672,14 @@ AVX_KERNEL(attn_vsa) {
     Call c;
     if (const int rc = common(a, q, segs, geom, &c); rc < 0) return rc;
     const Tiles& g = c.g;
-    const int64_t hd = c.hd, nh = c.nh, need = g.R * nh * hd;
+    const int64_t hd = c.hd, nh = c.nh;
+    int64_t need = 0, need_ks = 0, nhn = 0, nhhd = 0;
+    if (!mul3_ok(g.R, nh, hd, &need) || !mul2_ok(g.R, nh, &need_ks) ||
+        !mul2_ok(nh, g.N, &nhn) || !mul2_ok(nh, hd, &nhhd))
+        return RAD_E_SHAPE;
     if (numel(k) < need || numel(v) < need || numel(o) < need || (gt && numel(gt) < need))
         return RAD_E_SHAPE;
+    if (pv8 && numel(vsc) < nhhd) return RAD_E_SHAPE;
     if (const int rc = caps(sel, co, &c); rc < 0) return rc;
     const int64_t N = g.N, P = g.P, kk = g.k, ss = laststride(sel);
     for (int64_t h = 0; h < nh; ++h)
@@ -685,7 +703,7 @@ AVX_KERNEL(attn_vsa) {
     t.scale = p_f32(a, "scale", 1.0f / std::sqrt((float)hd));
     t.i8 = i8;
     if (i8) {
-        if (numel(k8) < need || numel(ks) < g.R * nh) return RAD_E_SHAPE;
+        if (numel(k8) < need || numel(ks) < need_ks) return RAD_E_SHAPE;
         t.k8 = k8;
         t.ks = ks;
         t.K8 = heads_of(k8, nh, hd);
@@ -694,7 +712,7 @@ AVX_KERNEL(attn_vsa) {
     /* Dynamic: a prefix query tile sees every tile, a video one the prefix and k tiles, and a
      * unit's arithmetic does not depend on the thread that runs it. */
 #ifdef _OPENMP
-    AVX_PRAGMA(omp parallel for schedule(dynamic, 1) if(nh * g.R * hd >= AVX_PAR_MIN ||
+    AVX_PRAGMA(omp parallel for schedule(dynamic, 1) if(need >= AVX_PAR_MIN ||
                avx_par_forced()) num_threads(avx_team_size()))
 #endif
     for (int64_t u = 0; u < nh * N; ++u) {

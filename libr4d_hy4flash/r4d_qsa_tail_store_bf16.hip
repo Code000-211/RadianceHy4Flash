@@ -67,7 +67,9 @@ __device__ __forceinline__ QsaTailMeta qsa_tail_store_meta(QSA_TAIL_STORE_PARAMS
     const int si = sidx[(size_t)s * sidx_ld];
     if (si < 0 || si >= slots) return m;
 
-    const int row = pos[t] % ring;
+    const int p = pos[t];
+    if (p < 0) return m;
+    const int row = p % ring;
     m.dst = (size_t)si * s_slot + (size_t)row * s_row;
     m.on = true;
     return m;
@@ -134,10 +136,13 @@ extern "C" int r4d_rad_qsa_tail_store(const RadArgs* a, RadStream stream) {
     const RadTensor* st = r4d_opt(a, QT_STATE);
     const RadTensor* sx = r4d_opt(a, QT_SIDX);
     if (!k || !po || !cu || !st || !sx) return R4D_NO(RAD_E_INVAL);
+    if (k->dtype != RAD_BF16 || st->dtype != RAD_BF16 || po->dtype != RAD_I32 ||
+        cu->dtype != RAD_I32 || sx->dtype != RAD_I32)
+        return R4D_NO(RAD_E_DTYPE);
     if (k->rank != 2) return R4D_NO(RAD_E_SHAPE);
     /* The state arrives as the group declared it: [slots, heads, ring, n], heads 1
      * (core/engine_bringup.cpp). */
-    if (st->rank != 4 || st->shape[1] != 1) return R4D_NO(RAD_E_SHAPE);
+    if (st->rank != 4 || st->shape[0] < 1 || st->shape[1] != 1) return R4D_NO(RAD_E_SHAPE);
     if (st->stride[3] != 1) return R4D_NO(RAD_E_STRIDE);
     const long long n     = r4d_geti_or(a, "n", 0);
     const long long ratio = r4d_geti_or(a, "ratio", 0);
@@ -146,15 +151,33 @@ extern "C" int r4d_rad_qsa_tail_store(const RadArgs* a, RadStream stream) {
     const long long T = k->shape[0];
     if (T < 1 || k->shape[1] != n) return R4D_NO(RAD_E_SHAPE);
     if (st->shape[2] < ring || st->shape[3] != n) return R4D_NO(RAD_E_SHAPE);
+    long long st_s0_min = 0;
+    if (st->stride[2] < n || !r4d_mul_ok(st->shape[2], st->stride[2], &st_s0_min) ||
+        st->stride[0] < st_s0_min)
+        return R4D_NO(RAD_E_STRIDE);
     /* The sequence count comes from cu_seqlens, not the state's slot count (the declared
      * max_seqs). */
+    if (cu->rank != 1 || cu->shape[0] < 2 || !r4d_contig(cu) || !r4d_contig(po))
+        return R4D_NO(RAD_E_SHAPE);
     const long long seqs = r4d_numel(cu) - 1;
     if (seqs < 1 || r4d_numel(po) < T) return R4D_NO(RAD_E_SHAPE);
-    const long long sxp = sx->rank >= 2 ? r4d_row_pitch(sx) : 1;
-    if (sxp < 1 || r4d_dim(sx, 0) < seqs) return R4D_NO(RAD_E_SHAPE);
+    long long sxp = 1;
+    if (sx->rank >= 2) {
+        if (sx->shape[0] < seqs) return R4D_NO(RAD_E_SHAPE);
+        sxp = r4d_row_pitch(sx);
+        if (sxp < sx->shape[1]) return R4D_NO(RAD_E_STRIDE);
+    } else if (sx->rank == 1) {
+        if (sx->shape[0] < seqs) return R4D_NO(RAD_E_SHAPE);
+        if (!r4d_contig(sx)) return R4D_NO(RAD_E_STRIDE);
+    } else {
+        return R4D_NO(RAD_E_SHAPE);
+    }
     const long long kp = r4d_row_pitch(k);
-    if (kp < 0) return R4D_NO(RAD_E_STRIDE);
-    if (k->dtype != RAD_BF16 || st->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (kp < n) return R4D_NO(RAD_E_STRIDE);
+    if (!r4d_i32_ok(T) || !r4d_i32_ok(n) || !r4d_i32_ok(ring) || !r4d_i32_ok(seqs) ||
+        !r4d_i32_ok(st->shape[0]) || !r4d_i32_ok(kp) || !r4d_i32_ok(st->stride[0]) ||
+        !r4d_i32_ok(st->stride[2]) || !r4d_i32_ok(sxp))
+        return R4D_NO(RAD_E_SHAPE);
     return r4d_qsa_tail_store_bf16_emit(r4d_addr(k), r4d_addr(po), r4d_addr(cu), r4d_addr(sx),
                                         r4d_addr(st), (int)T, (int)n, (int)ring, (int)seqs,
                                         (int)st->shape[0], (int)kp, (int)st->stride[0],

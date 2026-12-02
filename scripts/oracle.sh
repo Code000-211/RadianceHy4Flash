@@ -16,25 +16,18 @@
 # Large containers: a 166 GiB container with a 12 GiB host pool can be OOM-killed part way
 # through. That is a host limit, not a defect; the verdicts printed before it died are valid.
 # Lower HOSTPOOL or window the sweep with FROM/TO. An operand over RADIANCE_OP_ORACLE_MAXBYTES
-# (4 GiB), such as Flash-Next's 47.68 GiB PLE n-gram table, is reported NOT CHECKED with its name
+# (4 GiB), such as Hy4-flash's Engram n-gram tables, is reported NOT CHECKED with its name
 # and size and the sweep continues; raise the cap if the host can hold three copies.
 #
 # Relayouted weights: a kernel that claims a weight may relayout its canonical planes at load (e.g.
-# libr4d's fp8a8 weights in WMMA fragment order). The oracle maps them back through the device
+# libr4d_hy4flash's fp8a8/i8a8 weights in WMMA fragment order). The oracle maps them back through the device
 # row's RadUnrelayoutFn and decodes them before comparing; a row that relayouts without publishing
 # an inverse is reported NOT CHECKED by name, which is a coverage gap, not a pass. The fp8 rows,
 # the int8 (i8a8) block rows, the MoE 4-bit expert plane and its E4M3 scale views (both grouped
-# GEMMs, every class) and the dense w4 rows are checked; the w8a16, w8a8, w2a8 and mxfp4 rows are
-# not.
+# GEMMs, every class) and the dense IQR / w4 rows are checked.
 #
-# `gemm_w2a8_nt` (the 2-bit draft head on every speculating container: mtp.draft_head.weight,
-# dspark.draft_head.weight, dflash.draft_head.weight) is a missing zero point, not a missing
-# inverse. It uses an unsigned asymmetric grid, value = (code - zero) * scale per (row, group of
-# 128), and the zero plane lives in `b_scale` beside the scale (r4d.w2a8.sz.g128, a packed pair a
-# dword). The reference reads `b` as codes and `b_scale` as a symmetric scale, so closing this
-# needs a zero point in `gemm_nt_q`'s schema and an asymmetric reader in libref. r4d_selftest's
-# gemm_w2a8_nt case covers it against a host decode of the canonical planes, and since the draft
-# head only proposes tokens the target verifies, an error here costs acceptance, never output.
+# Ops without a published inverse or zero-point oracle are reported NOT CHECKED; `r4d_hy4flash_selftest`
+# covers those kernels against host decodes of the canonical planes.
 #
 # Collectives are checked only when both ranks arm on the same issue. libref's all_reduce is a
 # rendezvous: it waits on a barrier for every rank's message. Each rank arms on its own issue
@@ -51,17 +44,11 @@
 # answers in place; the two-rank wire has its own tests (tests/wire_test.cpp and the tp2
 # determinism gate).
 #
-# Ops with no libref row report "0 op(s) checked, N skipped for want of a reference kernel": the five
-# QSA ops (qsa_block_key, qsa_score, qsa_select, qsa_work, qsa_tail_store), dflash_conv,
-# gate_quant_fp8, router_topk_scatter, qk_norm_rope_gate and ar_rmsnorm_quant_fp8. Each has a
-# numeric case in r4d_selftest (the QSA ops against f64 evaluations of their formulae, a host sort
-# and a host walk; the four fusions byte-identical against the unfused pair they replace). What is
+# Ops with no libref row report "0 op(s) checked, N skipped for want of a reference kernel": e.g.
+# QSA/indexer ops (`qsa_select`, `qsa_work`, `qsa_tail_store`) and fused quant/norm chains. Each
+# has a numeric case in `r4d_hy4flash_selftest` (against f64 evaluations of their formulae, host
+# sorts/walks, or byte-identical comparisons against the unfused pair they replace). What is
 # missing is only the check on the engine's own operands.
-#
-# Coverage across Flash-Next (four-bit MoE, QSA, PLE), Qwen3.6-35B-A3B (fp8 MoE), the 27B dense
-# with the DFlash2 drafter and MiniCPM5-2B with DSpark: 42 distinct op types, every comparison
-# made agrees. Every speculating container leaves NOT CHECKED only `gdn_recurrent_update` under
-# the anchor state form (covered by r4d_selftest) and the w2a8 draft head weight above.
 #
 # At MAXN=400 the budget is spent inside the prefill of a deep model; reach the drafter and the
 # sampler chain with FROM past the prefill or an OPS list that skips the GEMMs. Run both for a
@@ -71,7 +58,7 @@
 #   FROM/TO   issue-index window                 TOL=0.02  relative tolerance
 #   M=path    container                          PROMPT/MT the request to run
 P="${P:-8302}"
-M="${M:-$HOME/models/rad/minicpm5-2b-dspark.v2.rad}"
+M="${M:-$HOME/models/rad/hy4-flash-iqr-v4-u3.rad}"
 pkill -f "port $P"; while pgrep -f "port $P" >/dev/null; do sleep 1; done
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="${BUILD:-$ROOT/build}"

@@ -92,11 +92,7 @@ int ref_dfly_sel(const RadArgs* a, RadStream) {
         }
     }
     /* A table the caller sized too narrow fails its rows (len 0, the attention then gives 0 and the
-     * proposal is verified anyway); a debug build also says so. */
-#ifndef NDEBUG
-    if (overflow) return RAD_E_SHAPE;
-#else
+     * proposal is verified anyway), matching the GPU kernel across Debug and Release. */
     (void)overflow;
-#endif
     return RAD_OK;
 }

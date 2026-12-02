@@ -55,12 +55,13 @@ int ref_hc_enter(const RadArgs* a, RadStream) {
     const RadTensor* h = &a->t[1];
     const int64_t n  = p_int(a, "n", 0);
     const int64_t hc = p_int(a, "hc", 0);
-    if (n <= 0 || hc <= 1) return RAD_E_SHAPE;
-    const int64_t rows = numel(x) / n;
-    if (rows <= 0 || numel(h) < rows * hc * n) return RAD_E_SHAPE;
-    REF_PAR_FOR(rows * hc * n)
+    int64_t hn = 0, total = 0;
+    if (n <= 0 || hc <= 1 || !mul2_ok(hc, n, &hn)) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(x, n);
+    if (rows <= 0 || !mul2_ok(rows, hn, &total) || numel(h) < total) return RAD_E_SHAPE;
+    REF_PAR_FOR(total)
     for (int64_t r = 0; r < rows; ++r) {
-        const int64_t xb = rowoff(x, r, n), hb = rowoff(h, r, hc * n);
+        const int64_t xb = rowoff(x, r, n), hb = rowoff(h, r, hn);
         const int64_t xs = laststride(x), hs = laststride(h);
         for (int64_t i = 0; i < n; ++i) {
             const float v = ldt(x, xb + i * xs);
@@ -94,32 +95,41 @@ int ref_hc_read(const RadArgs* a, RadStream) {
     const int64_t lr = p_int(a, "lowrank", 0);
     const float  eps = p_f32(a, "eps", 1e-6f);
     const float wadd = p_f32(a, "wadd", 0.0f);
-    if (n <= 0 || hc <= 1 || lr <= 0) return RAD_E_SHAPE;
-    const int64_t hn = hc * n;
+    int64_t hn = 0, rn = 0, rhn = 0, lrhn = 0;
+    if (n <= 0 || hc <= 1 || lr <= 0 || !mul2_ok(hc, n, &hn) || !mul2_ok(lr, hn, &lrhn))
+        return RAD_E_SHAPE;
 
-    const int64_t rows = numel(h) / hn;
-    if (rows <= 0 || numel(x) < rows * n || numel(w) < hn) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(h, hn);
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || !mul2_ok(rows, hn, &rhn) ||
+        numel(x) < rn || numel(w) < hn)
+        return RAD_E_SHAPE;
     /* The mixing matrices are plain, or codes and a scale plane joined (ref_planes.h; `mix`
      * e4m3), read element by element as the core's decoder gives them. A plain matrix's dtype is
      * what the gate it feeds is rounded to; a joined one's gates are rounded to h's. */
     ScaledRows jd, ju;
     const bool jdown = is_joined(down), jup = is_joined(up);
     if (jdown) RAD_REF_TRY(scaled_rows(down, lr, hn, &jd));
-    else if (numel(down) < lr * hn) return RAD_E_SHAPE;
+    else if (numel(down) < lrhn) return RAD_E_SHAPE;
     if (jup) RAD_REF_TRY(scaled_rows(up, hn, lr, &ju));
-    else if (numel(up) < hn * lr) return RAD_E_SHAPE;
+    else if (numel(up) < lrhn) return RAD_E_SHAPE;
     const uint32_t ddt = jdown ? h->dtype : down->dtype, udt = jup ? h->dtype : up->dtype;
-    if (injw && numel(injw) < hc * hn) return RAD_E_SHAPE;
-    /* An inject weight without an inject output would compute scalars nobody reads; refused. */
-    if (injw && (!inj || !inj->data || numel(inj) < rows * hc)) return RAD_E_SHAPE;
+    int64_t hchn = 0, rhc = 0;
+    if (injw) {
+        if (!mul2_ok(hc, hn, &hchn) || numel(injw) < hchn) return RAD_E_SHAPE;
+        /* An inject weight without an inject output would compute scalars nobody reads; refused. */
+        if (!inj || !inj->data || !mul2_ok(rows, hc, &rhc) || numel(inj) < rhc)
+            return RAD_E_SHAPE;
+    }
 
     int64_t g = 0;
     int64_t ngrp = 0;
     if (q && q->data) {
         g = p_int(a, "group", 0);
         if (g <= 0 || g > n) g = n;
-        ngrp = (n + g - 1) / g;
-        if (numel(q) < rows * n || !s || !s->data || numel(s) < rows * ngrp) return RAD_E_SHAPE;
+        ngrp = (n - 1) / g + 1;
+        int64_t rngrp = 0;
+        if (numel(q) < rn || !s || !s->data || !mul2_ok(rows, ngrp, &rngrp) || numel(s) < rngrp)
+            return RAD_E_SHAPE;
     }
     /* The rotated form rotates each scale group whole, so the group must be a power of two that
      * tiles the row; no weight block was rotated across padding. The result is the
@@ -127,12 +137,18 @@ int ref_hc_read(const RadArgs* a, RadStream) {
     int64_t rg = 0;
     if (rq) {
         rg = p_int(a, "group", 0);
-        if (!pow2(rg) || n % rg != 0 || !rs || numel(rq) < rows * n || numel(rs) < rows * (n / rg))
+        int64_t rrgrp = 0;
+        if (!pow2(rg) || n % rg != 0 || !rs || numel(rq) < rn ||
+            !mul2_ok(rows, n / rg, &rrgrp) || numel(rs) < rrgrp)
             return RAD_E_SHAPE;
         if (rg > REF_HAD_MAX) return RAD_E_UNSUPPORTED;
     }
 
-    REF_PAR_FOR(rows * hn * (2 * lr + hc))
+    int64_t two_lr = 0, sum_lr_hc = 0, par_work = REF_PAR_MIN;
+    if (mul2_ok(2, lr, &two_lr) && add2_ok(two_lr, hc, &sum_lr_hc)) {
+        if (!mul2_ok(rhn, sum_lr_hc, &par_work)) par_work = REF_PAR_MIN;
+    }
+    REF_PAR_FOR(par_work)
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t hb = rowoff(h, r, hn), xb = rowoff(x, r, n);
         const int64_t hs = laststride(h), xs = laststride(x), ws = laststride(w);
@@ -234,13 +250,15 @@ int ref_hc_write(const RadArgs* a, RadStream) {
 
     const int64_t n  = p_int(a, "n", 0);
     const int64_t hc = p_int(a, "hc", 0);
-    if (n <= 0 || hc <= 1) return RAD_E_SHAPE;
-    const int64_t hn = hc * n;
+    int64_t hn = 0, rhn = 0, rhc = 0;
+    if (n <= 0 || hc <= 1 || !mul2_ok(hc, n, &hn)) return RAD_E_SHAPE;
 
-    const int64_t rows = numel(y) / n;
-    if (rows <= 0 || numel(h) < rows * hn || numel(inj) < rows * hc) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(y, n);
+    if (rows <= 0 || !mul2_ok(rows, hn, &rhn) || !mul2_ok(rows, hc, &rhc) ||
+        numel(h) < rhn || numel(inj) < rhc)
+        return RAD_E_SHAPE;
 
-    REF_PAR_FOR(rows * hn)
+    REF_PAR_FOR(rhn)
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t yb = rowoff(y, r, n), hb = rowoff(h, r, hn), ib = rowoff(inj, r, hc);
         const int64_t ys = laststride(y), hs = laststride(h), is = laststride(inj);
@@ -286,18 +304,18 @@ int ref_hc_project(const RadArgs* a, RadStream) {
     const int64_t vsep = p_int(a, "vsep", 0);
     if (vsep != 0 && vsep != n) return RAD_E_INVAL;
     const int64_t vrows = vsep != 0 ? hc : 1;
-    if (n <= 0 || hc <= 1) return RAD_E_SHAPE;
-    if (numel(v) < vrows * n) return RAD_E_SHAPE;
-    const int64_t hn = hc * n;
+    int64_t hn = 0, vn = 0, rhc = 0;
+    if (n <= 0 || hc <= 1 || !mul2_ok(hc, n, &hn) || !mul2_ok(vrows, n, &vn)) return RAD_E_SHAPE;
+    if (numel(v) < vn) return RAD_E_SHAPE;
 
     const int64_t rows = rows_of(h, hn);
-    if (rows <= 0 || numel(on) < rows) return RAD_E_SHAPE;
+    if (rows <= 0 || !mul2_ok(rows, hc, &rhc) || numel(on) < rows) return RAD_E_SHAPE;
 
     /* Rows are independent: each dot is over one row's own streams. The parallel index is the
      * (row, stream) pair, so one row's hc streams may run on different threads without sharing an
      * accumulator. */
-    REF_PAR_FOR(rows * hc)
-    for (int64_t k = 0; k < rows * hc; ++k) {
+    REF_PAR_FOR(rhc)
+    for (int64_t k = 0; k < rhc; ++k) {
         const int64_t r = k / hc, c = k % hc;
         if (ld_int(on->dtype, on->data, offlin(on, r)) == 0) continue;
         const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
@@ -330,15 +348,15 @@ int ref_hc_add(const RadArgs* a, RadStream) {
     const int64_t vsep = p_int(a, "vsep", 0);
     if (vsep != 0 && vsep != n) return RAD_E_INVAL;
     const int64_t vrows = vsep != 0 ? hc : 1;
-    if (n <= 0 || hc <= 1) return RAD_E_SHAPE;
-    if (numel(v) < vrows * n) return RAD_E_SHAPE;
-    const int64_t hn = hc * n;
+    int64_t hn = 0, vn = 0, rhc = 0;
+    if (n <= 0 || hc <= 1 || !mul2_ok(hc, n, &hn) || !mul2_ok(vrows, n, &vn)) return RAD_E_SHAPE;
+    if (numel(v) < vn) return RAD_E_SHAPE;
 
     const int64_t rows = rows_of(h, hn);
-    if (rows <= 0 || numel(on) < rows) return RAD_E_SHAPE;
+    if (rows <= 0 || !mul2_ok(rows, hc, &rhc) || numel(on) < rows) return RAD_E_SHAPE;
 
-    REF_PAR_FOR(rows * hc)
-    for (int64_t k = 0; k < rows * hc; ++k) {
+    REF_PAR_FOR(rhc)
+    for (int64_t k = 0; k < rhc; ++k) {
         const int64_t r = k / hc, c = k % hc;
         const int64_t flag = ld_int(on->dtype, on->data, offlin(on, r));
         if (flag == 0) continue;
@@ -363,15 +381,16 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
     const int64_t n_routes = p_int(a, "n_routes", 0), max_slots = p_int(a, "max_slots", 0);
     const float min_margin = p_f32(a, "min_margin", 0.0f);
     if (n <= 0 || hc <= 1 || n_routes < 1 || n_routes > 8 || max_slots < 1) return RAD_E_SHAPE;
-    const int64_t hn = hc * n;
+    int64_t hn = 0, rtbl_w = 0, need_rtbl = 0;
+    if (!mul2_ok(hc, n, &hn) || !mul2_ok(1 + n_routes, hn, &rtbl_w) ||
+        !add2_ok(rtbl_w, n_routes, &need_rtbl))
+        return RAD_E_SHAPE;
     const int64_t rows = rows_of(h, hn);
     if (rows <= 0 || numel(on) < rows || numel(seq_route) < max_slots) return RAD_E_SHAPE;
-    if (numel(rtbl) < (1 + n_routes) * hn + n_routes) return RAD_E_SHAPE;
+    if (numel(rtbl) < need_rtbl) return RAD_E_SHAPE;
+    if (rtbl->dtype != RAD_F32 || on->dtype != RAD_I32 || seq_route->dtype != RAD_I32)
+        return RAD_E_DTYPE;
 
-    const float* rt = (const float*)rtbl->data;
-    const float* mu = rt;
-    const float* bias = rt + (1 + n_routes) * hn;
-    int32_t* sr = (int32_t*)seq_route->data;
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t flag = ld_int(on->dtype, on->data, offlin(on, r));
         if ((flag & 0xF) != 1) continue;
@@ -380,23 +399,24 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
         const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
         double ss = 0.0;
         for (int64_t j = 0; j < hn; ++j) {
-            const double d = (double)ldt(h, hb + j * hs) - (double)mu[j];
+            const double d = (double)ldt(h, hb + j * hs) - (double)ldt(rtbl, offlin(rtbl, j));
             ss += d * d;
         }
         const double inv = 1.0 / std::sqrt(ss + 1e-12);
         int32_t best = -1;
         double best_s = -1e30, second_s = -1e30;
         for (int64_t c = 0; c < n_routes; ++c) {
-            const float* wc = rt + (1 + c) * hn;
+            const int64_t wbase = (1 + c) * hn;
             double acc = 0.0;
             for (int64_t j = 0; j < hn; ++j)
-                acc += ((double)ldt(h, hb + j * hs) - (double)mu[j]) * (double)wc[j];
-            const double sc = (double)bias[c] + acc * inv;
+                acc += ((double)ldt(h, hb + j * hs) - (double)ldt(rtbl, offlin(rtbl, j))) *
+                       (double)ldt(rtbl, offlin(rtbl, wbase + j));
+            const double sc = (double)ldt(rtbl, offlin(rtbl, (1 + n_routes) * hn + c)) + acc * inv;
             if (sc > best_s) { second_s = best_s; best_s = sc; best = (int32_t)c; }
             else if (sc > second_s) { second_s = sc; }
         }
         if (n_routes > 1 && (best_s - second_s) < (double)min_margin) best = -1;
-        sr[slot] = best;
+        st_int(seq_route->dtype, seq_route->data, offlin(seq_route, slot), best);
     }
     return RAD_OK;
 }
@@ -413,30 +433,37 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
     const int64_t max_slots = p_int(a, "max_slots", 0);
     const float sc = p_f32(a, "scale", 1.0f);
     if (n <= 0 || hc <= 1 || n_routes < 1 || n_experts < 1 || max_slots < 1) return RAD_E_SHAPE;
-    const int64_t hn = hc * n;
-    const int64_t rows = rows_of(h, hn);
-    if (rows <= 0 || numel(v) < n_experts * hn || numel(on) < rows ||
-        numel(seq_route) < max_slots || numel(rmap) < n_routes * 3)
+    int64_t hn = 0, need_v = 0, need_rmap = 0;
+    if (!mul2_ok(hc, n, &hn) || !mul2_ok(n_experts, hn, &need_v) ||
+        !mul2_ok(n_routes, 3, &need_rmap))
         return RAD_E_SHAPE;
-    const float* vt = (const float*)v->data;
-    const int32_t* sr = (const int32_t*)seq_route->data;
-    const int32_t* rm = (const int32_t*)rmap->data;
+    const int64_t rows = rows_of(h, hn);
+    if (rows <= 0 || numel(v) < need_v || numel(on) < rows ||
+        numel(seq_route) < max_slots || numel(rmap) < need_rmap)
+        return RAD_E_SHAPE;
+    if (v->dtype != RAD_F32 || on->dtype != RAD_I32 || seq_route->dtype != RAD_I32 ||
+        rmap->dtype != RAD_I32)
+        return RAD_E_DTYPE;
+    const bool v_rows_ok = v->rank >= 2 && v->shape[v->rank - 1] == n;
+    const int64_t vs = laststride(v);
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t flag = ld_int(on->dtype, on->data, offlin(on, r));
         const int64_t phase = flag & 0xF;
         if (phase < 2 || phase > 4) continue;
         const int64_t slot = (flag >> 8) & 0xFFF;
         if (slot < 0 || slot >= max_slots) continue;
-        const int32_t route = sr[slot];
+        const int64_t route = ld_int(seq_route->dtype, seq_route->data, offlin(seq_route, slot));
         if (route < 0 || route >= n_routes) continue;
-        const int32_t expert = rm[route * 3 + (phase - 2)];
+        const int64_t expert = ld_int(rmap->dtype, rmap->data, offlin(rmap, route * 3 + (phase - 2)));
         if (expert < 0 || expert >= n_experts) continue;
         const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
         for (int64_t c = 0; c < hc; ++c) {
-            const float* vs = vt + ((int64_t)expert * hc + c) * n;
+            const int64_t vr = (int64_t)expert * hc + c;
+            const int64_t vb = v_rows_ok ? rowoff(v, vr, n) : 0;
             for (int64_t i = 0; i < n; ++i) {
                 const int64_t j = hb + (c * n + i) * hs;
-                stt(h, j, ldt(h, j) + sc * vs[i]);
+                const float vv = v_rows_ok ? ldt(v, vb + i * vs) : ldt(v, offlin(v, vr * n + i));
+                stt(h, j, ldt(h, j) + sc * vv);
             }
         }
     }
@@ -493,20 +520,25 @@ int ref_mtp_enter(const RadArgs* a, RadStream) {
     int64_t ngroup    = p_int(a, "ngroup", hc);
     if (n <= 0 || hc <= 1) return RAD_E_SHAPE;
     if (ngroup != 1 && ngroup != hc) return RAD_E_SHAPE;
-    const int64_t hn = hc * n;
+    int64_t hn = 0, nn = 0, rn = 0, rhn = 0;
+    if (!mul2_ok(hc, n, &hn) || !mul2_ok(n, n, &nn)) return RAD_E_SHAPE;
 
-    const int64_t rows = numel(h) / hn;
-    if (rows <= 0 || numel(e) < rows * n || numel(x) < rows * hn) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(h, hn);
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || !mul2_ok(rows, hn, &rhn) ||
+        numel(e) < rn || numel(x) < rhn)
+        return RAD_E_SHAPE;
     if (numel(w_h) < hn || numel(w_e) < n) return RAD_E_SHAPE;
     /* The fc matrices are plain, or codes and a scale plane joined (`fc` e4m3), as hc_read's. */
     ScaledRows jh, je;
     const bool jfh = is_joined(fc_h), jfe = is_joined(fc_e);
     if (jfh) RAD_REF_TRY(scaled_rows(fc_h, n, n, &jh));
-    else if (numel(fc_h) < n * n) return RAD_E_SHAPE;
+    else if (numel(fc_h) < nn) return RAD_E_SHAPE;
     if (jfe) RAD_REF_TRY(scaled_rows(fc_e, n, n, &je));
-    else if (numel(fc_e) < n * n) return RAD_E_SHAPE;
+    else if (numel(fc_e) < nn) return RAD_E_SHAPE;
 
-    REF_PAR_FOR(rows * hn * n)
+    int64_t par_work = REF_PAR_MIN;
+    if (!mul2_ok(rhn, n, &par_work)) par_work = REF_PAR_MIN;
+    REF_PAR_FOR(par_work)
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t hb = rowoff(h, r, hn), eb = rowoff(e, r, n), xb = rowoff(x, r, hn);
         const int64_t hs = laststride(h), es = laststride(e), xs = laststride(x);

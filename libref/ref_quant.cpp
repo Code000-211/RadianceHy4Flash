@@ -38,16 +38,22 @@ int ref_quant_act_i8(const RadArgs* a, RadStream) {
     const RadTensor *x = &a->t[0], *q = &a->t[1], *s = &a->t[2];
     const RadTensor* as = t_in(a, 3);
     const int64_t n = p_int(a, "n", 0);
+    int64_t x_nel = 0, q_nel = 0, s_nel = 0, as_nel = 0, rn = 0, as_need = 0;
     if (n <= 0 || n % 16) return RAD_E_SHAPE;            /* whole steps */
     if (q->dtype != RAD_I8) return RAD_E_DTYPE;
     if (laststride(q) != 1) return RAD_E_STRIDE;
-    const int64_t rows = numel(x) / n;
-    if (rows <= 0 || numel(q) < rows * n || numel(s) < rows) return RAD_E_SHAPE;
+    if (!numel_ok(x, &x_nel)) return RAD_E_SHAPE;
+    const int64_t rows = x_nel / n;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || !numel_ok(q, &q_nel) || q_nel < rn ||
+        !numel_ok(s, &s_nel) || s_nel < rows)
+        return RAD_E_SHAPE;
     const int64_t g = as ? p_int(a, "group", 0) : 0;
-    const int64_t mpad = (rows + 15) / 16 * 16;
-    if (as && (g <= 0 || n % g || numel(as) < n / g * mpad)) return RAD_E_SHAPE;
+    const int64_t mpad = ((rows - 1) / 16 + 1) * 16;
+    if (as && (g <= 0 || n % g || !mul2_ok(n / g, mpad, &as_need) ||
+               !numel_ok(as, &as_nel) || as_nel < as_need))
+        return RAD_E_SHAPE;
 
-    REF_PAR_FOR(rows * n)
+    REF_PAR_FOR(rn)
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t xb = rowoff(x, r, n), xs = laststride(x);
         int8_t* qr = (int8_t*)q->data + rowoff(q, r, n);
@@ -75,16 +81,18 @@ int ref_quant_act_i8g(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *q = &a->t[1], *s = &a->t[2];
     const int64_t n = p_int(a, "n", 0);
-    if (n <= 0) return RAD_E_SHAPE;
-    const int64_t rows = numel(x) / n;
-    if (rows <= 0 || numel(q) < rows * n) return RAD_E_SHAPE;
+    int64_t x_nel = 0, q_nel = 0, s_nel = 0, rn = 0, rng = 0;
+    if (n <= 0 || !numel_ok(x, &x_nel)) return RAD_E_SHAPE;
+    const int64_t rows = x_nel / n;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || !numel_ok(q, &q_nel) || q_nel < rn)
+        return RAD_E_SHAPE;
 
     int64_t g = p_int(a, "group", 0);
     if (g <= 0 || g > n) g = n;
-    const int64_t ngrp = (n + g - 1) / g;
-    if (numel(s) < rows * ngrp) return RAD_E_SHAPE;
+    const int64_t ngrp = (n - 1) / g + 1;
+    if (!mul2_ok(rows, ngrp, &rng) || !numel_ok(s, &s_nel) || s_nel < rng) return RAD_E_SHAPE;
 
-    REF_PAR_FOR(rows * n)
+    REF_PAR_FOR(rn)
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t xb = rowoff(x, r, n), qb = rowoff(q, r, n);
         const int64_t xs = laststride(x), qs = laststride(q);
@@ -131,12 +139,17 @@ int ref_had_quant_act_i8(const RadArgs* a, RadStream) {
     const RadTensor *x = &a->t[0], *q = &a->t[1], *s = &a->t[2];
     const int64_t n = p_int(a, "n", 0);
     const int64_t g = p_int(a, "group", 0);
+    int64_t x_nel = 0, q_nel = 0, s_nel = 0, rn = 0, pw = REF_PAR_MIN;
     if (n <= 0 || !pow2(g) || n % g != 0) return RAD_E_SHAPE;
     if (g > REF_HAD_MAX) return RAD_E_UNSUPPORTED;
-    const int64_t rows = numel(x) / n;
-    if (rows <= 0 || numel(q) < rows * n || numel(s) < rows) return RAD_E_SHAPE;
+    if (!numel_ok(x, &x_nel)) return RAD_E_SHAPE;
+    const int64_t rows = x_nel / n;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || !numel_ok(q, &q_nel) || q_nel < rn ||
+        !numel_ok(s, &s_nel) || s_nel < rows)
+        return RAD_E_SHAPE;
 
-    REF_PAR_FOR(rows * n * 8)
+    if (!mul2_ok(rn, 8, &pw)) pw = REF_PAR_MIN;
+    REF_PAR_FOR(pw)
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t xb = rowoff(x, r, n), xs = laststride(x);
         stt(s, r * laststride(s), had_i8_row([&](int64_t i) { return ldt(x, xb + i * xs); }, n, g,
@@ -166,14 +179,19 @@ int ref_rmsnorm_had_quant_i8(const RadArgs* a, RadStream) {
     const int64_t g = p_int(a, "group", 0);
     const float eps = p_f32(a, "eps", 1e-6f);
     const float wadd = p_f32(a, "wadd", 0.0f);
+    int64_t x_nel = 0, q_nel = 0, s_nel = 0, w_nel = 0, res_nel = 0, ob_nel = 0, rn = 0, pw = REF_PAR_MIN;
     if (n <= 0 || !pow2(g) || n % g != 0) return RAD_E_SHAPE;
     if (g > REF_HAD_MAX) return RAD_E_UNSUPPORTED;
-    const int64_t rows = numel(x) / n;
-    if (rows <= 0 || numel(q) < rows * n || numel(s) < rows || numel(w) < n) return RAD_E_SHAPE;
-    if (res && numel(res) < rows * n) return RAD_E_SHAPE;
-    if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
+    if (!numel_ok(x, &x_nel)) return RAD_E_SHAPE;
+    const int64_t rows = x_nel / n;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || !numel_ok(q, &q_nel) || q_nel < rn ||
+        !numel_ok(s, &s_nel) || s_nel < rows || !numel_ok(w, &w_nel) || w_nel < n)
+        return RAD_E_SHAPE;
+    if (res && (!numel_ok(res, &res_nel) || res_nel < rn)) return RAD_E_SHAPE;
+    if (ob && (!numel_ok(ob, &ob_nel) || ob_nel < rn)) return RAD_E_SHAPE;
 
-    REF_PAR_FOR(rows * n * 8)
+    if (!mul2_ok(rn, 8, &pw)) pw = REF_PAR_MIN;
+    REF_PAR_FOR(pw)
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t xb = rowoff(x, r, n), xs = laststride(x), ws = laststride(w);
 
@@ -222,15 +240,21 @@ int ref_gated_had_quant_i8(const RadArgs* a, RadStream) {
     const int64_t g = p_int(a, "group", 0);
     static const char* kActs[] = { "silu", "sigmoid" };
     const int act = p_enum(a, "act", kActs, 2, (int)p_int(a, "mode", 0));
+    int64_t q_nel = 0, s_nel = 0, ga_nel = 0, up_nel = 0, rn = 0, col_w = 0, gan = 0, pw = REF_PAR_MIN;
     if (n <= 0 || !pow2(g) || n % g != 0) return RAD_E_SHAPE;
     if (act != 0 && act != 1) return RAD_E_INVAL;
     if (g > REF_HAD_MAX) return RAD_E_UNSUPPORTED;
-    const int64_t rows = numel(q) / n;
-    if (rows <= 0 || numel(s) < rows) return RAD_E_SHAPE;
-    if (numel(ga) < rows * (up ? n : 2 * n)) return RAD_E_SHAPE;
-    if (up && numel(up) < rows * n) return RAD_E_SHAPE;
+    if (!numel_ok(q, &q_nel)) return RAD_E_SHAPE;
+    const int64_t rows = q_nel / n;
+    if (!up && !mul2_ok(2, n, &col_w)) return RAD_E_SHAPE;
+    if (up) col_w = n;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || !mul2_ok(rows, col_w, &gan) ||
+        !numel_ok(s, &s_nel) || s_nel < rows || !numel_ok(ga, &ga_nel) || ga_nel < gan)
+        return RAD_E_SHAPE;
+    if (up && (!numel_ok(up, &up_nel) || up_nel < rn)) return RAD_E_SHAPE;
 
-    REF_PAR_FOR(rows * n * 8)
+    if (!mul2_ok(rn, 8, &pw)) pw = REF_PAR_MIN;
+    REF_PAR_FOR(pw)
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t gb = rowoff(ga, r, up ? n : 2 * n), gs = laststride(ga);
         const int64_t ub = up ? rowoff(up, r, n) : 0;
@@ -252,15 +276,18 @@ int ref_dequant(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor *q = &a->t[0], *s = &a->t[1], *y = &a->t[2];
     const int64_t n = p_int(a, "n", 0);
-    if (n <= 0) return RAD_E_SHAPE;
-    const int64_t rows = numel(y) / n;
-    if (rows <= 0 || numel(q) < rows * n) return RAD_E_SHAPE;
-    const int64_t ngrp = numel(s) / rows > 0 ? numel(s) / rows : 1;
+    int64_t y_nel = 0, q_nel = 0, s_nel = 0, rn = 0, rng = 0;
+    if (n <= 0 || !numel_ok(y, &y_nel)) return RAD_E_SHAPE;
+    const int64_t rows = y_nel / n;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || !numel_ok(q, &q_nel) || q_nel < rn ||
+        !numel_ok(s, &s_nel))
+        return RAD_E_SHAPE;
+    const int64_t ngrp = s_nel / rows > 0 ? s_nel / rows : 1;
     int64_t g = p_int(a, "group", 0);
-    if (g <= 0) g = (n + ngrp - 1) / ngrp;
-    if (numel(s) < rows * ngrp) return RAD_E_SHAPE;
+    if (g <= 0) g = (n - 1) / ngrp + 1;
+    if (!mul2_ok(rows, ngrp, &rng) || s_nel < rng) return RAD_E_SHAPE;
 
-    REF_PAR_FOR(rows * n)
+    REF_PAR_FOR(rn)
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t qb = rowoff(q, r, n), yb = rowoff(y, r, n), sb = rowoff(s, r, ngrp);
         const int64_t qs = laststride(q), ys = laststride(y), ss = laststride(s);
@@ -282,17 +309,20 @@ static const int kKOFF[8] = {0, 8, 1, 9, 2, 10, 3, 11};
 int ref_dequant_w4(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor *wq = &a->t[0], *ws = &a->t[1], *y = &a->t[2];
+    if (y->rank < 2) return RAD_E_SHAPE;
     const int64_t N = y->shape[0], K = y->shape[1];
     const int64_t group = p_int(a, "group", 128);
     const int64_t twos  = p_int(a, "twos", 1);
-    if (N <= 0 || K <= 0 || N % 16 || K % 64 || group < 1 || K % group) return RAD_E_SHAPE;
+    int64_t nk = 0;
+    if (N <= 0 || K <= 0 || N % 16 || K % 64 || group < 1 || K % group || !mul2_ok(N, K, &nk))
+        return RAD_E_SHAPE;
 
     const uint32_t* Wq = (const uint32_t*)wq->data;
     const uint32_t* Ws = (const uint32_t*)ws->data;
     const int64_t nkb = K / 64, ng = K / group;
-    const int64_t ys = y->stride[1];
+    const int64_t y_rs = y->stride[0], ys = y->stride[1];
 
-    for (int64_t idx = 0; idx < N * K / 8; ++idx) {
+    for (int64_t idx = 0; idx < nk / 8; ++idx) {
         const int s  = (int)(idx & 3);
         const int r  = (int)((idx >> 2) & 15);
         const int lh = (int)((idx >> 6) & 1);
@@ -311,7 +341,7 @@ int ref_dequant_w4(const RadArgs* a, RadStream) {
             const int n = (int)((w >> (4 * i)) & 0xF);
             const float q = twos ? (float)((n ^ 8) - 8) : (float)n;
             const int k = kbase + kKOFF[i];
-            stt(y, (size_t)row_n * K + k, (q - (twos ? 0.f : zero)) * sc);
+            stt(y, (size_t)row_n * y_rs + (size_t)k * ys, (q - (twos ? 0.f : zero)) * sc);
         }
     }
     return RAD_OK;
@@ -337,16 +367,18 @@ int ref_quant_act_fp8(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *q = &a->t[1], *s = &a->t[2];
     const int64_t n = p_int(a, "n", 0);
-    if (n <= 0) return RAD_E_SHAPE;
-    const int64_t rows = numel(x) / n;
-    if (rows <= 0 || numel(q) < rows * n) return RAD_E_SHAPE;
+    int64_t x_nel = 0, q_nel = 0, s_nel = 0, rn = 0, rng = 0;
+    if (n <= 0 || !numel_ok(x, &x_nel)) return RAD_E_SHAPE;
+    const int64_t rows = x_nel / n;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || !numel_ok(q, &q_nel) || q_nel < rn)
+        return RAD_E_SHAPE;
 
     int64_t g = p_int(a, "group", 0);
     if (g <= 0 || g > n) g = n;
-    const int64_t ngrp = (n + g - 1) / g;
-    if (numel(s) < rows * ngrp) return RAD_E_SHAPE;
+    const int64_t ngrp = (n - 1) / g + 1;
+    if (!mul2_ok(rows, ngrp, &rng) || !numel_ok(s, &s_nel) || s_nel < rng) return RAD_E_SHAPE;
 
-    REF_PAR_FOR(rows * n)
+    REF_PAR_FOR(rn)
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t xb = rowoff(x, r, n), qb = rowoff(q, r, n);
         const int64_t xs = laststride(x), qs = laststride(q);
@@ -369,11 +401,14 @@ int ref_quant_cols_fp8(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *y = &a->t[1], *s = &a->t[2];
     const int64_t n = p_int(a, "n", 0);
-    if (n <= 0) return RAD_E_SHAPE;
-    const int64_t rows = numel(x) / n;
-    if (rows <= 0 || numel(y) < rows * n || numel(s) < n) return RAD_E_SHAPE;
+    int64_t x_nel = 0, y_nel = 0, s_nel = 0, rn = 0;
+    if (n <= 0 || !numel_ok(x, &x_nel)) return RAD_E_SHAPE;
+    const int64_t rows = x_nel / n;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || !numel_ok(y, &y_nel) || y_nel < rn ||
+        !numel_ok(s, &s_nel) || s_nel < n)
+        return RAD_E_SHAPE;
     const int64_t xs = laststride(x), ys = laststride(y), ss = laststride(s);
-    REF_PAR_FOR(rows * n)
+    REF_PAR_FOR(rn)
     for (int64_t c = 0; c < n; ++c) {
         float amax = 0.0f;
         for (int64_t r = 0; r < rows; ++r) {
@@ -415,15 +450,19 @@ static int had_quant_act_q8(const RadArgs* a, float top, int64_t rot_cap = 0) {
     const int64_t n = p_int(a, "n", 0);
     const int64_t g = p_int(a, "group", 0);
     /* n % g != 0 is refused: no weight block was rotated across the row's end. */
+    int64_t x_nel = 0, q_nel = 0, s_nel = 0, rn = 0, rng = 0, pw = REF_PAR_MIN;
     if (n <= 0 || !pow2(g) || n % g != 0) return RAD_E_SHAPE;
     if (g > REF_HAD_MAX) return RAD_E_UNSUPPORTED;
     const int64_t rw = rot_cap > 0 && g > rot_cap ? rot_cap : g;
-    const int64_t rows = numel(x) / n;
+    if (!numel_ok(x, &x_nel)) return RAD_E_SHAPE;
+    const int64_t rows = x_nel / n;
     const int64_t ngrp = n / g;
-    if (rows <= 0 || numel(q) < rows * n) return RAD_E_SHAPE;
-    if (numel(s) < rows * ngrp) return RAD_E_SHAPE;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || !mul2_ok(rows, ngrp, &rng) ||
+        !numel_ok(q, &q_nel) || q_nel < rn || !numel_ok(s, &s_nel) || s_nel < rng)
+        return RAD_E_SHAPE;
 
-    REF_PAR_FOR(rows * n * 8)
+    if (!mul2_ok(rn, 8, &pw)) pw = REF_PAR_MIN;
+    REF_PAR_FOR(pw)
     for (int64_t r = 0; r < rows; ++r) {
         float buf[REF_HAD_MAX];
         const int64_t xb = rowoff(x, r, n), qb = rowoff(q, r, n);
@@ -469,14 +508,17 @@ int ref_gram_accum(const RadArgs* a, RadStream) {
     if (!x || !h) return RAD_E_INVAL;
     const int64_t n = p_int(a, "n", 0);
     const int64_t g = p_int(a, "group", 0);
-    if (n <= 0 || (s && g <= 0)) return RAD_E_SHAPE;
-    const int64_t rows = numel(x) / n;
-    const int64_t ngrp = s ? (n + g - 1) / g : 0;
-    if (rows <= 0 || (s && numel(s) < rows * ngrp)) return RAD_E_SHAPE;
+    int64_t x_nel = 0, s_nel = 0, rn = 0, rng = 0, nn = 0, pw = REF_PAR_MIN;
+    if (n <= 0 || (s && g <= 0) || !numel_ok(x, &x_nel)) return RAD_E_SHAPE;
+    const int64_t rows = x_nel / n;
+    const int64_t ngrp = s ? (n - 1) / g + 1 : 0;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) ||
+        (s && (!mul2_ok(rows, ngrp, &rng) || !numel_ok(s, &s_nel) || s_nel < rng)))
+        return RAD_E_SHAPE;
     if (h->rank != 2 || h->shape[0] != n || h->shape[1] != n) return RAD_E_SHAPE;
 
-    std::vector<float> xs((size_t)rows * (size_t)n);
-    REF_PAR_FOR(rows * n)
+    std::vector<float> xs((size_t)rn);
+    REF_PAR_FOR(rn)
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t xb = rowoff(x, r, n), xst = laststride(x);
         const int64_t sb = s ? rowoff(s, r, ngrp) : 0, sst = s ? laststride(s) : 0;
@@ -489,7 +531,8 @@ int ref_gram_accum(const RadArgs* a, RadStream) {
      * below the diagonal; neither form's entries there are part of the contract. */
     const bool upper = p_int(a, "upper", 0) != 0;
     const int64_t hst = laststride(h);
-    REF_PAR_FOR(n * n * rows)
+    if (!mul2_ok(n, n, &nn) || !mul2_ok(nn, rows, &pw)) pw = REF_PAR_MIN;
+    REF_PAR_FOR(pw)
     for (int64_t k1 = 0; k1 < n; ++k1) {
         const int64_t hb = rowoff(h, k1, n);
         for (int64_t k2 = upper ? k1 : 0; k2 < n; ++k2) {
@@ -553,14 +596,18 @@ int ref_rmsnorm_quant_fp8(const RadArgs* a, RadStream) {
     if (n <= 0) return RAD_E_SHAPE;
     int64_t g = p_int(a, "group", 0);
     if (g <= 0 || g > n) g = n;
-    const int64_t ngrp = (n + g - 1) / g;
-    const int64_t rows = numel(x) / n;
-    if (rows <= 0 || numel(q) < rows * n || numel(s) < rows * ngrp || numel(w) < n)
+    const int64_t ngrp = (n - 1) / g + 1;
+    int64_t x_nel = 0, q_nel = 0, s_nel = 0, w_nel = 0, res_nel = 0, ob_nel = 0, rn = 0, rng = 0;
+    if (!numel_ok(x, &x_nel)) return RAD_E_SHAPE;
+    const int64_t rows = x_nel / n;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || !mul2_ok(rows, ngrp, &rng) ||
+        !numel_ok(q, &q_nel) || q_nel < rn || !numel_ok(s, &s_nel) || s_nel < rng ||
+        !numel_ok(w, &w_nel) || w_nel < n)
         return RAD_E_SHAPE;
-    if (res && numel(res) < rows * n) return RAD_E_SHAPE;
-    if (ob  && numel(ob)  < rows * n) return RAD_E_SHAPE;
+    if (res && (!numel_ok(res, &res_nel) || res_nel < rn)) return RAD_E_SHAPE;
+    if (ob  && (!numel_ok(ob, &ob_nel) || ob_nel < rn))  return RAD_E_SHAPE;
 
-    REF_PAR_FOR(rows * n)
+    REF_PAR_FOR(rn)
     for (int64_t r = 0; r < rows; ++r) {
         std::vector<float> v((size_t)n);
         const int64_t xb = rowoff(x, r, n), xs = laststride(x), ws = laststride(w);
@@ -597,19 +644,24 @@ int ref_gated_quant_fp8(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor *gu = &a->t[0], *q = &a->t[1], *s = &a->t[2];
     const RadTensor* ob = t_in(a, 3);
+    int64_t ngrp = 0;
     const int64_t n = p_int(a, "n", 0);
     static const char* kActs[] = { "silu", "sigmoid" };
     const int act = p_enum(a, "act", kActs, 2, (int)p_int(a, "mode", 0));
-    if (n <= 0) return RAD_E_SHAPE;
+    int64_t two_n = 0, gu_nel = 0, q_nel = 0, s_nel = 0, ob_nel = 0, rn = 0, rng = 0;
+    if (n <= 0 || !mul2_ok(2, n, &two_n)) return RAD_E_SHAPE;
     if (act != 0 && act != 1) return RAD_E_INVAL;
     int64_t g = p_int(a, "group", 0);
     if (g <= 0 || g > n) g = n;
-    const int64_t ngrp = (n + g - 1) / g;
-    const int64_t rows = numel(gu) / (2 * n);
-    if (rows <= 0 || numel(q) < rows * n || numel(s) < rows * ngrp) return RAD_E_SHAPE;
-    if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
+    ngrp = (n - 1) / g + 1;
+    if (!numel_ok(gu, &gu_nel)) return RAD_E_SHAPE;
+    const int64_t rows = gu_nel / two_n;
+    if (rows <= 0 || !mul2_ok(rows, n, &rn) || !mul2_ok(rows, ngrp, &rng) ||
+        !numel_ok(q, &q_nel) || q_nel < rn || !numel_ok(s, &s_nel) || s_nel < rng)
+        return RAD_E_SHAPE;
+    if (ob && (!numel_ok(ob, &ob_nel) || ob_nel < rn)) return RAD_E_SHAPE;
 
-    REF_PAR_FOR(rows * n)
+    REF_PAR_FOR(rn)
     for (int64_t r = 0; r < rows; ++r) {
         std::vector<float> v((size_t)n);
         const int64_t gb = rowoff(gu, r, 2 * n), gs = laststride(gu);
@@ -663,18 +715,25 @@ int ref_gemm_nt_q_gated(const RadArgs* a, RadStream) {
     if (act != 0 && act != 1) return RAD_E_INVAL;
     int64_t g = p_int(a, "group", 0);
     if (g <= 0 || g > n) g = n;
-    const int64_t ngrp = (n + g - 1) / g;
-    const int64_t M = numel(q) / n;
-    if (M <= 0 || numel(A) < M * K || numel(B) < N * K) return RAD_E_SHAPE;
-    if (numel(s) < M * ngrp) return RAD_E_SHAPE;
-    if (ob && numel(ob) < M * n) return RAD_E_SHAPE;
+    const int64_t ngrp = (n - 1) / g + 1;
+    int64_t q_nel = 0, a_nel = 0, b_nel = 0, s_nel = 0, ob_nel = 0;
+    int64_t mk = 0, nk = 0, mn = 0, mng = 0, pw = REF_PAR_MIN;
+    if (!numel_ok(q, &q_nel)) return RAD_E_SHAPE;
+    const int64_t M = q_nel / n;
+    if (M <= 0 || !mul2_ok(M, K, &mk) || !mul2_ok(N, K, &nk) || !mul2_ok(M, n, &mn) ||
+        !mul2_ok(M, ngrp, &mng) || !numel_ok(A, &a_nel) || a_nel < mk ||
+        !numel_ok(B, &b_nel) || b_nel < nk || !numel_ok(s, &s_nel) || s_nel < mng)
+        return RAD_E_SHAPE;
+    if (ob && (!numel_ok(ob, &ob_nel) || ob_nel < mn)) return RAD_E_SHAPE;
 
     const bool mx = B->dtype == RAD_FP4E2M1;
     const Scales SA = make_scales(as_, M, K, false);
     const Scales SB = make_scales(bs_, N, K, mx);
     const Mat ma = as_mat(A, K), mb = as_mat(B, K);
 
-    REF_PAR_FOR(M * N * K)
+    int64_t mn_tot = 0;
+    if (!mul2_ok(M, N, &mn_tot) || !mul2_ok(mn_tot, K, &pw)) pw = REF_PAR_MIN;
+    REF_PAR_FOR(pw)
     for (int64_t m = 0; m < M; ++m) {
         std::vector<float> row((size_t)N), v((size_t)n);
         for (int64_t j = 0; j < N; ++j) row[(size_t)j] = quant_dot(ma, mb, SA, SB, m, j, K);
@@ -721,23 +780,35 @@ int ref_dflash_select(const RadArgs* a, RadStream) {
 
     const int64_t steps = p_int(a, "steps", 0);
     const int64_t K     = p_int(a, "top_k", 0);
-    /* Rows come from `cand` [M * steps, K]; `M` is the band (see band_rows in ref_common.h). */
-    const int64_t M     = steps > 0 && K > 0
-                        ? band_rows(numel(cand) / (steps * K), p_int(a, "M", 0)) : 0;
     const int64_t R     = p_int(a, "rank", pred->rank >= 2 ? pred->shape[pred->rank - 1] : 0);
     const int64_t nv    = p_int(a, "n_vocab", pred->rank >= 2 ? pred->shape[pred->rank - 2] : 0);
     const int64_t astr  = p_int(a, "anchor_stride", 1);
-    if (M <= 0 || steps <= 0 || K <= 0 || R <= 0 || nv <= 0 || astr <= 0) return RAD_E_SHAPE;
-    if (numel(un) < M * steps * K) return RAD_E_SHAPE;
-    if (numel(anc) < (M - 1) * astr + 1 || numel(out) < M * steps) return RAD_E_SHAPE;
-    if (numel(pred) < nv * R || numel(succ) < nv * R) return RAD_E_SHAPE;
-    if (hp && numel(hp) < M * steps * R) return RAD_E_SHAPE;
+    int64_t sk = 0, cand_nel = 0, ms = 0, msk = 0, nvr = 0, ma = 0, anc_need = 0, msr = 0;
+    if (steps <= 0 || K <= 0 || R <= 0 || nv <= 0 || astr <= 0 ||
+        !mul2_ok(steps, K, &sk) || !numel_ok(cand, &cand_nel))
+        return RAD_E_SHAPE;
+    /* Rows come from `cand` [M * steps, K]; `M` is the band (see band_rows in ref_common.h). */
+    const int64_t M     = band_rows(cand_nel / sk, p_int(a, "M", 0));
+    if (M <= 0 || !mul2_ok(M, steps, &ms) || !mul2_ok(M, sk, &msk) || !mul2_ok(nv, R, &nvr) ||
+        (M > 1 && !mul2_ok(M - 1, astr, &ma)) || !add2_ok(ma, 1, &anc_need))
+        return RAD_E_SHAPE;
+    int64_t un_nel = 0, anc_nel = 0, out_nel = 0, pred_nel = 0, succ_nel = 0, hp_nel = 0;
+    if (!numel_ok(un, &un_nel) || un_nel < msk ||
+        !numel_ok(anc, &anc_nel) || anc_nel < anc_need ||
+        !numel_ok(out, &out_nel) || out_nel < ms ||
+        !numel_ok(pred, &pred_nel) || pred_nel < nvr ||
+        !numel_ok(succ, &succ_nel) || succ_nel < nvr)
+        return RAD_E_SHAPE;
+    if (hp && (!mul2_ok(ms, R, &msr) || !numel_ok(hp, &hp_nel) || hp_nel < msr))
+        return RAD_E_SHAPE;
 
     const int64_t cs = laststride(cand), us = laststride(un), os = laststride(out);
     const int64_t ps = laststride(pred), sxs = laststride(succ);
     const int64_t hs = hp ? laststride(hp) : 1;
 
-    REF_PAR_FOR(M * steps * K * R)
+    int64_t pw = REF_PAR_MIN;
+    if (!mul2_ok(msk, R, &pw)) pw = REF_PAR_MIN;
+    REF_PAR_FOR(pw)
     for (int64_t m = 0; m < M; ++m) {
         std::vector<float> ax((size_t)R);
         int64_t pid = ld_int(anc->dtype, anc->data, offlin(anc, m * astr));
@@ -795,19 +866,31 @@ static int ref_markov_greedy(const RadArgs* a, uint32_t logits_dtype) {
     const int64_t R = p_int(a, "rank", 0);
     const int64_t V = p_int(a, "n_vocab", 0);
     const int64_t astr = p_int(a, "anchor_stride", 1);
-    const int64_t M = steps > 0 && V > 0
-                    ? band_rows(numel(logits) / (steps * V), p_int(a, "M", 0)) : 0;
-    if (M <= 0 || steps <= 0 || R <= 0 || V <= 0 || astr <= 0) return RAD_E_SHAPE;
-    if (numel(logits) < M * steps * V || numel(anchor) < (M - 1) * astr + 1 ||
-        numel(pred) < V * R || numel(succ) < V * R || numel(out) < M * steps)
+    int64_t sv = 0, lg_nel = 0, ms = 0, msv = 0, vr = 0, ma = 0, anc_need = 0, mnt = 0;
+    if (steps <= 0 || R <= 0 || V <= 0 || astr <= 0 ||
+        !mul2_ok(steps, V, &sv) || !numel_ok(logits, &lg_nel))
         return RAD_E_SHAPE;
-    const int64_t n_tiles = (V + 63) / 64;
-    if (numel(tile_scores) < M * n_tiles || numel(tile_tokens) < M * n_tiles)
+    const int64_t M = band_rows(lg_nel / sv, p_int(a, "M", 0));
+    const int64_t n_tiles = (V - 1) / 64 + 1;
+    if (M <= 0 || !mul2_ok(M, steps, &ms) || !mul2_ok(M, sv, &msv) || !mul2_ok(V, R, &vr) ||
+        (M > 1 && !mul2_ok(M - 1, astr, &ma)) || !add2_ok(ma, 1, &anc_need) ||
+        !mul2_ok(M, n_tiles, &mnt))
+        return RAD_E_SHAPE;
+    int64_t anc_nel = 0, pred_nel = 0, succ_nel = 0, out_nel = 0, tsc_nel = 0, ttok_nel = 0;
+    if (lg_nel < msv ||
+        !numel_ok(anchor, &anc_nel) || anc_nel < anc_need ||
+        !numel_ok(pred, &pred_nel) || pred_nel < vr ||
+        !numel_ok(succ, &succ_nel) || succ_nel < vr ||
+        !numel_ok(out, &out_nel) || out_nel < ms ||
+        !numel_ok(tile_scores, &tsc_nel) || tsc_nel < mnt ||
+        !numel_ok(tile_tokens, &ttok_nel) || ttok_nel < mnt)
         return RAD_E_SHAPE;
 
     const int64_t ls = laststride(logits), ps = laststride(pred), ss = laststride(succ);
     const int64_t os = laststride(out), tss = laststride(tile_scores), tis = laststride(tile_tokens);
-    REF_PAR_FOR(M * steps * V * R)
+    int64_t pw = REF_PAR_MIN;
+    if (!mul2_ok(msv, R, &pw)) pw = REF_PAR_MIN;
+    REF_PAR_FOR(pw)
     for (int64_t m = 0; m < M; ++m) {
         std::vector<float> previous((size_t)R);
         int64_t pid = ld_int(anchor->dtype, anchor->data, offlin(anchor, m * astr));
@@ -888,28 +971,39 @@ int ref_dflash_tree(const RadArgs* a, RadStream) {
 
     const int64_t steps = p_int(a, "steps", 0);
     const int64_t K     = p_int(a, "top_k", 0);
-    const int64_t M     = steps > 0 && K > 0
-                        ? band_rows(numel(cand) / (steps * K), p_int(a, "M", 0)) : 0;
     const int64_t R     = p_int(a, "rank", pred->rank >= 2 ? pred->shape[pred->rank - 1] : 0);
     const int64_t nv    = p_int(a, "n_vocab", pred->rank >= 2 ? pred->shape[pred->rank - 2] : 0);
     const int64_t astr  = p_int(a, "anchor_stride", 1);
     const int64_t N     = p_int(a, "nodes", steps);
     const float   temp  = p_f32(a, "temp", 1.0f);
-    if (M <= 0 || steps <= 0 || K <= 0 || R <= 0 || nv <= 0 || astr <= 0 || N <= 0 ||
-        !(temp > 0.0f))
+    int64_t sk = 0, cand_nel = 0, ms = 0, msk = 0, mn = 0, nvr = 0, ma = 0, anc_need = 0, msr = 0;
+    if (steps <= 0 || K <= 0 || R <= 0 || nv <= 0 || astr <= 0 || N <= 0 || !(temp > 0.0f) ||
+        !mul2_ok(steps, K, &sk) || !numel_ok(cand, &cand_nel))
         return RAD_E_SHAPE;
-    if (numel(un) < M * steps * K) return RAD_E_SHAPE;
-    if (numel(anc) < (M - 1) * astr + 1 || numel(out) < M * N || numel(par) < M * N)
+    const int64_t M     = band_rows(cand_nel / sk, p_int(a, "M", 0));
+    if (M <= 0 || !mul2_ok(M, steps, &ms) || !mul2_ok(M, sk, &msk) || !mul2_ok(M, N, &mn) ||
+        !mul2_ok(nv, R, &nvr) || (M > 1 && !mul2_ok(M - 1, astr, &ma)) ||
+        !add2_ok(ma, 1, &anc_need))
         return RAD_E_SHAPE;
-    if (numel(pred) < nv * R || numel(succ) < nv * R) return RAD_E_SHAPE;
-    if (hp && numel(hp) < M * steps * R) return RAD_E_SHAPE;
+    int64_t un_nel = 0, anc_nel = 0, out_nel = 0, par_nel = 0, pred_nel = 0, succ_nel = 0, hp_nel = 0;
+    if (!numel_ok(un, &un_nel) || un_nel < msk ||
+        !numel_ok(anc, &anc_nel) || anc_nel < anc_need ||
+        !numel_ok(out, &out_nel) || out_nel < mn ||
+        !numel_ok(par, &par_nel) || par_nel < mn ||
+        !numel_ok(pred, &pred_nel) || pred_nel < nvr ||
+        !numel_ok(succ, &succ_nel) || succ_nel < nvr)
+        return RAD_E_SHAPE;
+    if (hp && (!mul2_ok(ms, R, &msr) || !numel_ok(hp, &hp_nel) || hp_nel < msr))
+        return RAD_E_SHAPE;
 
     const int64_t cs = laststride(cand), us = laststride(un), os = laststride(out);
     const int64_t pps = laststride(par);
     const int64_t ps = laststride(pred), sxs = laststride(succ);
     const int64_t hs = hp ? laststride(hp) : 1;
 
-    REF_PAR_FOR(M * N * K * R)
+    int64_t mnk = 0, pw = REF_PAR_MIN;
+    if (!mul2_ok(mn, K, &mnk) || !mul2_ok(mnk, R, &pw)) pw = REF_PAR_MIN;
+    REF_PAR_FOR(pw)
     for (int64_t m = 0; m < M; ++m) {
         struct Node { int64_t l, tok, parent; float lp; };
         struct Kid  { float lp; int64_t parent, l, tok; bool taken; };

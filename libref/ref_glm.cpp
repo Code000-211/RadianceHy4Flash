@@ -138,14 +138,15 @@ int ref_swiglu_step(const RadArgs* a, RadStream) {
     const auto &gu = a->t[0], &y = a->t[1];
     const int64_t n = p_int(a, "n", 0);
     const float limit = p_f32(a, "limit", 0);
-    if (n < 1 || !std::isfinite(limit) || limit <= 0 || gu.rank != 2 || y.rank != 2 || !gu.data ||
-        !y.data || y.shape[0] < 1 || gu.shape[0] != y.shape[0] || gu.shape[1] != 2 * n ||
-        y.shape[1] != n)
+    int64_t n2 = 0;
+    if (n < 1 || !mul2_ok(2, n, &n2) || !std::isfinite(limit) || limit <= 0 || gu.rank != 2 ||
+        y.rank != 2 || !gu.data || !y.data || y.shape[0] < 1 || gu.shape[0] != y.shape[0] ||
+        gu.shape[1] != n2 || y.shape[1] != n)
         return RAD_E_SHAPE;
 #pragma omp parallel for schedule(static)
     for (int64_t r = 0; r < y.shape[0]; ++r)
         for (int64_t i = 0; i < n; ++i) {
-            const int64_t b = rowoff(&gu, r, 2 * n), s = laststride(&gu);
+            const int64_t b = rowoff(&gu, r, n2), s = laststride(&gu);
             const float g = std::min(act_silu(ldt(&gu, b + i * s)), limit);
             const float u = std::clamp(ldt(&gu, b + (n + i) * s), -limit, limit);
             stt(&y, rowoff(&y, r, n) + i * laststride(&y), g * u);
@@ -159,14 +160,15 @@ int ref_swiglu_clamped(const RadArgs* a, RadStream) {
     const auto &gu = a->t[0], &y = a->t[1];
     const int64_t n = p_int(a, "n", 0);
     const float limit = p_f32(a, "limit", 0);
-    if (n < 1 || !std::isfinite(limit) || limit <= 0 || gu.rank != 2 || y.rank != 2 || !gu.data ||
-        !y.data || y.shape[0] < 1 || gu.shape[0] != y.shape[0] || gu.shape[1] != 2 * n ||
-        y.shape[1] != n)
+    int64_t n2 = 0;
+    if (n < 1 || !mul2_ok(2, n, &n2) || !std::isfinite(limit) || limit <= 0 || gu.rank != 2 ||
+        y.rank != 2 || !gu.data || !y.data || y.shape[0] < 1 || gu.shape[0] != y.shape[0] ||
+        gu.shape[1] != n2 || y.shape[1] != n)
         return RAD_E_SHAPE;
 #pragma omp parallel for schedule(static)
     for (int64_t r = 0; r < y.shape[0]; ++r)
         for (int64_t i = 0; i < n; ++i) {
-            const int64_t b = rowoff(&gu, r, 2 * n), s = laststride(&gu);
+            const int64_t b = rowoff(&gu, r, n2), s = laststride(&gu);
             const float g = std::min(ldt(&gu, b + i * s), limit);
             const float u = std::clamp(ldt(&gu, b + (n + i) * s), -limit, limit);
             stt(&y, rowoff(&y, r, n) + i * laststride(&y), act_silu(g) * u);

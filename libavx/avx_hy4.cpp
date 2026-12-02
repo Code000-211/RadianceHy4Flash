@@ -763,11 +763,14 @@ AVX_KERNEL(gate_mul) {
     const int64_t n = p_int(a, "n", 0);
     if (n < 1 || y.rank < 1) return RAD_E_SHAPE;
     const int64_t M = rows_of(&y, n);
-    if (M < 1 || numel(&x) < M * n || numel(&g) < M * n || y.shape[y.rank - 1] != n)
+    int64_t mn = 0, n3 = 0, n3p16 = 0, x_nel = 0, g_nel = 0;
+    if (M < 1 || !mul2_ok(M, n, &mn) || !mul2_ok(3, n, &n3) || !add2_ok(n3, 16, &n3p16) ||
+        !numel_ok(&x, &x_nel) || !numel_ok(&g, &g_nel) || x_nel < mn || g_nel < mn ||
+        y.shape[y.rank - 1] != n)
         return RAD_E_SHAPE;
-    AVX_PARALLEL_FOR_IF(M * n >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(mn >= AVX_PAR_MIN)
     for (int64_t r = 0; r < M; ++r) {
-        float* tmp = scratch_f32((size_t)(3 * n + 16));
+        float* tmp = scratch_f32((size_t)n3p16);
         float *xb = tmp, *gb = tmp + n, *yb = tmp + 2 * n;
         const float* xv = in_row(&x, rowoff(&x, r, n), n, xb);
         const float* gv = in_row(&g, rowoff(&g, r, n), n, gb);
@@ -1179,13 +1182,19 @@ AVX_KERNEL(engram_ids) {
     if (heads < 1 || ngram < 2 || ngram > 8 || heads % (ngram - 1) || msize < 1) return RAD_E_SHAPE;
     if (pad < 0 || pad >= msize) return RAD_E_INVAL;
     const int64_t per = heads / (ngram - 1), ctx = ngram - 1;
-    if (tok.rank < 1 || numel(&tok) < 1 || numel(&map) < msize || numel(&mult) < ngram ||
-        numel(&vsz) < heads || numel(&off) < heads || cu.rank != 1 || cu.shape[0] < 2)
+    int64_t tok_nel = 0, map_nel = 0, mult_nel = 0, vsz_nel = 0, off_nel = 0, ahead_nel = 0;
+    if (tok.rank < 1 || !numel_ok(&tok, &tok_nel) || tok_nel < 1 || !numel_ok(&map, &map_nel) ||
+        map_nel < msize || !numel_ok(&mult, &mult_nel) || mult_nel < ngram ||
+        !numel_ok(&vsz, &vsz_nel) || vsz_nel < heads || !numel_ok(&off, &off_nel) ||
+        off_nel < heads || cu.rank != 1 || cu.shape[0] < 2)
         return RAD_E_SHAPE;
-    const int64_t A = ahead ? numel(ahead) / heads : 0;
-    const int64_t M = numel(&tok) - A, n_seq = cu.shape[0] - 1;
-    if (M < 1 || numel(&pos) < M || ids.rank != 2 || ids.shape[0] < M || ids.shape[1] != heads ||
-        numel(&mask) < M || st.rank < 2 || st.shape[st.rank - 1] < ctx ||
+    if (ahead && !numel_ok(ahead, &ahead_nel)) return RAD_E_SHAPE;
+    const int64_t A = ahead ? ahead_nel / heads : 0;
+    const int64_t M = tok_nel - A, n_seq = cu.shape[0] - 1;
+    int64_t pos_nel = 0, mask_nel = 0;
+    if (M < 1 || !numel_ok(&pos, &pos_nel) || pos_nel < M || ids.rank != 2 || ids.shape[0] < M ||
+        ids.shape[1] != heads || !numel_ok(&mask, &mask_nel) || mask_nel < M || st.rank < 2 ||
+        st.shape[st.rank - 1] < ctx ||
         (ahead && (ahead->rank != 2 || ahead->shape[1] != heads || cuv(&cu, n_seq) != M)))
         return RAD_E_SHAPE;
     std::vector<int64_t> vtab((size_t)heads), otab((size_t)heads), mtab((size_t)ngram);
@@ -1280,8 +1289,11 @@ AVX_KERNEL(engram_norm) {
     const float eps = p_f32(a, "eps", 0);
     if (H < 1 || n < 1 || !std::isfinite(eps) || eps < 0 || e.rank != 2 || e.shape[0] < 1)
         return RAD_E_SHAPE;
-    const int64_t M = e.shape[0], W = H * n;
-    if (!matrix(e, M, W) || !matrix(y, M, W) || gain.rank != 1 || numel(&gain) != W)
+    const int64_t M = e.shape[0];
+    int64_t W = 0, MW = 0, w2 = 0, w2p16 = 0, gain_nel = 0;
+    if (!mul2_ok(H, n, &W) || !mul2_ok(M, W, &MW) || !mul2_ok(2, W, &w2) ||
+        !add2_ok(w2, 16, &w2p16) || !matrix(e, M, W) || !matrix(y, M, W) || gain.rank != 1 ||
+        !numel_ok(&gain, &gain_nel) || gain_nel != W)
         return RAD_E_SHAPE;
     /* The gain widened once; a second scratch_raw call could move this block under the workers. */
     float* g = (float*)scratch_raw((size_t)W * sizeof(float) + 64);
@@ -1290,9 +1302,9 @@ AVX_KERNEL(engram_norm) {
         const float* gv = in_row(&gain, 0, W, tmp);
         std::memcpy(g, gv, (size_t)W * sizeof(float));
     }
-    AVX_PARALLEL_FOR_IF(M * W >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(MW >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
-        float* tmp = scratch_f32((size_t)(2 * W + 16));
+        float* tmp = scratch_f32((size_t)w2p16);
         float *xb = tmp, *yb = tmp + W;
         const float* x = in_row(&e, m * e.stride[0], W, xb);
         for (int64_t h = 0; h < H; ++h) {
@@ -1321,13 +1333,20 @@ AVX_KERNEL(engram_gate) {
     const float eps = p_f32(a, "eps", 0);
     if (n < 1 || hc < 1 || !std::isfinite(eps) || eps < 0 || h.rank != 2 || h.shape[0] < 1)
         return RAD_E_SHAPE;
-    const int64_t M = h.shape[0], W = hc * n;
-    if (!matrix(h, M, W) || !matrix(key, M, W) || !matrix(val, M, n) || numel(&mask) < M ||
-        numel(&wk) != W || numel(&wq) != W || numel(&wv) != n || numel(&wb) != W)
+    const int64_t M = h.shape[0];
+    int64_t W = 0, w3 = 0, w3n = 0, n3 = 0, tmp_sz = 0, mw4 = 0;
+    int64_t mask_nel = 0, wk_nel = 0, wq_nel = 0, wv_nel = 0, wb_nel = 0;
+    if (!mul2_ok(hc, n, &W) || !mul2_ok(3, W, &w3) || !add2_ok(w3, n, &w3n) ||
+        !mul2_ok(3, n, &n3) || !add2_ok(w3, n3, &tmp_sz) || !add2_ok(tmp_sz, 64, &tmp_sz) ||
+        !mul3_ok(M, W, 4, &mw4) || !numel_ok(&mask, &mask_nel) || !numel_ok(&wk, &wk_nel) ||
+        !numel_ok(&wq, &wq_nel) || !numel_ok(&wv, &wv_nel) || !numel_ok(&wb, &wb_nel))
+        return RAD_E_SHAPE;
+    if (!matrix(h, M, W) || !matrix(key, M, W) || !matrix(val, M, n) || mask_nel < M ||
+        wk_nel != W || wq_nel != W || wv_nel != n || wb_nel != W)
         return RAD_E_SHAPE;
     const float inv_sqrt_n = (float)std::pow((double)n, -0.5);
     /* The four gains widened once (see engram_norm). */
-    float* gains = (float*)scratch_raw((size_t)(3 * W + n) * sizeof(float) + 64);
+    float* gains = (float*)scratch_raw((size_t)w3n * sizeof(float) + 64);
     float *gk = gains, *gq = gains + W, *gb = gains + 2 * W, *gv = gains + 3 * W;
     {
         float* tmp = scratch_f32((size_t)W + 16);
@@ -1340,10 +1359,10 @@ AVX_KERNEL(engram_gate) {
         widen(wb, W, gb);
         widen(wv, n, gv);
     }
-    AVX_PARALLEL_FOR_IF(M * W * 4 >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(mw4 >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
         if (!ldi(&mask, offlin(&mask, m))) continue;
-        float* tmp = scratch_f32((size_t)(3 * W + 3 * n + 64));
+        float* tmp = scratch_f32((size_t)tmp_sz);
         float *kbuf = tmp, *hbuf = kbuf + W, *upd = hbuf + W, *main_ = upd + W, *vbuf = main_ + n;
         const float* kk = in_row(&key, m * key.stride[0], W, kbuf);
         const float* hh = in_row(&h, m * h.stride[0], W, hbuf);
@@ -1458,10 +1477,6 @@ AVX_KERNEL(dfly_sel) {
             if (cnt) put(*cnt, offlin(cnt, r), nrec + e + 1);
         }
     }
-#ifndef NDEBUG
-    if (overflow) return RAD_E_SHAPE;
-#else
     (void)overflow;
-#endif
     return RAD_OK;
 }

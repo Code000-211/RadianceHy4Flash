@@ -260,7 +260,8 @@ struct Engram {
         /* Optional, so a checkpoint converts without them (and the convert test checks they are left
          * out); a step without them cannot hash and fails by name. */
         RadEncoding me{};
-        hashless = weight_enc(b, tn, &me) && !weight_enc(b, mu, &me);
+        hashless = weight_enc(b, tn, &me) &&
+                   (!weight_enc(b, mu, &me) || !weight_enc(b, vs, &me) || !weight_enc(b, of, &me));
         mult = decl_w(b, mu, RAD_I64, { s.engram_ngram }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp,
                       1);
         vsz = decl_w(b, vs, RAD_I64, { H }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp, 1);

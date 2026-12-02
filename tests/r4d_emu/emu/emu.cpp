@@ -1,6 +1,7 @@
 #include "hip/hip_runtime.h"
 #include "rad_plugin.h"
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <emmintrin.h>
 #include <cstdlib>
@@ -310,12 +311,8 @@ emu_v8f emu_wmma_fp8(emu_v2i a, emu_v2i b, emu_v8f c) {
     return emu_wmma(g_qa, g_qb, pa, pb, c, [](uint8_t v) { return g_fp8.v[v]; });
 }
 /* v_wmma_i32_16x16x16_iu8 (gfx12): the fp8 form's layout, each operand's bytes signed or unsigned by
- * its flag, exact int32 sums (so in any order). The clamped form is not emulated. */
+ * its flag, exact int32 sums (or saturated to [INT32_MIN, INT32_MAX] when clamp is true). */
 emu_v8i emu_wmma_iu8(bool sa, emu_v2i a, bool sb, emu_v2i b, emu_v8i c, bool clamp) {
-    if (clamp) {
-        std::fprintf(stderr, "emu: v_wmma_i32_16x16x16_iu8 with clamp is not emulated\n");
-        std::abort();
-    }
     const int t = (int)S.f[S.cur].tid.x, w = t >> 5, l = t & 31;
     const unsigned par = S.xparity[t]++ & 1u;
     std::memcpy(g_qa[w][par][l], &a, 8);
@@ -324,14 +321,23 @@ emu_v8i emu_wmma_iu8(bool sa, emu_v2i a, bool sb, emu_v2i b, emu_v8i c, bool cla
     wave_barrier(w);
     const int N = l & 15, h = l >> 4;
     emu_v8i d = c;
+    int64_t acc[8];
+    for (int e = 0; e < 8; ++e) acc[e] = (int64_t)c[e];
     for (int k = 0; k < 16; ++k) {
         const int slot = 16 * (k >> 3), el = k & 7;
         const uint8_t bb = g_qb[w][par][N + slot][el];
         const int bv = sb ? (int)(int8_t)bb : (int)bb;
         for (int e = 0; e < 8; ++e) {
             const uint8_t ab = g_qa[w][par][8 * h + e + slot][el];
-            d[e] += (sa ? (int)(int8_t)ab : (int)ab) * bv;
+            acc[e] += (int64_t)(sa ? (int)(int8_t)ab : (int)ab) * (int64_t)bv;
         }
+    }
+    for (int e = 0; e < 8; ++e) {
+        if (clamp) {
+            if (acc[e] > (int64_t)INT32_MAX) acc[e] = (int64_t)INT32_MAX;
+            else if (acc[e] < (int64_t)INT32_MIN) acc[e] = (int64_t)INT32_MIN;
+        }
+        d[e] = (int32_t)acc[e];
     }
     return d;
 }
@@ -347,8 +353,8 @@ int emu_update_dpp(int old, int src, int ctrl, int row_mask, int bank_mask, bool
     const int* s = exchange(src, &l, kOpDpp | (ctrl & 0xffff));
     const int r = l & 15, k = ctrl & 15;
     int from;
-    if (ctrl > 0x100 && ctrl < 0x110)      from = r + k < 16 ? l + k : -1;     /* row_shl */
-    else if (ctrl > 0x110 && ctrl < 0x120) from = r - k >= 0 ? l - k : -1;     /* row_shr */
+    if (ctrl >= 0x100 && ctrl < 0x110)     from = r + k < 16 ? l + k : -1;     /* row_shl */
+    else if (ctrl >= 0x110 && ctrl < 0x120) from = r - k >= 0 ? l - k : -1;     /* row_shr */
     else if (ctrl >= 0x160 && ctrl < 0x170) from = (l & 16) | (r ^ k);         /* row_xmask */
     else { std::fprintf(stderr, "emu: dpp_ctrl 0x%x is not emulated\n", ctrl); std::abort(); }
     if ((row_mask & 3) != 3 || (bank_mask & 15) != 15) {
@@ -479,85 +485,6 @@ void emu_run_grid(dim3 grid, dim3 block, void (*body)(void*), void* ctx, size_t 
     }
 }
 
-/* ---- gfx11 (gfx1151) WMMA forms, for libhalo (halo_wmma.h's layout) -------------------------- */
-/* Each half-wave computes its own rows from its own lanes, as measured on the part: D's row M lives
- * in half h = M & 1 and takes A's row M from lane M + 16h and B from that half's lanes. A kernel
- * that replicates its operands across the halves (the documented form) sees no difference; one that
- * leaves the lanes the part never reads holding something else is emulated as the part runs it. */
-static uint16_t g11_a[64][2][32][16], g11_b[64][2][32][16];
-/* As emu_wmma: the lane's operands converted once (A transposed to [k][e]), then the eight sums
- * in two SSE2 registers, each in k order from c, multiply then add. */
-template <class Cvt>
-static emu_v8f emu_wmma11(const uint16_t (&a)[16], const uint16_t (&b)[16], emu_v8f c, Cvt cvt) {
-    const int t = (int)S.f[S.cur].tid.x, w = t >> 5, l = t & 31;
-    const unsigned par = S.xparity[t]++ & 1u;
-    for (int e = 0; e < 16; ++e) { g11_a[w][par][l][e] = a[e]; g11_b[w][par][l][e] = b[e]; }
-    wmma_whole_wave(w);
-    wave_barrier(w);
-    const int N = l & 15, h = l >> 4;
-    alignas(16) float at[16][8];
-    float bt[16];
-    for (int k = 0; k < 16; ++k) {
-        bt[k] = cvt(g11_b[w][par][N + 16 * h][k]);
-        for (int e = 0; e < 8; ++e) at[k][e] = cvt(g11_a[w][par][2 * e + h + 16 * h][k]);
-    }
-    __m128 lo = _mm_setr_ps(c[0], c[1], c[2], c[3]), hi = _mm_setr_ps(c[4], c[5], c[6], c[7]);
-    for (int k = 0; k < 16; ++k) {
-        const __m128 bk = _mm_set1_ps(bt[k]);
-        lo = _mm_add_ps(lo, _mm_mul_ps(_mm_load_ps(at[k]), bk));
-        hi = _mm_add_ps(hi, _mm_mul_ps(_mm_load_ps(at[k] + 4), bk));
-    }
-    alignas(16) float out[8];
-    _mm_store_ps(out, lo);
-    _mm_store_ps(out + 4, hi);
-    emu_v8f d;
-    for (int e = 0; e < 8; ++e) d[e] = out[e];
-    return d;
-}
-emu_v8f emu_wmma11_bf16(emu_v16bf a, emu_v16bf b, emu_v8f c) {
-    uint16_t ua[16], ub[16];
-    std::memcpy(ua, &a, 32);
-    std::memcpy(ub, &b, 32);
-    return emu_wmma11(ua, ub, c, [](uint16_t v) { return rad_bf16_to_f32(v); });
-}
-emu_v8f emu_wmma11_f16(emu_v16h a, emu_v16h b, emu_v8f c) {
-    uint16_t ua[16], ub[16];
-    std::memcpy(ua, &a, 32);
-    std::memcpy(ub, &b, 32);
-    return emu_wmma11(ua, ub, c, [](uint16_t v) { return g_half.v[v]; });
-}
-emu_v2hf emu_cvt_pkrtz(float a, float b) {
-    auto rtz = [](float f) {
-        _Float16 h = (_Float16)f;                       /* nearest; step back toward zero if it rounded away */
-        if (std::fabs((float)h) > std::fabs(f)) {
-            uint16_t u; std::memcpy(&u, &h, 2); --u; std::memcpy(&h, &u, 2);
-        }
-        __fp16 r; std::memcpy(&r, &h, 2); return r;
-    };
-    emu_v2hf v; v[0] = rtz(a); v[1] = rtz(b); return v;
-}
-static uint8_t g11_qa[64][2][32][16], g11_qb[64][2][32][16];
-emu_v8i emu_wmma11_iu8(bool sa, emu_v4i a, bool sb, emu_v4i b, emu_v8i c, bool) {
-    const int t = (int)S.f[S.cur].tid.x, w = t >> 5, l = t & 31;
-    const unsigned par = S.xparity[t]++ & 1u;
-    std::memcpy(g11_qa[w][par][l], &a, 16);
-    std::memcpy(g11_qb[w][par][l], &b, 16);
-    wmma_whole_wave(w);
-    wave_barrier(w);
-    const int N = l & 15, h = l >> 4;
-    emu_v8i d;
-    for (int e = 0; e < 8; ++e) {
-        const int M = 2 * e + h;
-        int acc = c[e];
-        for (int k = 0; k < 16; ++k) {
-            const int x = sa ? (int)(int8_t)g11_qa[w][par][M][k] : (int)g11_qa[w][par][M][k];
-            const int y = sb ? (int)(int8_t)g11_qb[w][par][N][k] : (int)g11_qb[w][par][N][k];
-            acc += x * y;
-        }
-        d[e] = acc;
-    }
-    return d;
-}
 emu_v2f emu_cvt_pk_f32_fp8(int w, bool hi) {
     const unsigned u = (unsigned)w >> (hi ? 16 : 0);
     emu_v2f r;

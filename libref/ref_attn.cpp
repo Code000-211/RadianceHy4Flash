@@ -222,14 +222,17 @@ static int attn_paged_impl(const RadArgs* a, const RadTensor* sinks, int oi, boo
 
     const int64_t kv_heads = kv->rank == 4 ? kv->shape[1] : 0;
     if (kv_heads <= 0) return RAD_E_SHAPE;
-    const int64_t q_heads = gqa * kv_heads;
+    int64_t q_heads = 0, q_stride = 0, q_nel = 0, o_need = 0, total = 0, jcap = 0;
+    if (!mul2_ok(gqa, kv_heads, &q_heads) || !mul2_ok(q_heads, head_dim, &q_stride))
+        return RAD_E_SHAPE;
     /* gqa and the cache's head count fix the query head count; a rank-3 query that disagrees would
      * stride through the wrong rows. */
     if (q->rank >= 3 && q->shape[q->rank - 2] != q_heads) return RAD_E_SHAPE;
     if (sinks && numel(sinks) != q_heads) return RAD_E_SHAPE;
-    const int64_t n_seq   = numel(su);
-    const int64_t rows    = numel(q) / (q_heads * head_dim);
-    if (n_seq <= 0 || rows <= 0) return RAD_E_SHAPE;
+    const int64_t n_seq = numel(su);
+    if (n_seq <= 0 || !numel_ok(q, &q_nel)) return RAD_E_SHAPE;
+    const int64_t rows = q_nel / q_stride;
+    if (rows <= 0) return RAD_E_SHAPE;
     /* Ragged batches. cu_seqlens is optional; absent, every sequence has the same query length.
      * Present, it is [n_seq + 1] with cu[0] == 0 and cu[n_seq] == rows, and sequence s owns query
      * rows [cu[s], cu[s+1]). Serving mixes a prefill chunk with decode rows in one step, so ragged
@@ -237,7 +240,8 @@ static int attn_paged_impl(const RadArgs* a, const RadTensor* sinks, int oi, boo
     if (!cus && rows % n_seq != 0) return RAD_E_SHAPE;
     if (cus && numel(cus) != n_seq + 1) return RAD_E_SHAPE;
     const int64_t q_len = cus ? 0 : rows / n_seq;
-    if (numel(o) < rows * q_heads * head_dim) return RAD_E_SHAPE;
+    if (!mul2_ok(rows, q_stride, &o_need) || numel(o) < o_need) return RAD_E_SHAPE;
+    if (tpar && numel(tpar) < rows) return RAD_E_SHAPE;
     if (kv->rank == 4 && kv->shape[2] != block_size) return RAD_E_SHAPE;
     if (kv->rank == 4 && kv->shape[3] < 2 * head_dim) return RAD_E_SHAPE;
     /* The int8 cache: dense rows of 2 * head_dim + 4 bytes, each key's scales in its own row, and
@@ -247,6 +251,9 @@ static int attn_paged_impl(const RadArgs* a, const RadTensor* sinks, int oi, boo
         return RAD_E_SHAPE;
 
     const int64_t max_blocks = bt->rank >= 2 ? bt->shape[bt->rank - 1] : numel(bt) / n_seq;
+    if (max_blocks <= 0 || !mul2_ok(max_blocks, block_size, &jcap) ||
+        !mul2_ok(rows, q_heads, &total))
+        return RAD_E_SHAPE;
     const int64_t bt_rs = bt->rank >= 2 ? bt->stride[bt->rank - 2] : max_blocks;
     const int64_t bt_cs = bt->rank >= 2 ? bt->stride[bt->rank - 1] : 1;
     const KVView kvv = kv_view(kv, head_dim, block_size, kv_heads);
@@ -254,14 +261,12 @@ static int attn_paged_impl(const RadArgs* a, const RadTensor* sinks, int oi, boo
     /* Row strides of q and out read as [rows, q_heads, head_dim], at whatever rank they arrived. */
     const int64_t q_ds = q->rank >= 2 ? q->stride[q->rank - 1] : 1;
     const int64_t q_hs = q->rank >= 3 ? q->stride[q->rank - 2] : head_dim * q_ds;
-    const int64_t q_rs = row_stride(q, q_heads * head_dim);
+    const int64_t q_rs = row_stride(q, q_stride);
     const int64_t o_ds = o->rank >= 2 ? o->stride[o->rank - 1] : 1;
     const int64_t o_hs = o->rank >= 3 ? o->stride[o->rank - 2] : head_dim * o_ds;
-    const int64_t o_rs = row_stride(o, q_heads * head_dim);
+    const int64_t o_rs = row_stride(o, q_stride);
 
     const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)head_dim));
-    const int64_t total = rows * q_heads;
-    const int64_t jcap = max_blocks * block_size;
 
     /* Every (query row, head) is one output row, computed as below in a fixed order: per visible
      * key, dot = sum over d of q[d] * (k[d] * k_descale), score = dot * scale; then the max over the
@@ -270,7 +275,9 @@ static int attn_paged_impl(const RadArgs* a, const RadTensor* sinks, int oi, boo
      * the key's own K and V scales stand where the descales do. The query row is widened once, each score is kept
      * for the second pass instead of recomputed, and four keys' dot chains run side by side; none
      * of that changes a value. */
-    REF_PAR_REGION(total * head_dim * 64)
+    int64_t par_work = 0;
+    if (!mul3_ok(total, head_dim, 64, &par_work)) par_work = INT64_MAX;
+    REF_PAR_REGION(par_work)
     {
         float* const sc = ws_get((size_t)std::max<int64_t>(jcap, 1));
         REF_FOR_DYN
@@ -299,16 +306,24 @@ static int attn_paged_impl(const RadArgs* a, const RadTensor* sinks, int oi, boo
                 /* A tree row: its ancestors inside the block (a bit per row) and its depth. */
                 const int64_t base = ctx - qlen;
                 bool tree = false;
-                uint64_t tmask = 0;
+                uint64_t tmask_lo[4] = {};
+                std::vector<uint64_t> tmask_hi;
+                const uint64_t* tmask = tmask_lo;
                 int64_t tdep = 0;
                 if (tpar) {
                     const int64_t first = tok - i;
                     int64_t pj = ld_int(tpar->dtype, tpar->data, offlin(tpar, tok));
-                    if (pj != -2 && i < 64) {
-                        tree  = true;
-                        tmask = 1ull << i;
-                        for (int64_t at = i; pj >= 0 && pj < at; ) {
-                            tmask |= 1ull << pj;
+                    if (pj != -2) {
+                        tree = true;
+                        uint64_t* tm = tmask_lo;
+                        if (qlen > 256) {
+                            tmask_hi.assign((size_t)((qlen + 63) / 64), 0ull);
+                            tm = tmask_hi.data();
+                            tmask = tm;
+                        }
+                        tm[i >> 6] |= 1ull << (i & 63);
+                        for (int64_t at = i, steps = 0; pj >= 0 && pj < at && steps < qlen; ++steps) {
+                            tm[pj >> 6] |= 1ull << (pj & 63);
                             ++tdep;
                             at = pj;
                             pj = ld_int(tpar->dtype, tpar->data, offlin(tpar, first + pj));
@@ -331,7 +346,10 @@ static int attn_paged_impl(const RadArgs* a, const RadTensor* sinks, int oi, boo
                 auto key_at = [&](int64_t j) -> int64_t {
                     const int64_t mask_pos = shared_anchor_window ? base : pos;
                     if (causal && j > mask_pos) return -1;
-                    if (tree && j >= base && !((tmask >> (j - base)) & 1)) return -1;
+                    if (tree && j >= base) {
+                        const int64_t rel = j - base;
+                        if (rel >= qlen || !((tmask[rel >> 6] >> (rel & 63)) & 1ull)) return -1;
+                    }
                     if (window > 0) {
                         const int64_t d = (shared_anchor_window ? base : wpos) - j;
                         if (shared_anchor_window) {
@@ -476,31 +494,37 @@ int ref_attn_dense(const RadArgs* a, RadStream) {
     const int64_t q_heads = q->rank >= 3 ? q->shape[q->rank - 2]
                           : (q->rank == 2 ? q->shape[1] / head_dim : 1);
     const int64_t kv_heads = q_heads / gqa;
-    if (kv_heads <= 0 || q_heads % gqa != 0) return RAD_E_SHAPE;
+    if (q_heads <= 0 || kv_heads <= 0 || q_heads % gqa != 0) return RAD_E_SHAPE;
+    int64_t q_stride = 0, kv_stride = 0, q_nel = 0, q_need = 0, kv_need = 0, nsh = 0;
+    if (!mul2_ok(q_heads, head_dim, &q_stride) || !mul2_ok(kv_heads, head_dim, &kv_stride))
+        return RAD_E_SHAPE;
     const int64_t n_seq = numel(cu) - 1;
-    if (n_seq <= 0) return RAD_E_SHAPE;
-    const int64_t total_q = numel(q) / (q_heads * head_dim);
+    if (n_seq <= 0 || !numel_ok(q, &q_nel)) return RAD_E_SHAPE;
+    const int64_t total_q = q_nel / q_stride;
     if (total_q <= 0 || cu_at(cu, n_seq) <= cu_at(cu, 0)) return RAD_E_SHAPE;   /* zero rows */
-    if (numel(o) < total_q * q_heads * head_dim) return RAD_E_SHAPE;
-    if (numel(k) < total_q * kv_heads * head_dim) return RAD_E_SHAPE;
-    if (numel(v) < total_q * kv_heads * head_dim) return RAD_E_SHAPE;
+    if (!mul2_ok(total_q, q_stride, &q_need) || !mul2_ok(total_q, kv_stride, &kv_need) ||
+        !mul2_ok(n_seq, q_heads, &nsh))
+        return RAD_E_SHAPE;
+    if (numel(o) < q_need || numel(k) < kv_need || numel(v) < kv_need) return RAD_E_SHAPE;
 
     const int64_t q_ds = q->rank >= 2 ? q->stride[q->rank - 1] : 1;
     const int64_t q_hs = q->rank >= 3 ? q->stride[q->rank - 2] : head_dim * q_ds;
-    const int64_t q_rs = row_stride(q, q_heads * head_dim);
+    const int64_t q_rs = row_stride(q, q_stride);
     const int64_t k_ds = k->rank >= 2 ? k->stride[k->rank - 1] : 1;
     const int64_t k_hs = k->rank >= 3 ? k->stride[k->rank - 2] : head_dim * k_ds;
-    const int64_t k_rs = row_stride(k, kv_heads * head_dim);
+    const int64_t k_rs = row_stride(k, kv_stride);
     const int64_t v_ds = v->rank >= 2 ? v->stride[v->rank - 1] : 1;
     const int64_t v_hs = v->rank >= 3 ? v->stride[v->rank - 2] : head_dim * v_ds;
-    const int64_t v_rs = row_stride(v, kv_heads * head_dim);
+    const int64_t v_rs = row_stride(v, kv_stride);
     const int64_t o_ds = o->rank >= 2 ? o->stride[o->rank - 1] : 1;
     const int64_t o_hs = o->rank >= 3 ? o->stride[o->rank - 2] : head_dim * o_ds;
-    const int64_t o_rs = row_stride(o, q_heads * head_dim);
+    const int64_t o_rs = row_stride(o, q_stride);
 
     const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)head_dim));
 
-    REF_PAR_FOR(total_q * q_heads * head_dim * 64)
+    int64_t par_work = 0;
+    if (!mul2_ok(q_need, 64, &par_work)) par_work = INT64_MAX;
+    REF_PAR_FOR(par_work)
     for (int64_t sh = 0; sh < n_seq * q_heads; ++sh) {
         const int64_t s = sh / q_heads, h = sh % q_heads, kh = h / gqa;
         const int64_t b0 = cu_at(cu, s) / cdiv;
@@ -567,33 +591,44 @@ int ref_attn_cross(const RadArgs* a, RadStream) {
     const int64_t q_heads = q->rank >= 3 ? q->shape[q->rank - 2]
                           : (q->rank == 2 ? q->shape[1] / head_dim : 1);
     const int64_t kv_heads = q_heads / gqa;
-    if (kv_heads <= 0 || q_heads % gqa != 0) return RAD_E_SHAPE;
+    if (q_heads <= 0 || kv_heads <= 0 || q_heads % gqa != 0) return RAD_E_SHAPE;
+    int64_t q_stride = 0, kv_stride = 0, q_nel = 0, k_nel = 0, v_nel = 0, q_need = 0, nsh = 0;
+    if (!mul2_ok(q_heads, head_dim, &q_stride) || !mul2_ok(kv_heads, head_dim, &kv_stride))
+        return RAD_E_SHAPE;
     const int64_t n_seq = numel(cu) - 1;
-    if (n_seq <= 0 || numel(cuk) < n_seq + 1) return RAD_E_SHAPE;
-    const int64_t total_q = numel(q) / (q_heads * head_dim);
-    const int64_t total_k = numel(k) / (kv_heads * head_dim);
+    if (n_seq <= 0 || numel(cuk) < n_seq + 1 ||
+        !numel_ok(q, &q_nel) || !numel_ok(k, &k_nel) || !numel_ok(v, &v_nel))
+        return RAD_E_SHAPE;
+    const int64_t total_q = q_nel / q_stride;
+    const int64_t total_k = k_nel / kv_stride;
+    const int64_t total_v = v_nel / kv_stride;
     if (total_q <= 0 || cu_at(cu, n_seq) <= cu_at(cu, 0)) return RAD_E_SHAPE;   /* zero rows */
-    if (numel(o) < total_q * q_heads * head_dim) return RAD_E_SHAPE;
+    if (!mul2_ok(total_q, q_stride, &q_need) || !mul2_ok(n_seq, q_heads, &nsh) ||
+        numel(o) < q_need)
+        return RAD_E_SHAPE;
     for (int64_t s = 0; s < n_seq; ++s)
         if (cu_at(cu, s + 1) < cu_at(cu, s) || cu_at(cuk, s + 1) < cu_at(cuk, s) ||
-            cu_at(cu, s + 1) > total_q || cu_at(cuk, s + 1) > total_k)
+            cu_at(cu, s + 1) > total_q || cu_at(cuk, s + 1) > total_k ||
+            cu_at(cuk, s + 1) > total_v)
             return RAD_E_SHAPE;
 
     const int64_t q_ds = q->rank >= 2 ? q->stride[q->rank - 1] : 1;
     const int64_t q_hs = q->rank >= 3 ? q->stride[q->rank - 2] : head_dim * q_ds;
-    const int64_t q_rs = row_stride(q, q_heads * head_dim);
+    const int64_t q_rs = row_stride(q, q_stride);
     const int64_t k_ds = k->rank >= 2 ? k->stride[k->rank - 1] : 1;
     const int64_t k_hs = k->rank >= 3 ? k->stride[k->rank - 2] : head_dim * k_ds;
-    const int64_t k_rs = row_stride(k, kv_heads * head_dim);
+    const int64_t k_rs = row_stride(k, kv_stride);
     const int64_t v_ds = v->rank >= 2 ? v->stride[v->rank - 1] : 1;
     const int64_t v_hs = v->rank >= 3 ? v->stride[v->rank - 2] : head_dim * v_ds;
-    const int64_t v_rs = row_stride(v, kv_heads * head_dim);
+    const int64_t v_rs = row_stride(v, kv_stride);
     const int64_t o_ds = o->rank >= 2 ? o->stride[o->rank - 1] : 1;
     const int64_t o_hs = o->rank >= 3 ? o->stride[o->rank - 2] : head_dim * o_ds;
-    const int64_t o_rs = row_stride(o, q_heads * head_dim);
+    const int64_t o_rs = row_stride(o, q_stride);
     const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)head_dim));
 
-    REF_PAR_FOR(total_q * q_heads * head_dim * 64)
+    int64_t par_work = 0;
+    if (!mul2_ok(q_need, 64, &par_work)) par_work = INT64_MAX;
+    REF_PAR_FOR(par_work)
     for (int64_t sh = 0; sh < n_seq * q_heads; ++sh) {
         const int64_t s = sh / q_heads, h = sh % q_heads, kh = h / gqa;
         const int64_t b0 = cu_at(cu, s), b1 = cu_at(cu, s + 1);
@@ -651,21 +686,26 @@ int ref_attn_na3d(const RadArgs* a, RadStream) {
     if (head_dim > REF_HD_MAX) return RAD_E_UNSUPPORTED;
     const int64_t heads = q->shape[1] / head_dim;
     const int64_t T = cu_at(G, 0), H = cu_at(G, 1), W = cu_at(G, 2);
-    if (heads <= 0 || q->shape[1] % head_dim || T <= 0 || H <= 0 || W <= 0) return RAD_E_SHAPE;
-    const int64_t N = std::min(q->shape[0], T * H * W);
-    if (N <= 0 || numel(k) < N * heads * head_dim || numel(v) < N * heads * head_dim ||
-        numel(o) < N * heads * head_dim)
+    int64_t hw = 0, thw = 0, whd = 0, nh_tot = 0, nwhd = 0;
+    if (heads <= 0 || q->shape[1] % head_dim || T <= 0 || H <= 0 || W <= 0 ||
+        !mul2_ok(H, W, &hw) || !mul2_ok(T, hw, &thw) || !mul2_ok(heads, head_dim, &whd))
+        return RAD_E_SHAPE;
+    const int64_t N = std::min(q->shape[0], thw);
+    if (N <= 0 || !mul2_ok(N, whd, &nwhd) || !mul2_ok(N, heads, &nh_tot) ||
+        numel(k) < nwhd || numel(v) < nwhd || numel(o) < nwhd)
         return RAD_E_SHAPE;
     const int64_t nt = std::min(kt, T), nh = std::min(kh, H), nw = std::min(kw, W);
-    const int64_t q_ds = q->stride[1], q_rs = row_stride(q, heads * head_dim);
-    const int64_t k_ds = k->rank >= 2 ? k->stride[k->rank - 1] : 1, k_rs = row_stride(k, heads * head_dim);
-    const int64_t v_ds = v->rank >= 2 ? v->stride[v->rank - 1] : 1, v_rs = row_stride(v, heads * head_dim);
-    const int64_t o_ds = o->rank >= 2 ? o->stride[o->rank - 1] : 1, o_rs = row_stride(o, heads * head_dim);
+    const int64_t q_ds = q->stride[1], q_rs = row_stride(q, whd);
+    const int64_t k_ds = k->rank >= 2 ? k->stride[k->rank - 1] : 1, k_rs = row_stride(k, whd);
+    const int64_t v_ds = v->rank >= 2 ? v->stride[v->rank - 1] : 1, v_rs = row_stride(v, whd);
+    const int64_t o_ds = o->rank >= 2 ? o->stride[o->rank - 1] : 1, o_rs = row_stride(o, whd);
     const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)head_dim));
     auto start = [](int64_t c, int64_t n, int64_t L) {
         return std::min(std::max<int64_t>(c - n / 2, 0), L - n);
     };
-    REF_PAR_FOR(N * heads * nt * nh * nw * head_dim)
+    int64_t par_work = 0;
+    if (!mul4_ok(nwhd, nt, nh, nw, &par_work)) par_work = INT64_MAX;
+    REF_PAR_FOR(par_work)
     for (int64_t rh = 0; rh < N * heads; ++rh) {
         const int64_t r = rh / heads, h = rh % heads;
         const int64_t t = r / (H * W), i = (r / W) % H, j = r % W;
@@ -724,7 +764,10 @@ int ref_kv_store(const RadArgs* a, RadStream) {
                           kv->shape[3] < 2 * head_dim)) return RAD_E_SHAPE;
 
     const int64_t M = numel(sm);
-    if (M <= 0 || numel(k) < M * kv_heads * head_dim) return RAD_E_SHAPE;
+    int64_t kvhd = 0, mkvhd = 0;
+    if (M <= 0 || !mul2_ok(kv_heads, head_dim, &kvhd) || !mul2_ok(M, kvhd, &mkvhd) ||
+        numel(k) < mkvhd || numel(v) < mkvhd)
+        return RAD_E_SHAPE;
     const int64_t n_blocks = kv->rank == 4 ? kv->shape[0] : 0;
 
     const int64_t k_ds = k->rank >= 2 ? k->stride[k->rank - 1] : 1;
@@ -831,7 +874,9 @@ int ref_kv_store_streamed(const RadArgs* a, RadStream) {
 
     /* Both planes are dense rows of one block of one layer: a padded mirror row would copy over its
      * neighbour, and the two copies must share offsets. */
-    const int64_t row = kv_heads * block_size * rowe * (kv->dtype == RAD_BF16 ? 2 : 1);
+    int64_t row = 0;
+    if (!mul4_ok(kv_heads, block_size, rowe, kv->dtype == RAD_BF16 ? 2 : 1, &row))
+        return RAD_E_SHAPE;
     const int64_t slots = kv->shape[0], blocks = host->shape[0];
     if (host->shape[1] != row || host->stride[0] * rad_dtype_bytes(host->dtype, 1) != row)
         return RAD_E_STRIDE;
@@ -840,7 +885,9 @@ int ref_kv_store_streamed(const RadArgs* a, RadStream) {
     if (numel(res) < blocks || res->stride[0] != 1) return RAD_E_SHAPE;
 
     const int64_t M = numel(sm);
-    if (M <= 0 || numel(k) < M * kv_heads * head_dim || numel(v) < M * kv_heads * head_dim)
+    int64_t kvhd = 0, mkvhd = 0;
+    if (M <= 0 || !mul2_ok(kv_heads, head_dim, &kvhd) || !mul2_ok(M, kvhd, &mkvhd) ||
+        numel(k) < mkvhd || numel(v) < mkvhd)
         return RAD_E_SHAPE;
 
     const int64_t k_ds = k->rank >= 2 ? k->stride[k->rank - 1] : 1;
@@ -1069,7 +1116,8 @@ int ref_rope(const RadArgs* a, RadStream) {
     const int mode = p_enum(a, "mode", kModes, 6, -1);
     if (mode < 0) return RAD_E_UNSUPPORTED;
     int64_t rot = p_int(a, "rotary_dim", head_dim);
-    if (head_dim <= 0 || n_head <= 0 || rot <= 0 || rot > head_dim || (rot & 1)) return RAD_E_SHAPE;
+    if (head_dim <= 0 || n_head <= 0 || n_head_kv < 0 || rot <= 0 || rot > head_dim || (rot & 1))
+        return RAD_E_SHAPE;
     int64_t den;
     RAD_REF_TRY(rope_ladder(a, rot, head_dim, &den));
 
@@ -1106,8 +1154,12 @@ int ref_rope(const RadArgs* a, RadStream) {
     }
     for (int64_t i = nfreq; i < rot / 2; ++i) f.inv[i] = 0.0f;
 
-    const int64_t stride_row = (n_head + 2 * n_head_kv) * head_dim;
-    if (M <= 0 || numel(qkv) < M * stride_row) return RAD_E_SHAPE;
+    int64_t k2 = 0, tot_h = 0, stride_row = 0, q_need = 0;
+    if (!mul2_ok(2, n_head_kv, &k2) && n_head_kv > 0) return RAD_E_SHAPE;
+    if (!add2_ok(n_head, n_head_kv == 0 ? 0 : k2, &tot_h) ||
+        !mul2_ok(tot_h, head_dim, &stride_row) || M <= 0 ||
+        !mul2_ok(M, stride_row, &q_need) || numel(qkv) < q_need)
+        return RAD_E_SHAPE;
     const int64_t rs = row_stride(qkv, stride_row);
     const int64_t ds = laststride(qkv);
     const int64_t pcs = multi ? pos->stride[0] : 0, pms = multi ? pos->stride[1] : 0;
@@ -1165,7 +1217,8 @@ int ref_qk_norm_rope(const RadArgs* a, RadStream) {
     const bool im = mode == 4;
     const bool axial = mode == 5;
     int64_t rot = p_int(a, "rotary_dim", head_dim);
-    if (head_dim <= 0 || n_head <= 0 || rot < 0 || rot > head_dim || (rot & 1)) return RAD_E_SHAPE;
+    if (head_dim <= 0 || n_head <= 0 || n_head_kv < 0 || rot < 0 || rot > head_dim || (rot & 1))
+        return RAD_E_SHAPE;
     if ((qw && numel(qw) < head_dim) || (kw && numel(kw) < head_dim)) return RAD_E_SHAPE;
     const bool turn = rot > 0;
     if (turn && !pos) return RAD_E_INVAL;
@@ -1198,7 +1251,11 @@ int ref_qk_norm_rope(const RadArgs* a, RadStream) {
             if (k != n_sec) return RAD_E_SHAPE;
         }
     }
-    const int64_t stride_row = (n_head + 2 * n_head_kv) * head_dim;
+    int64_t k2 = 0, tot_h = 0, stride_row = 0, q_need = 0;
+    if (n_head_kv > 0 && !mul2_ok(2, n_head_kv, &k2)) return RAD_E_SHAPE;
+    if (!add2_ok(n_head, n_head_kv == 0 ? 0 : k2, &tot_h) ||
+        !mul2_ok(tot_h, head_dim, &stride_row))
+        return RAD_E_SHAPE;
     const bool multi = pos && pos->rank >= 2;
     const int64_t n_comp = multi ? pos->shape[0] : 1;
     const int64_t M = !pos ? rows_of(qkv, stride_row) : multi ? pos->shape[1] : numel(pos);
@@ -1211,7 +1268,7 @@ int ref_qk_norm_rope(const RadArgs* a, RadStream) {
     }
     const int64_t pcs = multi ? pos->stride[0] : 0, pms = multi ? pos->stride[1] : 0;
 
-    if (M <= 0 || numel(qkv) < M * stride_row) return RAD_E_SHAPE;
+    if (M <= 0 || !mul2_ok(M, stride_row, &q_need) || numel(qkv) < q_need) return RAD_E_SHAPE;
     const int64_t rs = row_stride(qkv, stride_row);
     const int64_t ds = laststride(qkv);
     RopeFreq f;
@@ -1307,8 +1364,9 @@ int ref_attn_local_rel(const RadArgs* a, RadStream) {
     if (D <= 0 || H <= 0 || L < 0 || cdiv <= 0 || !(cap > 0.0f)) return RAD_E_SHAPE;
     if (R != 0) return RAD_E_UNSUPPORTED;
     if (D > REF_HD_MAX || L + 1 > REF_HD_MAX) return RAD_E_UNSUPPORTED;
-    const int64_t W = H * D;
-    if (numel(pds) < D || numel(rk) < (L + 1) * W) return RAD_E_SHAPE;
+    int64_t W = 0, rk_need = 0;
+    if (!mul2_ok(H, D, &W) || !mul2_ok(L + 1, W, &rk_need)) return RAD_E_SHAPE;
+    if (numel(pds) < D || numel(rk) < rk_need) return RAD_E_SHAPE;
     const int64_t S = numel(cu) - 1;
     if (S <= 0) return RAD_E_SHAPE;
     const int64_t Mq = rows_of(q, W), Mk = rows_of(k, W), Mv = rows_of(v, W), Mo = rows_of(o, W);
@@ -1430,8 +1488,11 @@ int ref_qsa_block_key(const RadArgs* a, RadStream) {
     if (p_int(a, "block_size", ratio) != ratio) return RAD_E_SHAPE;
     if (k->rank != 2 || out->rank < 2 || out->shape[0] < 1) return RAD_E_SHAPE;
     const int64_t M = page ? numel(page) : out->shape[0];
-    if (M < 1 || numel(out) / out->shape[0] != n) return RAD_E_SHAPE;
-    if (k->shape[0] != M * ratio || k->shape[1] != n || numel(w) < n) return RAD_E_SHAPE;
+    int64_t out_nel = 0, mr = 0, mn = 0;
+    if (M < 1 || !numel_ok(out, &out_nel) || out_nel / out->shape[0] != n) return RAD_E_SHAPE;
+    if (!mul2_ok(M, ratio, &mr) || !mul2_ok(M, n, &mn) ||
+        k->shape[0] != mr || k->shape[1] != n || numel(w) < n)
+        return RAD_E_SHAPE;
     const bool pos2 = pos && pos->rank == 2;
     if (pos && (pos2 ? pos->shape[0] < M : numel(pos) < M)) return RAD_E_SHAPE;
 

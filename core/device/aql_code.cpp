@@ -9,6 +9,7 @@
  */
 #include "aql.h"
 
+#include <climits>
 #include <cstring>
 
 namespace rad {
@@ -71,42 +72,82 @@ int target_fit(const TargetId& co, const TargetId& card) {
 
 }  // namespace
 
-bool bundle_code_object(const void* bundle, const std::vector<std::string>& isas, const void** out,
-                        size_t* out_size, std::string* why) {
+bool parse_bundle_toc(const void* bundle, BundleToc* toc, size_t max_bytes) {
+    if (!toc) return false;
+    toc->entries.clear();
+    toc->err.clear();
     static const char kMagic[] = "__CLANG_OFFLOAD_BUNDLE__";
     const unsigned char* b = static_cast<const unsigned char*>(bundle);
-    *out = nullptr;
-    *out_size = 0;
-    if (!b) { *why = "null bundle"; return false; }
+    if (!b) { toc->err = "null bundle"; return false; }
+    if (max_bytes < 4) { toc->err = "truncated offload bundle"; return false; }
     if (std::memcmp(b, "CCOB", 4) == 0) {
-        *why = "the fat binary is a compressed offload bundle; build the kernel library without "
-               "--offload-compress";
+        toc->err = "the fat binary is a compressed offload bundle; build the kernel library without "
+                   "--offload-compress";
         return false;
     }
-    if (std::memcmp(b, kMagic, sizeof kMagic - 1) != 0) {
-        *why = "the fat binary does not start with a clang offload bundle header";
+    if (max_bytes < 32 || std::memcmp(b, kMagic, sizeof kMagic - 1) != 0) {
+        toc->err = "the fat binary does not start with a clang offload bundle header";
         return false;
     }
     uint64_t n = 0;
     std::memcpy(&n, b + 24, 8);
-    if (n == 0 || n > 4096) { *why = "offload bundle with an implausible entry count"; return false; }
+    if (n == 0 || n > 4096) { toc->err = "offload bundle with an implausible entry count"; return false; }
 
     /* Device entries are "<kind>-amdgcn-amd-amdhsa--<target ID>"; both kinds, "hip" and "hipv4",
      * carry the same code object format for this purpose. */
-    struct Entry { uint64_t off, size; TargetId id; std::string text; };
-    std::vector<Entry> ents;
-    const unsigned char* p = b + 32;
+    size_t pos = 32;
+    if (max_bytes - pos < 24 * (size_t)n) {
+        toc->err = "truncated offload bundle directory";
+        return false;
+    }
+    static constexpr size_t kMaxDir = 1u << 20;
     for (uint64_t i = 0; i < n; ++i) {
+        if (max_bytes - pos < 24) { toc->err = "truncated offload bundle entry"; return false; }
         uint64_t off = 0, size = 0, tl = 0;
-        std::memcpy(&off, p, 8);
-        std::memcpy(&size, p + 8, 8);
-        std::memcpy(&tl, p + 16, 8);
-        if (tl > 4096) { *why = "offload bundle entry with an implausible triple"; return false; }
-        const std::string triple(reinterpret_cast<const char*>(p + 24), (size_t)tl);
-        p += 24 + tl;
+        std::memcpy(&off, b + pos, 8);
+        std::memcpy(&size, b + pos + 8, 8);
+        std::memcpy(&tl, b + pos + 16, 8);
+        if (tl > 4096) { toc->err = "offload bundle entry with an implausible triple"; return false; }
+        if (max_bytes - pos - 24 < (size_t)tl) {
+            toc->err = "truncated offload bundle triple";
+            return false;
+        }
+        if (pos + 24 + (size_t)tl > kMaxDir) {
+            toc->err = "offload bundle directory exceeds cap";
+            return false;
+        }
+        if (off > UINT64_MAX - size) {
+            toc->err = "offload bundle entry with overflowing extent";
+            return false;
+        }
+        const std::string triple(reinterpret_cast<const char*>(b + pos + 24), (size_t)tl);
+        pos += 24 + (size_t)tl;
         const std::string id = target_id_of(triple);
         if (size == 0 || id.empty()) continue;
-        ents.push_back({ off, size, parse_target_id(id), id });
+        toc->entries.push_back({ off, size, id });
+    }
+    const uint64_t dir_end = (uint64_t)pos;
+    for (const BundleEntry& e : toc->entries) {
+        if (e.off < dir_end ||
+            (max_bytes != SIZE_MAX && (e.off > max_bytes || e.size > max_bytes - e.off))) {
+            toc->err = "offload bundle entry extends outside bundle";
+            toc->entries.clear();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool match_bundle_toc(const BundleToc& toc, const std::vector<std::string>& isas,
+                      const BundleEntry** out, std::string* why) {
+    if (out) *out = nullptr;
+    if (!toc.err.empty()) {
+        if (why) *why = toc.err;
+        return false;
+    }
+    if (isas.empty()) {
+        if (why) *why = "no target ISAs requested";
+        return false;
     }
 
     /* Walk the card's ISA list in its own order: the exact processor first, then its family's
@@ -114,26 +155,51 @@ bool bundle_code_object(const void* bundle, const std::vector<std::string>& isas
      * member. Within one target, a code object pinned to the card's mode wins. */
     for (const std::string& isa : isas) {
         const TargetId card = parse_target_id(isa_target(isa));
-        const Entry* best = nullptr;
+        const BundleEntry* best = nullptr;
         int best_fit = -1;
-        for (const Entry& e : ents) {
-            const int f = target_fit(e.id, card);
+        for (const BundleEntry& e : toc.entries) {
+            const int f = target_fit(parse_target_id(e.triple), card);
             if (f > best_fit) { best_fit = f; best = &e; }
         }
         if (best) {
-            *out = b + best->off;
-            *out_size = (size_t)best->size;
+            if (out) *out = best;
             return true;
         }
     }
 
     std::string have, want;
-    for (const Entry& e : ents) have += (have.empty() ? "" : ", ") + e.text;
+    for (const BundleEntry& e : toc.entries) have += (have.empty() ? "" : ", ") + e.triple;
     for (const std::string& isa : isas)
         want += (want.empty() ? "" : ", ") + isa_target(isa);
-    *why = "the fat binary has code objects for [" + (have.empty() ? std::string("none") : have) +
-           "] and this card runs [" + want + "]";
+    if (why) {
+        *why = "the fat binary has code objects for [" + (have.empty() ? std::string("none") : have) +
+               "] and this card runs [" + want + "]";
+    }
     return false;
+}
+
+bool bundle_code_object(const void* bundle, const std::vector<std::string>& isas, const void** out,
+                        size_t* out_size, std::string* why) {
+    if (!out || !out_size) {
+        if (why) *why = "null output pointer";
+        return false;
+    }
+    *out = nullptr;
+    *out_size = 0;
+    BundleToc toc;
+    if (!parse_bundle_toc(bundle, &toc)) {
+        if (why) *why = toc.err;
+        return false;
+    }
+    const BundleEntry* best = nullptr;
+    if (!match_bundle_toc(toc, isas, &best, why)) return false;
+    if (best->size > SIZE_MAX) {
+        if (why) *why = "offload bundle entry exceeds address space";
+        return false;
+    }
+    *out = static_cast<const unsigned char*>(bundle) + best->off;
+    *out_size = (size_t)best->size;
+    return true;
 }
 
 /* ------------------------------------------------------------------ msgpack
@@ -173,12 +239,13 @@ struct Reader {
         return v;
     }
     void str(MP* m, uint32_t n) {
-        if ((uint64_t)(e - p) < n) { ok = false; return; }
+        if (!ok || (uint64_t)(e - p) < n) { ok = false; return; }
         m->t = MP::Str; m->s = reinterpret_cast<const char*>(p); m->n = n; p += n;
     }
-    void items(MP* m, uint32_t n, int depth) {
-        m->a.resize(n);
-        for (uint32_t k = 0; k < n && ok; ++k) read(&m->a[k], depth + 1);
+    void items(MP* m, uint64_t n, int depth) {
+        if (!ok || depth >= 64 || n > (uint64_t)(e - p)) { ok = false; return; }
+        m->a.resize((size_t)n);
+        for (uint64_t k = 0; k < n && ok; ++k) read(&m->a[(size_t)k], depth + 1);
     }
     void read(MP* m, int depth) {
         if (!ok || p >= e || depth > 64) { ok = false; return; }
@@ -209,10 +276,34 @@ struct Reader {
                 const uint32_t n = (uint32_t)be(c == 0xc4 ? 1 : c == 0xc5 ? 2 : 4);
                 str(m, n); m->t = MP::Other; return;
             }
-            case 0xdc: m->t = MP::Arr; items(m, (uint32_t)be(2), depth); return;
-            case 0xdd: m->t = MP::Arr; items(m, (uint32_t)be(4), depth); return;
-            case 0xde: m->t = MP::Map; items(m, 2u * (uint32_t)be(2), depth); return;
-            case 0xdf: m->t = MP::Map; items(m, 2u * (uint32_t)be(4), depth); return;
+            case 0xdc: {
+                const uint64_t k = be(2);
+                if (!ok) return;
+                m->t = MP::Arr;
+                items(m, k, depth);
+                return;
+            }
+            case 0xdd: {
+                const uint64_t k = be(4);
+                if (!ok) return;
+                m->t = MP::Arr;
+                items(m, k, depth);
+                return;
+            }
+            case 0xde: {
+                const uint64_t k = be(2);
+                if (!ok || k > (uint64_t)(e - p) / 2) { ok = false; return; }
+                m->t = MP::Map;
+                items(m, 2 * k, depth);
+                return;
+            }
+            case 0xdf: {
+                const uint64_t k = be(4);
+                if (!ok || k > (uint64_t)(e - p) / 2) { ok = false; return; }
+                m->t = MP::Map;
+                items(m, 2 * k, depth);
+                return;
+            }
             default: ok = false; return;   /* ext types: never in code object metadata */
         }
     }
@@ -247,10 +338,12 @@ Hidden hidden_kind(const std::string& k) {
 
 bool code_object_kernels(const void* elf, size_t size, std::vector<KernelMeta>* out,
                          std::string* why) {
+    if (!out) { if (why) *why = "null output pointer"; return false; }
     out->clear();
     const unsigned char* b = static_cast<const unsigned char*>(elf);
-    if (size < 64 || std::memcmp(b, "\x7f" "ELF", 4) != 0 || b[4] != 2 /* ELFCLASS64 */) {
-        *why = "not a 64-bit ELF code object";
+    if (!b || size < 64 || std::memcmp(b, "\x7f" "ELF", 4) != 0 ||
+        b[4] != 2 /* ELFCLASS64 */ || b[5] != 1 /* ELFDATA2LSB */) {
+        if (why) *why = "not a 64-bit ELF code object";
         return false;
     }
     uint64_t phoff = 0;
@@ -258,10 +351,17 @@ bool code_object_kernels(const void* elf, size_t size, std::vector<KernelMeta>* 
     std::memcpy(&phoff, b + 32, 8);
     std::memcpy(&phentsize, b + 54, 2);
     std::memcpy(&phnum, b + 56, 2);
-    if (phentsize < 56 || phoff + (uint64_t)phentsize * phnum > size) {
-        *why = "code object program headers run past its end";
+    const uint64_t phtab = (uint64_t)phentsize * phnum;
+    if (phentsize < 56 || phoff > (uint64_t)size || phtab > (uint64_t)size - phoff) {
+        if (why) *why = "code object program headers run past its end";
         return false;
     }
+    auto get_u32 = [](const MP& map, const char* key, uint32_t* dst, bool* bad) {
+        const MP* v = map.get(key);
+        if (!v) return;
+        if (v->t != MP::Int || v->i < 0 || v->i > UINT32_MAX) { *bad = true; return; }
+        *dst = (uint32_t)v->i;
+    };
     for (uint16_t h = 0; h < phnum; ++h) {
         const unsigned char* ph = b + phoff + (uint64_t)h * phentsize;
         uint32_t type = 0;
@@ -269,19 +369,21 @@ bool code_object_kernels(const void* elf, size_t size, std::vector<KernelMeta>* 
         std::memcpy(&type, ph, 4);
         std::memcpy(&off, ph + 8, 8);
         std::memcpy(&fsz, ph + 32, 8);
-        if (type != 4 /* PT_NOTE */ || off + fsz > size) continue;
+        if (type != 4 /* PT_NOTE */ || off > (uint64_t)size || fsz > (uint64_t)size - off) continue;
         const unsigned char* q = b + off;
         const unsigned char* qe = q + fsz;
-        while (qe - q >= 12) {
+        while ((size_t)(qe - q) >= 12) {
             uint32_t namesz = 0, descsz = 0, ntype = 0;
             std::memcpy(&namesz, q, 4);
             std::memcpy(&descsz, q + 4, 4);
             std::memcpy(&ntype, q + 8, 4);
+            const size_t rem = (size_t)(qe - q) - 12;
+            const uint64_t np = ((uint64_t)namesz + 3ull) & ~3ull;
+            const uint64_t dp = ((uint64_t)descsz + 3ull) & ~3ull;
+            if (np > rem || dp > rem - np) break;
             const unsigned char* name = q + 12;
-            const unsigned char* desc = name + ((namesz + 3u) & ~3u);
-            const unsigned char* next = desc + ((descsz + 3u) & ~3u);
-            if (next > qe) break;
-            q = next;
+            const unsigned char* desc = name + np;
+            q = desc + dp;
             if (ntype != 32 /* NT_AMDGPU_METADATA */ || namesz != 7 ||
                 std::memcmp(name, "AMDGPU", 6) != 0)
                 continue;
@@ -289,34 +391,67 @@ bool code_object_kernels(const void* elf, size_t size, std::vector<KernelMeta>* 
             Reader r{ desc, desc + descsz };
             MP root;
             r.read(&root, 0);
-            if (!r.ok || root.t != MP::Map) { *why = "malformed AMDGPU metadata"; return false; }
+            if (!r.ok || root.t != MP::Map) {
+                if (why) *why = "malformed AMDGPU metadata";
+                return false;
+            }
             const MP* ks = root.get("amdhsa.kernels");
-            if (!ks || ks->t != MP::Arr) { *why = "metadata has no amdhsa.kernels"; return false; }
+            if (!ks || ks->t != MP::Arr) {
+                if (why) *why = "metadata has no amdhsa.kernels";
+                return false;
+            }
             for (const MP& k : ks->a) {
+                if (k.t != MP::Map) {
+                    out->clear();
+                    if (why) *why = "malformed AMDGPU metadata";
+                    return false;
+                }
                 KernelMeta m;
                 const MP* sym = k.get(".symbol");
                 if (!sym) continue;
+                if (sym->t != MP::Str || sym->n == 0) {
+                    out->clear();
+                    if (why) *why = "malformed AMDGPU metadata";
+                    return false;
+                }
                 m.symbol = sym->str();
-                if (const MP* v = k.get(".kernarg_segment_size"))       m.kernarg_size = (uint32_t)v->i;
-                if (const MP* v = k.get(".group_segment_fixed_size"))   m.group_size   = (uint32_t)v->i;
-                if (const MP* v = k.get(".private_segment_fixed_size")) m.private_size = (uint32_t)v->i;
-                if (const MP* v = k.get(".uses_dynamic_stack"))         m.dynamic_stack = v->i != 0;
-                if (const MP* as = k.get(".args"); as && as->t == MP::Arr) {
-                    for (const MP& a : as->a) {
-                        KernelArg ka;
-                        if (const MP* v = a.get(".offset"))     ka.offset = (uint32_t)v->i;
-                        if (const MP* v = a.get(".size"))       ka.size   = (uint32_t)v->i;
-                        if (const MP* v = a.get(".value_kind")) ka.kind   = v->str();
-                        ka.hidden = hidden_kind(ka.kind);
-                        m.args.push_back(std::move(ka));
+                bool bad = false;
+                get_u32(k, ".kernarg_segment_size", &m.kernarg_size, &bad);
+                get_u32(k, ".group_segment_fixed_size", &m.group_size, &bad);
+                get_u32(k, ".private_segment_fixed_size", &m.private_size, &bad);
+                if (const MP* v = k.get(".uses_dynamic_stack")) {
+                    if (v->t == MP::Bool || v->t == MP::Int) m.dynamic_stack = v->i != 0;
+                    else bad = true;
+                }
+                if (const MP* as = k.get(".args")) {
+                    if (as->t != MP::Arr) bad = true;
+                    else {
+                        for (const MP& a : as->a) {
+                            if (a.t != MP::Map) { bad = true; break; }
+                            KernelArg ka;
+                            get_u32(a, ".offset", &ka.offset, &bad);
+                            get_u32(a, ".size", &ka.size, &bad);
+                            if (const MP* v = a.get(".value_kind")) {
+                                if (v->t != MP::Str) bad = true;
+                                else ka.kind = v->str();
+                            }
+                            if (bad) break;
+                            ka.hidden = hidden_kind(ka.kind);
+                            m.args.push_back(std::move(ka));
+                        }
                     }
+                }
+                if (bad) {
+                    out->clear();
+                    if (why) *why = "malformed AMDGPU metadata";
+                    return false;
                 }
                 out->push_back(std::move(m));
             }
             return true;
         }
     }
-    *why = "code object has no AMDGPU metadata note";
+    if (why) *why = "code object has no AMDGPU metadata note";
     return false;
 }
 

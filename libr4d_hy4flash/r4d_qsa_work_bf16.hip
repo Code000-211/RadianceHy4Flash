@@ -215,10 +215,15 @@ extern "C" int r4d_rad_qsa_work(const RadArgs* a, RadStream stream) {
     const RadTensor* nc = r4d_opt(a, QW_NC);
     if (!k || !po || !cu || !tl || !sx || !bt || !st || !pg || !bp || !nc)
         return R4D_NO(RAD_E_INVAL);
+    if (k->dtype != RAD_BF16 || tl->dtype != RAD_BF16 || st->dtype != RAD_BF16 ||
+        po->dtype != RAD_I32 || cu->dtype != RAD_I32 || sx->dtype != RAD_I32 ||
+        bt->dtype != RAD_I32 || pg->dtype != RAD_I32 || bp->dtype != RAD_I32 ||
+        nc->dtype != RAD_I32)
+        return R4D_NO(RAD_E_DTYPE);
     if (k->rank != 2 || bt->rank != 2 || st->rank != 2) return R4D_NO(RAD_E_SHAPE);
     /* The tail state arrives as its group declared it: [slots, heads, ring, n], heads 1. See
      * r4d_qsa_tail_store_bf16.hip. */
-    if (tl->rank != 4 || tl->shape[1] != 1) return R4D_NO(RAD_E_SHAPE);
+    if (tl->rank != 4 || tl->shape[0] < 1 || tl->shape[1] != 1) return R4D_NO(RAD_E_SHAPE);
     if (tl->stride[3] != 1) return R4D_NO(RAD_E_STRIDE);
     /* bt is the block-key group's table, not the attention group's; both are paged at `ratio`,
      * so they share block indices (docs/QSA.md). */
@@ -226,27 +231,44 @@ extern "C" int r4d_rad_qsa_work(const RadArgs* a, RadStream stream) {
     const long long ratio = r4d_geti_or(a, "ratio", 0);
     const long long ring  = r4d_geti_or(a, "ring", 0);
     if (n <= 0 || ratio <= 0 || ring < ratio) return R4D_NO(RAD_E_INVAL);
+    if (cu->rank != 1 || cu->shape[0] < 2 || !r4d_contig(cu) || !r4d_contig(po) ||
+        !r4d_contig(pg) || !r4d_contig(nc))
+        return R4D_NO(RAD_E_SHAPE);
     const long long seqs = r4d_numel(cu) - 1;
     const long long T    = k->shape[0];
     if (seqs < 1 || T < 1 || r4d_numel(po) < T) return R4D_NO(RAD_E_SHAPE);
     if (k->shape[1] != n || st->shape[1] != n) return R4D_NO(RAD_E_SHAPE);
     if (tl->shape[2] < ring || tl->shape[3] != n) return R4D_NO(RAD_E_SHAPE);
-    if (bt->shape[0] < seqs) return R4D_NO(RAD_E_SHAPE);
-    const long long sxp = sx->rank >= 2 ? r4d_row_pitch(sx) : 1;
-    if (sxp < 1 || r4d_dim(sx, 0) < seqs) return R4D_NO(RAD_E_SHAPE);
+    long long tl_s0_min = 0;
+    if (tl->stride[2] < n || !r4d_mul_ok(tl->shape[2], tl->stride[2], &tl_s0_min) ||
+        tl->stride[0] < tl_s0_min)
+        return R4D_NO(RAD_E_STRIDE);
+    if (bt->shape[0] < seqs || bt->shape[1] < 1) return R4D_NO(RAD_E_SHAPE);
+    long long sxp = 1;
+    if (sx->rank >= 2) {
+        if (sx->shape[0] < seqs) return R4D_NO(RAD_E_SHAPE);
+        sxp = r4d_row_pitch(sx);
+        if (sxp < sx->shape[1]) return R4D_NO(RAD_E_STRIDE);
+    } else if (sx->rank == 1) {
+        if (sx->shape[0] < seqs) return R4D_NO(RAD_E_SHAPE);
+        if (!r4d_contig(sx)) return R4D_NO(RAD_E_STRIDE);
+    } else {
+        return R4D_NO(RAD_E_SHAPE);
+    }
     /* The work count comes from `page`, and `stage` must hold ratio rows per item. */
     const long long mw = r4d_numel(pg);
-    if (mw < 1 || st->shape[0] < mw * ratio) return R4D_NO(RAD_E_SHAPE);
+    long long mwr = 0;
+    if (mw < 1 || !r4d_mul_ok(mw, ratio, &mwr) || st->shape[0] < mwr) return R4D_NO(RAD_E_SHAPE);
     /* bpos is one position per work item, or a rank-2 [>= work, 1 or 3] column slice of a
      * [max_work, 3] buffer (components side by side, items a row pitch apart); three columns are
      * required with `rope`. rope is [3, rplane] component-major, rplane >= the step's tokens. */
     long long bstep = 1;
     if (bp->rank == 2) {
-        if (bp->shape[0] < mw || bp->stride[1] != 1 || bp->stride[0] < bp->shape[1] ||
-            (rp && bp->shape[1] < 3))
+        if (bp->shape[0] < mw || bp->shape[1] < 1 || bp->stride[1] != 1 ||
+            bp->stride[0] < bp->shape[1] || (rp && bp->shape[1] < 3))
             return R4D_NO(RAD_E_SHAPE);
         bstep = bp->stride[0];
-    } else if (rp || r4d_numel(bp) < mw) {
+    } else if (rp || !r4d_contig(bp) || r4d_numel(bp) < mw) {
         return R4D_NO(RAD_E_SHAPE);
     }
     if (rp && (rp->rank != 2 || rp->shape[0] < 3 || rp->shape[1] < T || !r4d_contig(rp) ||
@@ -257,8 +279,12 @@ extern "C" int r4d_rad_qsa_work(const RadArgs* a, RadStream stream) {
     if (mw < seqs) return R4D_NO(RAD_E_SHAPE);
     const long long kp = r4d_row_pitch(k);
     const long long bp2 = r4d_row_pitch(bt), sp = r4d_row_pitch(st);
-    if (kp < 0 || bp2 < 0 || sp < 0) return R4D_NO(RAD_E_STRIDE);
-    if (k->dtype != RAD_BF16 || tl->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (kp < n || bp2 < bt->shape[1] || sp < n) return R4D_NO(RAD_E_STRIDE);
+    if (!r4d_i32_ok(n) || !r4d_i32_ok(ratio) || !r4d_i32_ok(ring) || !r4d_i32_ok(seqs) ||
+        !r4d_i32_ok(mw) || !r4d_i32_ok(kp) || !r4d_i32_ok(tl->stride[0]) ||
+        !r4d_i32_ok(tl->stride[2]) || !r4d_i32_ok(sxp) || !r4d_i32_ok(bp2) || !r4d_i32_ok(sp) ||
+        !r4d_i32_ok(bstep) || (rp && !r4d_i32_ok(rp->shape[1])))
+        return R4D_NO(RAD_E_SHAPE);
     return r4d_qsa_work_bf16_emit(r4d_addr(k), r4d_addr(po), r4d_addr(cu), r4d_addr(tl),
                                   r4d_addr(sx), r4d_addr(bt), r4d_addr(st), r4d_addr(pg),
                                   r4d_addr(bp), r4d_addr(nc), (int)n, (int)ratio, (int)ring,
