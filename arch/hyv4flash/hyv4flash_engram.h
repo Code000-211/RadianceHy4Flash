@@ -93,10 +93,84 @@ struct EngramWire {
      * the first one's step can hash their ids and hand their row reads to the host reader at the
      * step's start (Engram::issue_pf). The vector lives as long as the program (Model::eg_pf). */
     std::vector<Engram*>* pf = nullptr;
+    /* F20: coalesced multi-layer hashing (`engram_ids_multi`) when K >= 2, every layer's token map
+     * shares the same length, and a loaded library declares `engram_ids_multi`. Pre-declaring the
+     * four WTAB runs (`maps`, `mults`, `vszs`, `offs`) in contiguous loops makes each a valid
+     * `RAD_OPD_WTAB` run; placing `mults` in `grp_model()` keeps `op_ids_multi` in `RAD_DOMAIN_DEVICE`
+     * on GPU builds while preserving `touches_host` synchronization for host-gathered tables. */
+    bool multi = false;
+    int64_t K = 0, map_size = 0;
+    std::vector<int64_t> map_sizes;
+    std::vector<rad_weight> maps, mults, vszs, offs;
+    std::vector<bool> hashless_const;
+    std::vector<Engram*>* all = nullptr;
     int declare(RadBuilder* b, Names& nm, const Shape& s, const Geom& g) {
+        if (s.engram_pad < 0)
+            return refuse("the config has Engram layers and no engram_pad_id");
         const int64_t T = g.max_tok, H = s.engram_heads, HD = s.engram_head_dim, W = H * HD;
-        ids = decl_b(b, nm.f("eg.ids"), RAD_I32, { T, H }, RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
-        ahead = decl_b(b, nm.f("eg.ids_ahead"), RAD_I32, { kAheadChunks * T, H }, RAD_BUF_TRANSIENT,
+        K = (int64_t)s.engram_layers.size();
+        maps.assign((size_t)K, 0);
+        mults.assign((size_t)K, 0);
+        vszs.assign((size_t)K, 0);
+        offs.assign((size_t)K, 0);
+        map_sizes.assign((size_t)K, s.engram_map);
+        hashless_const.assign((size_t)K, false);
+        bool maps_same = true;
+        for (int64_t k = 0; k < K; ++k) {
+            const int l = s.engram_layers[(size_t)k];
+            const char* ep = nm.ckpt("model.layers.%d.engram_layer", l);
+            const char* mn = nm.f("blk.%d.engram_token_map", l);
+            RAD_ARCH_TRY(map_copy(b, mn, nm.ckpt("%s.lookup_table", ep)));
+            RadEncoding e{};
+            int64_t shp[RAD_MAX_RANK] = {};
+            uint32_t rank = 0;
+            if (rad_weight_encoding(b, mn, &e, shp, &rank) == RAD_OK && rank >= 1)
+                map_sizes[(size_t)k] = shp[0];
+            if (map_sizes[(size_t)k] < 1 || s.engram_pad < 0 ||
+                s.engram_pad >= map_sizes[(size_t)k])
+                return refuse("the Engram token map is empty or does not cover engram_pad_id");
+            if (map_sizes[(size_t)k] != map_sizes[0]) maps_same = false;
+            maps[(size_t)k] = decl_w(b, mn, RAD_I32, { map_sizes[(size_t)k] },
+                                     RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
+            if (!maps[(size_t)k]) return RAD_E_INVAL;
+        }
+        map_size = K > 0 ? map_sizes[0] : s.engram_map;
+        for (int64_t k = 0; k < K; ++k) {
+            const int l = s.engram_layers[(size_t)k];
+            const char* mu = nm.f("blk.%d.engram_mult", l);
+            RAD_ARCH_TRY(map_copy(b, mu, nm.ckpt("engram.%d.hash_multipliers", l)));
+            RadEncoding me{};
+            if (!weight_enc(b, mu, &me)) hashless_const[(size_t)k] = true;
+            mults[(size_t)k] = decl_w(b, mu, RAD_I64, { s.engram_ngram }, RAD_ACCESS_PER_TOKEN,
+                                      RAD_SHARD_NONE, grp_model(), 1);
+            if (!mults[(size_t)k]) return RAD_E_INVAL;
+        }
+        for (int64_t k = 0; k < K; ++k) {
+            const int l = s.engram_layers[(size_t)k];
+            const char* vs = nm.f("blk.%d.engram_vocab_sizes", l);
+            RAD_ARCH_TRY(map_copy(b, vs, nm.ckpt("engram.%d.head_vocab_sizes", l)));
+            RadEncoding me{};
+            if (!weight_enc(b, vs, &me)) hashless_const[(size_t)k] = true;
+            vszs[(size_t)k] = decl_w(b, vs, RAD_I64, { H }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
+                                     grp_layer(l), 1);
+            if (!vszs[(size_t)k]) return RAD_E_INVAL;
+        }
+        for (int64_t k = 0; k < K; ++k) {
+            const int l = s.engram_layers[(size_t)k];
+            const char* of = nm.f("blk.%d.engram_offsets", l);
+            RAD_ARCH_TRY(map_copy(b, of, nm.ckpt("engram.%d.head_offsets", l)));
+            RadEncoding me{};
+            if (!weight_enc(b, of, &me)) hashless_const[(size_t)k] = true;
+            offs[(size_t)k] = decl_w(b, of, RAD_I64, { H }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
+                                     grp_layer(l), 1);
+            if (!offs[(size_t)k]) return RAD_E_INVAL;
+        }
+        multi = (K >= 2) && maps_same && rad_op_declared(b, "engram_ids_multi");
+        const int64_t id_rows = (multi ? K : 1) * T;
+        const int64_t ah_rows = (multi ? K : 1) * kAheadChunks * T;
+        ids = decl_b(b, nm.f("eg.ids"), RAD_I32, { id_rows, H }, RAD_BUF_TRANSIENT,
+                     RAD_DOMAIN_HOST);
+        ahead = decl_b(b, nm.f("eg.ids_ahead"), RAD_I32, { ah_rows, H }, RAD_BUF_TRANSIENT,
                        RAD_DOMAIN_HOST);
         mask = decl_b(b, nm.f("eg.mask"), RAD_I32, { T });
         raw = decl_b(b, nm.f("eg.rows"), RAD_BF16, { T, W }, RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
@@ -124,6 +198,7 @@ struct Engram {
     Geom g{};
     EngramWire w{};
     int layer = 0;
+    int idx = 0;
     rad_buf h = 0;
     rad_kvgroup hist = 0;
     /* P-06: one CONV window serves every Engram layer, because they hash the same tokens and so
@@ -138,9 +213,25 @@ struct Engram {
     rad_weight table = 0, table_scale = 0, map = 0, mult = 0, vsz = 0, off = 0, head_gain = 0;
     rad_weight key_w = 0, key_b = 0, key_g = 0, query_g = 0, val_w = 0, val_b = 0, val_g = 0,
                branch = 0;
-    rad_op op_ids = 0, op_ids_dec = 0, op_gather = 0, op_quant = 0, op_dequant = 0, op_norm = 0;
+    rad_op op_ids = 0, op_ids_dec = 0, op_ids_multi = 0, op_ids_multi_dec = 0;
+    rad_op op_gather = 0, op_quant = 0, op_dequant = 0, op_norm = 0;
     rad_op op_key = 0, op_val = 0, op_gate = 0;
     rad_op op_tap_copy = 0, op_tap_m1 = 0, op_tap_mul = 0, op_tap_add = 0;
+    /* F27: engram_gate -> hc_attn.pre -> attn_norm [-> G-3b had_quant_act_i8g] in one launch. */
+    rad_op op_gate_ihc_attn = 0;
+    rad_weight attn_fn = 0, attn_scale = 0, attn_base = 0, attn_gain = 0;
+    rad_buf attn_xn = 0, attn_post = 0;
+    ActFP8 attn_codes{};
+    bool attn_has_post = false;
+    const ActFP8* attn_codes_if() const {
+        return op_gate_ihc_attn && attn_codes.q8 ? &attn_codes : nullptr;
+    }
+    static bool can_attn_fuse(RadBuilder* b, const Shape& s, int64_t T, bool calib_on = false) {
+        return junction_on() && !calib_on && calib_dir() == nullptr && !taps_on() &&
+               s.hc >= 2 && s.hc <= 8 && T >= 1 && T <= 65535 &&
+               s.n_embd >= 8 && s.n_embd <= 16384 && (s.n_embd % 8) == 0 &&
+               rad_op_declared(b, "engram_gate_ihc_attn");
+    }
     /* M-18b: the step-start prefetch, declared for every layer behind the first (EngramWire::pf):
      * this layer's own ids planes (the wire's are shared a layer, so a layer hashed at the step's
      * start cannot use them) and the two ops that fill them -- `engram_ids` with `advance` 0, and
@@ -172,6 +263,10 @@ struct Engram {
         g = geom;
         w = wire;
         layer = l;
+        idx = 0;
+        for (size_t k = 0; k < s.engram_layers.size(); ++k)
+            if (s.engram_layers[k] == l) { idx = (int)k; break; }
+        if (wire.all) wire.all->push_back(this);
         h = streams;
         hist = history;
         const int64_t T = g.max_tok, E = s.n_embd, HD = s.engram_head_dim, H = s.engram_heads,
@@ -236,37 +331,16 @@ struct Engram {
             wire = w;
         }
 
-        const char* mn = nm.f("blk.%d.engram_token_map", l);
-        RAD_ARCH_TRY(map_copy(b, mn, nm.ckpt("%s.lookup_table", ep)));
-        /* The token map's length is the tokenizer's, below the embedding's padded vocabulary. */
-        {
-            RadEncoding e{};
-            int64_t shp[RAD_MAX_RANK] = {};
-            uint32_t rank = 0;
-            if (rad_weight_encoding(b, mn, &e, shp, &rank) == RAD_OK && rank >= 1)
-                s.engram_map = shp[0];
-        }
-        if (s.engram_map < 1 || s.engram_pad < 0 || s.engram_pad >= s.engram_map)
-            return refuse("the Engram token map is empty or does not cover engram_pad_id");
-        map = decl_w(b, mn, RAD_I32, { s.engram_map }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
-        /* The hash constants are not in the checkpoint: data/hy4flash_engram_tables.py writes them
-         * for rad-convert --add. Without them the model cannot hash, so they are required. */
-        const char* mu = nm.f("blk.%d.engram_mult", l);
-        const char* vs = nm.f("blk.%d.engram_vocab_sizes", l);
-        const char* of = nm.f("blk.%d.engram_offsets", l);
-        RAD_ARCH_TRY(map_copy(b, mu, nm.ckpt("engram.%d.hash_multipliers", l)));
-        RAD_ARCH_TRY(map_copy(b, vs, nm.ckpt("engram.%d.head_vocab_sizes", l)));
-        RAD_ARCH_TRY(map_copy(b, of, nm.ckpt("engram.%d.head_offsets", l)));
-        /* Optional, so a checkpoint converts without them (and the convert test checks they are left
-         * out); a step without them cannot hash and fails by name. */
+        /* The hash constants and token map were declared by EngramWire::declare in 4 contiguous
+         * WTAB runs (`maps`, `mults`, `vszs`, `offs`); bind this layer's handles and `hashless`
+         * status from the wire. */
+        s.engram_map = w.map_sizes[(size_t)idx];
+        map = w.maps[(size_t)idx];
+        mult = w.mults[(size_t)idx];
+        vsz = w.vszs[(size_t)idx];
+        off = w.offs[(size_t)idx];
         RadEncoding me{};
-        hashless = weight_enc(b, tn, &me) &&
-                   (!weight_enc(b, mu, &me) || !weight_enc(b, vs, &me) || !weight_enc(b, of, &me));
-        mult = decl_w(b, mu, RAD_I64, { s.engram_ngram }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp,
-                      1);
-        vsz = decl_w(b, vs, RAD_I64, { H }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp, 1);
-        off = decl_w(b, of, RAD_I64, { H }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp, 1);
-        if (!map || !mult || !vsz || !off) return RAD_E_INVAL;
+        hashless = weight_enc(b, tn, &me) && w.hashless_const[(size_t)idx];
         if (hashless)
             rad_note(b, "hyv4flash: layer %d's Engram hash constants are not in the checkpoint; "
                         "write them with data/hy4flash_engram_tables.py <checkpoint> "
@@ -306,23 +380,49 @@ struct Engram {
             return RAD_E_INVAL;
 
         const double eps = engram_eps();
-        /* `advance`: the four Engram layers hash through one CONV window, and only the last of
-         * them commits the step to it -- the three before it read the window the step opened
-         * with, as the first of them would have on its own. */
-        const int64_t adv = hist_advance ? 1 : 0;
-        for (int dec = 0; dec < 2; ++dec) {
-            const RadParam ps[] = { RAD_RANGE("M", 1, T), RAD_INT("heads", H),
-                                    RAD_INT("ngram", s.engram_ngram), RAD_INT("pad", s.engram_pad),
-                                    RAD_INT("map_size", s.engram_map),
-                                    RAD_INT("image", s.image_token),
-                                    RAD_INT("video", s.video_token), RAD_INT("advance", adv) };
-            const rad_weight ws[] = { map, mult, vsz, off };
-            rad_op& op = dec ? op_ids_dec : op_ids;
-            /* The prefill form also writes the following prompt's ids (`ahead`). */
-            op = dec ? rw(b, rad_decl_op(b, "engram_ids", ps, 8, ws, 4), {}, { w.ids, w.mask })
-                     : rw(b, rad_decl_op(b, "engram_ids", ps, 8, ws, 4), {},
-                          { w.ids, w.mask, w.ahead });
-            HY4_NEED(op, "engram_ids");
+        /* `advance`: the Engram layers hash through one CONV window. When coalesced (`w.multi`),
+         * the single launch at `hist_layer` commits the step (`advance` 1); on the legacy path
+         * (`!w.multi`), only the last Engram layer commits the step so earlier layers read the
+         * window the step opened with. */
+        if (w.multi) {
+            if (l == hist_layer) {
+                std::vector<rad_weight> ws;
+                ws.reserve((size_t)(4 * w.K));
+                ws.insert(ws.end(), w.maps.begin(), w.maps.end());
+                ws.insert(ws.end(), w.mults.begin(), w.mults.end());
+                ws.insert(ws.end(), w.vszs.begin(), w.vszs.end());
+                ws.insert(ws.end(), w.offs.begin(), w.offs.end());
+                const RadParam ps[] = { RAD_RANGE("M", 1, T), RAD_INT("heads", H),
+                                        RAD_INT("ngram", s.engram_ngram),
+                                        RAD_INT("pad", s.engram_pad),
+                                        RAD_INT("map_size", w.map_size), RAD_INT("n_layers", w.K),
+                                        RAD_INT("image", s.image_token),
+                                        RAD_INT("video", s.video_token), RAD_INT("advance", 1) };
+                op_ids_multi_dec = rw(b, rad_decl_op(b, "engram_ids_multi", ps, 9, ws.data(),
+                                                     (int)ws.size()),
+                                      {}, { w.ids, w.mask });
+                op_ids_multi = rw(b, rad_decl_op(b, "engram_ids_multi", ps, 9, ws.data(),
+                                                 (int)ws.size()),
+                                  {}, { w.ids, w.mask, w.ahead });
+                HY4_NEED(op_ids_multi_dec && op_ids_multi, "engram_ids_multi");
+            }
+        } else {
+            const int64_t adv = hist_advance ? 1 : 0;
+            for (int dec = 0; dec < 2; ++dec) {
+                const RadParam ps[] = { RAD_RANGE("M", 1, T), RAD_INT("heads", H),
+                                        RAD_INT("ngram", s.engram_ngram),
+                                        RAD_INT("pad", s.engram_pad),
+                                        RAD_INT("map_size", s.engram_map),
+                                        RAD_INT("image", s.image_token),
+                                        RAD_INT("video", s.video_token), RAD_INT("advance", adv) };
+                const rad_weight ws[] = { map, mult, vsz, off };
+                rad_op& op = dec ? op_ids_dec : op_ids;
+                /* The prefill form also writes the following prompt's ids (`ahead`). */
+                op = dec ? rw(b, rad_decl_op(b, "engram_ids", ps, 8, ws, 4), {}, { w.ids, w.mask })
+                         : rw(b, rad_decl_op(b, "engram_ids", ps, 8, ws, 4), {},
+                              { w.ids, w.mask, w.ahead });
+                HY4_NEED(op, "engram_ids");
+            }
         }
         {
             const rad_weight ws[2] = { table, table_scale };
@@ -379,31 +479,43 @@ struct Engram {
              * about when their bytes are live -- the packer could alias them with a per-layer
              * host transient whose async device writer overlaps the host prefetch's read.
              * Sharing nothing costs ~75 MB of host arena at max_tok and removes the class. */
-            pf_ids = decl_b(b, nm.f("eg.pf_ids.%d", l), RAD_I32, { T, H }, RAD_BUF_PERSIST,
-                            RAD_DOMAIN_HOST);
-            pf_mask = decl_b(b, nm.f("eg.pf_mask.%d", l), RAD_I32, { T }, RAD_BUF_PERSIST,
-                             RAD_DOMAIN_HOST);
             pf_rows = decl_b(b, nm.f("eg.pf_rows.%d", l), RAD_BF16, { T, W }, RAD_BUF_PERSIST,
                              RAD_DOMAIN_HOST);
-            if (!pf_ids || !pf_mask || !pf_rows) return RAD_E_INVAL;
-            const RadParam ps_pf[] = { RAD_RANGE("M", 1, T), RAD_INT("heads", H),
-                                       RAD_INT("ngram", s.engram_ngram),
-                                       RAD_INT("pad", s.engram_pad),
-                                       RAD_INT("map_size", s.engram_map),
-                                       RAD_INT("image", s.image_token),
-                                       RAD_INT("video", s.video_token), RAD_INT("advance", 0) };
-            const rad_weight ws_pf[4] = { map, mult, vsz, off };
-            /* One op serves both layouts (the kernel branches on `num_accepted`); the prefill
-             * form's `ahead_ids` is not bound -- the early hash reads no following prompt. */
-            op_ids_pf = rw(b, rad_decl_op(b, "engram_ids", ps_pf, 8, ws_pf, 4), {},
-                           { pf_ids, pf_mask });
-            HY4_NEED(op_ids_pf, "engram_ids (the step-start prefetch)");
+            if (!pf_rows) return RAD_E_INVAL;
             const rad_weight wg_pf[2] = { table, table_scale };
             const RadParam pg_pf[] = { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", HD),
                                        RAD_INT("n_vocab", rows), RAD_STR("dtype", "bf16") };
-            op_gather_pf = rw(b, rad_decl_op(b, "embed_lookup_q", pg_pf, 4, wg_pf,
-                                             table_bf16 ? 1 : 2), { pf_ids, pf_ids }, { pf_rows });
-            HY4_NEED(op_gather_pf, "embed_lookup_q (the step-start prefetch)");
+            if (w.multi) {
+                /* F20: op_ids_multi already wrote every Engram layer's ids into w.ids at
+                 * hist_layer, so M-18b reuses this layer's slice of w.ids with zero extra
+                 * engram_ids launches or pf_ids/pf_mask buffers. */
+                op_gather_pf = rw(b, rad_decl_op(b, "embed_lookup_q", pg_pf, 4, wg_pf,
+                                                 table_bf16 ? 1 : 2),
+                                  { w.ids, w.ids }, { pf_rows });
+                HY4_NEED(op_gather_pf, "embed_lookup_q (the step-start prefetch)");
+            } else {
+                pf_ids = decl_b(b, nm.f("eg.pf_ids.%d", l), RAD_I32, { T, H }, RAD_BUF_PERSIST,
+                                RAD_DOMAIN_HOST);
+                pf_mask = decl_b(b, nm.f("eg.pf_mask.%d", l), RAD_I32, { T }, RAD_BUF_PERSIST,
+                                 RAD_DOMAIN_HOST);
+                if (!pf_ids || !pf_mask) return RAD_E_INVAL;
+                const RadParam ps_pf[] = { RAD_RANGE("M", 1, T), RAD_INT("heads", H),
+                                           RAD_INT("ngram", s.engram_ngram),
+                                           RAD_INT("pad", s.engram_pad),
+                                           RAD_INT("map_size", s.engram_map),
+                                           RAD_INT("image", s.image_token),
+                                           RAD_INT("video", s.video_token), RAD_INT("advance", 0) };
+                const rad_weight ws_pf[4] = { map, mult, vsz, off };
+                /* One op serves both layouts (the kernel branches on `num_accepted`); the prefill
+                 * form's `ahead_ids` is not bound -- the early hash reads no following prompt. */
+                op_ids_pf = rw(b, rad_decl_op(b, "engram_ids", ps_pf, 8, ws_pf, 4), {},
+                               { pf_ids, pf_mask });
+                HY4_NEED(op_ids_pf, "engram_ids (the step-start prefetch)");
+                op_gather_pf = rw(b, rad_decl_op(b, "embed_lookup_q", pg_pf, 4, wg_pf,
+                                                 table_bf16 ? 1 : 2),
+                                  { pf_ids, pf_ids }, { pf_rows });
+                HY4_NEED(op_gather_pf, "embed_lookup_q (the step-start prefetch)");
+            }
             wire.pf->push_back(this);
         }
 
@@ -430,6 +542,59 @@ struct Engram {
         return RAD_OK;
     }
 
+    /* F27: fuses `engram_gate` + `hc_attn.op_pre` + `op_attn_norm` (+ optional G-3b
+     * `had_quant_act_i8g` into `pair`) when no taps/calibration inspect intermediate planes. */
+    int declare_attn_fuse(RadBuilder* b, const Hyper& hc_attn, rad_weight w_next, rad_buf xn,
+                          rad_buf post, const Codes::Pair* pair, bool calib_on = false) {
+        op_gate_ihc_attn = 0;
+        attn_codes = ActFP8{};
+        attn_has_post = false;
+        const int64_t T = g.max_tok, E = s.n_embd;
+        if (!can_attn_fuse(b, s, T, calib_on) || !hc_attn.op_pre || !w_next || !xn)
+            return RAD_OK;
+        const bool has_post = !hc_attn.head && post != 0;
+        const int64_t rows = has_post ? 2 * s.hc : s.hc;
+        const bool qc = pair && pair->q8 && pair->s8 && (E % 128) == 0 && pair->g8 == 128;
+        std::vector<RadParam> ps = {
+            RAD_RANGE("M", 1, T), RAD_INT("n", E), RAD_INT("hc", s.hc),
+            RAD_INT("rows", rows), RAD_F64("engram_eps", engram_eps()),
+            RAD_F64("eps", s.eps), RAD_F64("ihc_eps", s.eps), RAD_F64("hc_eps", s.hc_eps)
+        };
+        if (has_post) ps.push_back(RAD_F64("post_mag", s.hc_mag));
+        ps.push_back(RAD_STR("dtype", "bf16"));
+        if (qc) ps.push_back(RAD_INT("group", 128));
+        const rad_weight ws[8] = {
+            key_g, query_g, val_g, branch, hc_attn.fn, hc_attn.scale, hc_attn.base, w_next
+        };
+        const rad_op raw = optional_op(
+            b, rad_decl_op(b, "engram_gate_ihc_attn", ps.data(), (int)ps.size(), ws, 8));
+        if (!raw) return RAD_OK;
+        std::vector<rad_buf> rd = { w.key, w.val, w.mask, h };
+        std::vector<rad_buf> wr = { h, xn };
+        if (has_post) wr.push_back(post);
+        if (qc) {
+            wr.push_back(pair->q8);
+            wr.push_back(pair->s8);
+        }
+        rad_op_reads(b, raw, rd.data(), (int)rd.size());
+        rad_op_writes(b, raw, wr.data(), (int)wr.size());
+        op_gate_ihc_attn = raw;
+        attn_fn = hc_attn.fn;
+        attn_scale = hc_attn.scale;
+        attn_base = hc_attn.base;
+        attn_gain = w_next;
+        attn_xn = xn;
+        attn_post = has_post ? post : 0;
+        attn_has_post = has_post;
+        if (qc) {
+            attn_codes.q8 = pair->q8;
+            attn_codes.s8 = pair->s8;
+            attn_codes.g8 = 128;
+            attn_codes.q8_fed = attn_codes.q8_rot = true;
+        }
+        return RAD_OK;
+    }
+
     /* The step's ids, the decode half with num_accepted (its window read where the last verify
      * left it), the prefill half without (each chunk's tail lands at offset zero): ple_conv's two
      * layouts, as rad_block_ple.h issues ngram_ids. */
@@ -442,49 +607,90 @@ struct Engram {
             rad_step_fail(c, "hyv4flash: the Engram history's state slots are missing");
             return false;
         }
-        if (hashless) {
+        auto fail_hashless = [&]() {
             rad_step_fail(c, "hyv4flash: the container has no Engram hash constants "
                              "(blk.<l>.engram_mult, engram_vocab_sizes, engram_offsets); convert "
                              "with rad-convert --add the output of data/hy4flash_engram_tables.py");
             return false;
-        }
+        };
+        if (hashless) return fail_hashless();
+        if (w.multi && layer == hist_layer && w.all)
+            for (const Engram* eg : *w.all)
+                if (eg->hashless) return fail_hashless();
         int64_t D = 0, DT = 0;
         batch_split(batch, &D, &DT);
         const int64_t P = S - D;
         const RadOperand tok = praw(batch->token_ids, RAD_I32, T);
         const RadOperand pos = praw(batch->positions, RAD_I32, T);
-        /* cache_idx: column 0 of each sequence's state slots. */
-        if (D > 0) {
-            RadOperand sd = praw2(sidx, RAD_I32, D, pitch);
-            sd.cols = 1;
-            RAD_ISSUE_N(c, op_ids_dec, T, tok, kv_cache(hist, hist_layer),
-                        praw(batch->cu_seqlens, RAD_I32, D + 1), pos, RAD_W(map), RAD_W(mult),
-                        RAD_W(vsz), RAD_W(off), praw(batch->num_accepted, RAD_I32, D), sd,
-                        brows(w.ids, T), brows(w.mask, T));
-        }
         /* The prompt after the last prefill chunk (RadBatch::n_ahead, stored in token_ids past the
          * step's), hashed by the same launch as a continuation of that sequence. Only the host
          * gather's reader thread reads those ids, so the hashing runs only when the gather goes to
          * the host domain (the table on disk, or a RAM copy the card cannot read zero-copy); a
          * device gather ignores them. ahead_forced() hashes them anyway (the A/B arm). */
+        auto any_host_gather = [&]() -> bool {
+            if (!w.multi) return rad_op_domain(c, op_gather) == RAD_DOMAIN_HOST;
+            if (w.all)
+                for (const Engram* eg : *w.all)
+                    if (rad_op_domain(c, eg->op_gather) == RAD_DOMAIN_HOST) return true;
+            return false;
+        };
         const int64_t A =
-            P > 0 && !no_ahead() &&
-                    (ahead_forced() || rad_op_domain(c, op_gather) == RAD_DOMAIN_HOST)
+            P > 0 && !no_ahead() && (ahead_forced() || any_host_gather())
                 ? std::min<int64_t>(batch->n_ahead, EngramWire::kAheadChunks * g.max_tok)
                 : 0;
-        if (P > 0) {
-            RadOperand sp = praw2(sidx + D * pitch, RAD_I32, P, pitch);
-            sp.cols = 1;
-            RAD_ISSUE_N(c, op_ids, T, praw(batch->token_ids, RAD_I32, T + A),
-                        kv_cache(hist, hist_layer),
-                        praw(batch->cu_seqlens + D, RAD_I32, P + 1), pos, RAD_W(map), RAD_W(mult),
-                        RAD_W(vsz), RAD_W(off), RAD_NONE, sp, brows(w.ids, T), brows(w.mask, T),
-                        A > 0 ? brows(w.ahead, A) : RAD_NONE);
+        if (w.multi) {
+            if (layer == hist_layer) {
+                /* cache_idx: column 0 of each sequence's state slots. */
+                if (D > 0) {
+                    RadOperand sd = praw2(sidx, RAD_I32, D, pitch);
+                    sd.cols = 1;
+                    RAD_ISSUE_N(c, op_ids_multi_dec, T, tok, kv_cache(hist, hist_layer),
+                                praw(batch->cu_seqlens, RAD_I32, D + 1), pos,
+                                RAD_WTAB(w.maps[0], w.K), RAD_WTAB(w.mults[0], w.K),
+                                RAD_WTAB(w.vszs[0], w.K), RAD_WTAB(w.offs[0], w.K),
+                                praw(batch->num_accepted, RAD_I32, D), sd,
+                                brows(w.ids, w.K * T), brows(w.mask, T));
+                }
+                if (P > 0) {
+                    RadOperand sp = praw2(sidx + D * pitch, RAD_I32, P, pitch);
+                    sp.cols = 1;
+                    RAD_ISSUE_N(c, op_ids_multi, T, praw(batch->token_ids, RAD_I32, T + A),
+                                kv_cache(hist, hist_layer),
+                                praw(batch->cu_seqlens + D, RAD_I32, P + 1), pos,
+                                RAD_WTAB(w.maps[0], w.K), RAD_WTAB(w.mults[0], w.K),
+                                RAD_WTAB(w.vszs[0], w.K), RAD_WTAB(w.offs[0], w.K), RAD_NONE, sp,
+                                brows(w.ids, w.K * T), brows(w.mask, T),
+                                A > 0 ? brows(w.ahead, w.K * A) : RAD_NONE);
+                }
+            }
+        } else {
+            /* cache_idx: column 0 of each sequence's state slots. */
+            if (D > 0) {
+                RadOperand sd = praw2(sidx, RAD_I32, D, pitch);
+                sd.cols = 1;
+                RAD_ISSUE_N(c, op_ids_dec, T, tok, kv_cache(hist, hist_layer),
+                            praw(batch->cu_seqlens, RAD_I32, D + 1), pos, RAD_W(map), RAD_W(mult),
+                            RAD_W(vsz), RAD_W(off), praw(batch->num_accepted, RAD_I32, D), sd,
+                            brows(w.ids, T), brows(w.mask, T));
+            }
+            if (P > 0) {
+                RadOperand sp = praw2(sidx + D * pitch, RAD_I32, P, pitch);
+                sp.cols = 1;
+                RAD_ISSUE_N(c, op_ids, T, praw(batch->token_ids, RAD_I32, T + A),
+                            kv_cache(hist, hist_layer),
+                            praw(batch->cu_seqlens + D, RAD_I32, P + 1), pos, RAD_W(map), RAD_W(mult),
+                            RAD_W(vsz), RAD_W(off), RAD_NONE, sp, brows(w.ids, T), brows(w.mask, T),
+                            A > 0 ? brows(w.ahead, A) : RAD_NONE);
+            }
         }
-        t_ids.step(c, brows(w.ids, T), T);
-        RAD_ISSUE_N(c, op_gather, T * H, brows(w.ids, T), RAD_W(table),
-                    table_bf16 ? RAD_NONE : RAD_W(table_scale), brows(w.raw, T),
-                    A > 0 ? brows(w.ahead, A) : RAD_NONE);
+        const RadOperand ids_k = w.multi ? brow_slice(w.ids, (int64_t)idx * T, T, H) : brows(w.ids, T);
+        const bool want_ah = A > 0 && (ahead_forced() || rad_op_domain(c, op_gather) == RAD_DOMAIN_HOST);
+        const RadOperand ah_k =
+            want_ah ? (w.multi ? brow_slice(w.ahead, (int64_t)idx * A, A, H) : brows(w.ahead, A))
+                    : RAD_NONE;
+        t_ids.step(c, ids_k, T);
+        RAD_ISSUE_N(c, op_gather, T * H, ids_k, RAD_W(table),
+                    table_bf16 ? RAD_NONE : RAD_W(table_scale), brows(w.raw, T), ah_k);
         if (roundtrip) {
             RadOperand raw = brows(w.raw, T);
             RAD_ISSUE_N(c, op_quant, T * H, raw, brows(w.q, T * H), brows(w.qs, T * H));
@@ -497,13 +703,25 @@ struct Engram {
                     brows(w.key, T));
         RAD_ISSUE_N(c, op_val, T, brows(w.e, T), RAD_W(val_w), RAD_W(val_b), RAD_NONE,
                     brows(w.val, T));
-        if (op_tap_copy) RAD_ISSUE_N(c, op_tap_copy, T, brows(h, T), brows(w.before, T));
-        RAD_ISSUE_N(c, op_gate, T, brows(w.key, T), brows(w.val, T), brows(w.mask, T), RAD_W(key_g),
-                    RAD_W(query_g), RAD_W(val_g), RAD_W(branch), brows(h, T));
-        if (op_tap_add) {
-            RAD_ISSUE_N(c, op_tap_m1, T, brows(w.m1, T));
-            RAD_ISSUE_N(c, op_tap_mul, T, brows(w.before, T), brows(w.m1, T), brows(w.before, T));
-            RAD_ISSUE_N(c, op_tap_add, T, brows(h, T), brows(w.before, T), brows(t_out.buf, T));
+        if (op_gate_ihc_attn) {
+            RAD_ISSUE_N(c, op_gate_ihc_attn, T, brows(w.key, T), brows(w.val, T),
+                        brows(w.mask, T), RAD_W(key_g), RAD_W(query_g), RAD_W(val_g),
+                        RAD_W(branch), brows(h, T), RAD_W(attn_fn), RAD_W(attn_scale),
+                        RAD_W(attn_base), RAD_W(attn_gain), brows(attn_xn, T),
+                        attn_has_post ? brows(attn_post, T) : RAD_NONE, RAD_NONE,
+                        attn_codes.q8 ? brows(attn_codes.q8, T) : RAD_NONE,
+                        attn_codes.s8 ? brows(attn_codes.s8, T) : RAD_NONE);
+        } else {
+            if (op_tap_copy) RAD_ISSUE_N(c, op_tap_copy, T, brows(h, T), brows(w.before, T));
+            RAD_ISSUE_N(c, op_gate, T, brows(w.key, T), brows(w.val, T), brows(w.mask, T),
+                        RAD_W(key_g), RAD_W(query_g), RAD_W(val_g), RAD_W(branch), brows(h, T));
+            if (op_tap_add) {
+                RAD_ISSUE_N(c, op_tap_m1, T, brows(w.m1, T));
+                RAD_ISSUE_N(c, op_tap_mul, T, brows(w.before, T), brows(w.m1, T),
+                            brows(w.before, T));
+                RAD_ISSUE_N(c, op_tap_add, T, brows(h, T), brows(w.before, T),
+                            brows(t_out.buf, T));
+            }
         }
         /* M-18b: this is the step's start for the layers behind this one -- their tokens are the
          * step's own, so hash their ids now and hand their row reads to the host reader. A
@@ -530,18 +748,25 @@ struct Engram {
 
     /* M-18b: this layer's ids and their row reads, issued at the step's start by the first Engram
      * layer's step. The window is the one the step opened with (`advance` 0 -- the last layer's
-     * own issue still commits it), the ids land in this layer's own planes, and the gather issue
-     * names them as its ahead list: the host gather that knows the row cache (libavx's prefetch
-     * mode) hands them to its reader thread and reads nothing; one that does not reads the rows
-     * into pf_rows, which nothing reads, and the layer's own gather behind this one hits the
-     * cache either way. Both layouts ride the same op (the kernel branches on `num_accepted`);
-     * the early hash reads no following prompt, so no `ahead_ids` operand. */
+     * own issue still commits it), the ids land in this layer's own planes (or this layer's slice
+     * of w.ids when coalesced via engram_ids_multi), and the gather issue names them as its ahead
+     * list: the host gather that knows the row cache (libavx's prefetch mode) hands them to its
+     * reader thread and reads nothing; one that does not reads the rows into pf_rows, which nothing
+     * reads, and the layer's own gather behind this one hits the cache either way. Both layouts ride
+     * the same op (the kernel branches on `num_accepted`); the early hash reads no following
+     * prompt, so no `ahead_ids` operand. */
     void issue_pf(RadCtx* c, const RadBatch* batch) const {
         const int64_t T = batch->n_tok, S = batch->n_seq, H = s.engram_heads;
         const RadKVGroupBatch* hb = kv_batch(batch, hist);
         const int32_t* sidx = hb ? hb->state_index : nullptr;
         const int64_t pitch = hb && hb->state_index_pitch > 0 ? hb->state_index_pitch : 1;
         if (!sidx || hashless) return;   /* step() refuses those by name */
+        if (w.multi) {
+            const RadOperand ids_k = brow_slice(w.ids, (int64_t)idx * T, T, H);
+            RAD_ISSUE_N(c, op_gather_pf, T * H, ids_k, RAD_W(table),
+                        table_bf16 ? RAD_NONE : RAD_W(table_scale), brows(pf_rows, T), ids_k);
+            return;
+        }
         int64_t D = 0, DT = 0;
         batch_split(batch, &D, &DT);
         const int64_t P = S - D;

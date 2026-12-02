@@ -475,43 +475,100 @@ TEST(the_engram_layers_share_one_window) {
             CHECK_EQ(bd.first, 0);
         }
     CHECK_EQ(nb, 1);
-    /* A step with both layouts (a decode sequence and a prefill chunk): every Engram layer issues
-     * its own `engram_ids` (the multipliers, sizes and offsets differ a layer), every issue reads
-     * the window through that one bound layer, and only the last Engram layer's issue of a layout
-     * advances it -- so all of them hash the window the step opened with. */
+    /* A step with both layouts (a decode sequence and a prefill chunk): when coalesced (F20),
+     * one `engram_ids_multi` per layout hashes all K Engram layers into `eg.ids`, binds the
+     * shared CONV window once at layer 0, and advances it once (`advance` 1) per layout. When
+     * `engram_ids_multi` is undeclared, the legacy per-layer `engram_ids` path runs. */
+    CHECK_EQ(count_op(b, "engram_ids_multi"), 2);
+    CHECK_EQ(count_op(b, "engram_ids"), 0);
+    /* mults sit in grp_model() (layer == -1) so op_ids_multi stays on RAD_DOMAIN_DEVICE on GPU
+     * builds while eg.ids / eg.ids_ahead stay RAD_DOMAIN_HOST. */
+    for (int el : { 0, 2 }) {
+        const RecWeight* mw = find_w(b, ("blk." + std::to_string(el) + ".engram_mult").c_str());
+        REQUIRE(mw != nullptr);
+        CHECK_EQ(mw->d.group.layer, -1);
+    }
+    const RecBuf* eg_ids_b = find_b(b, "eg.ids");
+    const RecBuf* eg_ah_b = find_b(b, "eg.ids_ahead");
+    REQUIRE(eg_ids_b != nullptr);
+    REQUIRE(eg_ah_b != nullptr);
+    CHECK_EQ(eg_ids_b->d.shape[0], (int64_t)(2 * 256));
+    CHECK_EQ(eg_ah_b->d.shape[0], (int64_t)(2 * 2 * 256));
+    CHECK_EQ(eg_ids_b->d.domain, (int)RAD_DOMAIN_HOST);
+    CHECK_EQ(eg_ah_b->d.domain, (int)RAD_DOMAIN_HOST);
+
     auto k = kit(b, { 1 }, { 12 }, 0);
+    const int64_t T = k->b.n_tok, H = 10;
     RadCtx c{ .b = &d.b, .batch = &k->b };
     hyv4flash::step(&c, &k->b);
     CHECK(c.step_fail.empty());
     CHECK_LINT(b, &c);
-    int n_ids = 0, n_adv = 0;
+    int n_multi = 0, n_adv = 0;
     for (const RecIssue& is : c.issues) {
         REQUIRE(is.op != 0);
         const RecOp& o = b.ops[(size_t)is.op - 1];
-        if (o.op != "engram_ids") continue;
-        ++n_ids;
+        if (o.op != "engram_ids_multi") continue;
+        ++n_multi;
         bool kv = false;
-        std::string mult;
+        int n_wtab = 0;
+        std::vector<std::string> wtab_first;
         for (const RadOperand& od : is.opd) {
             if (od.kind == RAD_OPK_KV) {
                 kv = true;
                 CHECK_EQ((int64_t)od.handle, (int64_t)g);
-                CHECK_EQ((int64_t)od.offset, 0);   /* the bound layer, both layers of the pair */
+                CHECK_EQ((int64_t)od.offset, 0);   /* the bound layer, layer 0 */
             }
-            if (od.kind == RAD_OPK_WEIGHT && od.handle > 0 &&
-                (size_t)od.handle <= b.weights.size()) {
-                const std::string& n = b.weights[(size_t)od.handle - 1].name;
-                if (n.size() > 4 && n.compare(n.size() - 4, 4, "mult") == 0) mult = n;
+            if (od.kind == RAD_OPK_WTAB) {
+                ++n_wtab;
+                CHECK_EQ(od.rows, (int64_t)2);
+                REQUIRE(od.handle >= 1 && (size_t)(od.handle + 1) <= b.weights.size());
+                wtab_first.push_back(b.weights[(size_t)od.handle - 1].name);
             }
         }
         CHECK(kv);
-        REQUIRE(!mult.empty());
+        CHECK_EQ(n_wtab, 4);
+        CHECK_EQ(wtab_first[0], std::string("blk.0.engram_token_map"));
+        CHECK_EQ(wtab_first[1], std::string("blk.0.engram_mult"));
+        CHECK_EQ(wtab_first[2], std::string("blk.0.engram_vocab_sizes"));
+        CHECK_EQ(wtab_first[3], std::string("blk.0.engram_offsets"));
+        CHECK_EQ((int)pint(&o, "n_layers"), 2);
         const int adv = (int)pint(&o, "advance");
-        CHECK_EQ(adv, mult == "blk.2.engram_mult" ? 1 : 0);   /* layer 2 is the last of the two */
+        CHECK_EQ(adv, 1);
         n_adv += adv;
     }
-    CHECK_EQ(n_ids, 4);         /* one a layer, in each of the two layouts */
-    CHECK_EQ(n_adv, 2);         /* the window moves on once a layout, not once a layer */
+    CHECK_EQ(n_multi, 2);       /* once per layout (decode + prefill), coalescing both layers */
+    CHECK_EQ(n_adv, 2);
+    CHECK_EQ(count_issued(b, c, "engram_ids"), 0);
+    /* Each layer's gather reads its own contiguous slice [idx * T, (idx + 1) * T) of eg.ids. */
+    const RecIssue* g0 = issue_of(b, c, "embed_lookup_q", 0);
+    const RecIssue* g1 = issue_of(b, c, "embed_lookup_q", 1);
+    REQUIRE(g0 != nullptr);
+    REQUIRE(g1 != nullptr);
+    CHECK_EQ(g0->opd[0].offset, (int64_t)0);
+    CHECK_EQ(g0->opd[0].rows, T);
+    CHECK_EQ(g1->opd[0].offset, T * H);
+    CHECK_EQ(g1->opd[0].rows, T);
+
+    /* Legacy fallback when `engram_ids_multi` is undeclared. */
+    {
+        MetaKV mk = mini_meta();
+        two_engram_layers(mk);
+        RadBuilder fb;
+        bf16_encs(&fb);
+        fb.undeclared.insert("engram_ids_multi");
+        RadBuildCtx ctx = build_ctx();
+        G3Env g3env;
+        REQUIRE_EQ(hyv4flash::declare(&fb, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(fb, "engram_ids_multi"), 0);
+        CHECK_EQ(count_op(fb, "engram_ids"), 5);   /* 2 per layer + layer 2's M-18b pf_ids */
+        auto fk = kit(fb, { 1 }, { 12 }, 0);
+        RadCtx fc{ .b = &fb, .batch = &fk->b };
+        hyv4flash::step(&fc, &fk->b);
+        CHECK(fc.step_fail.empty());
+        CHECK_LINT(fb, &fc);
+        CHECK_EQ(count_issued(fb, fc, "engram_ids_multi"), 0);
+        CHECK_EQ(count_issued(fb, fc, "engram_ids"), 4);
+    }
 }
 
 /* M-18b: the step-start prefetch. A disk-placed Engram layer's row reads (~3 ms a layer at decode)
@@ -525,103 +582,79 @@ TEST(the_later_engram_layers_prefetch_at_the_step_start) {
     Declared d(bf16_encs, 1, 0, false, 128, 0, 0, 0, two_engram_layers);
     REQUIRE_EQ(d.rc, RAD_OK);
     const RadBuilder& b = d.b;
-    /* The second of the two layers declares its own planes and the two ops that fill them; the
-     * first, which opens the step, declares none. */
-    const RecBuf* pf_ids = find_b(b, "eg.pf_ids.2");
-    const RecBuf* pf_mask = find_b(b, "eg.pf_mask.2");
+    /* Under F20 (`engram_ids_multi`), layer 0 hashes all Engram layers' ids into `eg.ids`, so
+     * layer 2 declares only `eg.pf_rows.2` and `embed_lookup_q` (omitting `eg.pf_ids.2`,
+     * `eg.pf_mask.2`, and `engram_ids`) and reuses its slice of `eg.ids` at step start. */
+    const RecBuf* eg_ids = find_b(b, "eg.ids");
     const RecBuf* pf_rows = find_b(b, "eg.pf_rows.2");
-    REQUIRE(pf_ids != nullptr);
-    REQUIRE(pf_mask != nullptr);
+    REQUIRE(eg_ids != nullptr);
     REQUIRE(pf_rows != nullptr);
     CHECK(find_b(b, "eg.pf_ids.0") == nullptr);
-    CHECK_EQ(count_op(b, "engram_ids"), 5);        /* two layouts a layer and the second's early hash */
+    CHECK(find_b(b, "eg.pf_ids.2") == nullptr);
+    CHECK(find_b(b, "eg.pf_mask.2") == nullptr);
+    CHECK_EQ(count_op(b, "engram_ids_multi"), 2);  /* decode + prefill at layer 0 */
+    CHECK_EQ(count_op(b, "engram_ids"), 0);
     CHECK_EQ(count_op(b, "embed_lookup_q"), 3);    /* a gather a layer and the second's prefetch */
-    /* The prefetch ops are declared last (after the layer's own vocabulary), so they are the last
-     * `engram_ids` op and the last `embed_lookup_q` op. */
-    std::vector<rad_op> ids_ops, gathers;
-    for (size_t i = 0; i < b.ops.size(); ++i) {
-        if (b.ops[i].op == "engram_ids") ids_ops.push_back((rad_op)(i + 1));
+    std::vector<rad_op> gathers;
+    for (size_t i = 0; i < b.ops.size(); ++i)
         if (b.ops[i].op == "embed_lookup_q") gathers.push_back((rad_op)(i + 1));
-    }
-    REQUIRE_EQ((int)ids_ops.size(), 5);
     REQUIRE_EQ((int)gathers.size(), 3);
-    const rad_op pf_ids_op = ids_ops.back(), pf_gather = gathers.back();
+    const rad_op pf_gather = gathers.back();
     auto k = kit(b, { 1 }, { 12 }, 0);
     k->b.positions_h = k->pos.data();
-    const int64_t T = k->b.n_tok;
-    const rad_buf pf_h = (rad_buf)(pf_ids - b.bufs.data() + 1);
-    const rad_buf pm_h = (rad_buf)(pf_mask - b.bufs.data() + 1);
+    const int64_t T = k->b.n_tok, H = 10;
+    const rad_buf ids_h = (rad_buf)(eg_ids - b.bufs.data() + 1);
     const rad_buf pr_h = (rad_buf)(pf_rows - b.bufs.data() + 1);
     /* The prefetch is off by default and gated on the RESOLVED placement: every case below
      * says which way RADIANCE_HY4_ENGRAM_PREFETCH and rad_ngram_layer_resolved stand. Layer 2
      * is the one with prefetch planes; the fake's unset default is Config's own: global disk. */
     setenv("RADIANCE_HY4_ENGRAM_PREFETCH", "1", 1);
     radtest_set_ngram_resolved(2, RAD_TABLE_PLACE_DISK);
-    /* A device-placed table: the step is the parent's, nothing hashed or read early. */
+    /* A device-placed table: the step is the parent's, nothing read early. */
     {
         RadCtx c{ .b = &d.b, .batch = &k->b };
         hyv4flash::step(&c, &k->b);
         CHECK(c.step_fail.empty());
         CHECK_LINT(b, &c);
-        CHECK_EQ(count_issued(b, c, "engram_ids"), 4);
+        CHECK_EQ(count_issued(b, c, "engram_ids_multi"), 2);
+        CHECK_EQ(count_issued(b, c, "engram_ids"), 0);
         CHECK_EQ(count_issued(b, c, "embed_lookup_q"), 2);
     }
-    /* A host-placed (disk) table. */
+    /* A host-placed (disk) table: zero extra engram_ids launches; pf_gather reuses eg.ids[1*T..2*T). */
     {
         RadCtx c{ .b = &d.b, .batch = &k->b };
         for (rad_op h : gathers) c.host_ops.push_back(h);
         hyv4flash::step(&c, &k->b);
         CHECK(c.step_fail.empty());
         CHECK_LINT(b, &c);
-        CHECK_EQ(count_issued(b, c, "engram_ids"), 6);
+        CHECK_EQ(count_issued(b, c, "engram_ids_multi"), 2);
+        CHECK_EQ(count_issued(b, c, "engram_ids"), 0);
         CHECK_EQ(count_issued(b, c, "embed_lookup_q"), 3);
-        int pf_hash = 0, first_pf = -1, i = 0;
-        for (const RecIssue& is : c.issues) {
-            if (is.op == pf_ids_op) {
-                ++pf_hash;
-                if (first_pf < 0) first_pf = i;
-                CHECK_EQ((int)pint(b.op_of(is.op), "advance"), 0);   /* the window is not moved */
-                /* The step's own tokens, no ahead tail; the ids land in this layer's plane. */
-                CHECK_EQ(is.opd[0].rows, T);
-                CHECK_EQ(is.opd.back().kind, (uint8_t)RAD_OPK_BUF);
-                CHECK_EQ((int64_t)is.opd.back().handle, (int64_t)pm_h);      /* pf_mask */
-                CHECK_EQ((int64_t)is.opd[is.opd.size() - 2].handle, (int64_t)pf_h);   /* pf_ids */
-                std::string mult;
-                for (const RadOperand& od : is.opd)
-                    if (od.kind == RAD_OPK_WEIGHT && od.handle > 0 &&
-                        (size_t)od.handle <= b.weights.size()) {
-                        const std::string& n = b.weights[(size_t)od.handle - 1].name;
-                        if (n.size() > 4 && n.compare(n.size() - 4, 4, "mult") == 0) mult = n;
-                    }
-                CHECK(mult == "blk.2.engram_mult");   /* the SECOND layer's table */
-            }
-            ++i;
-        }
-        CHECK_EQ(pf_hash, 2);   /* both layouts, as the step's own ids are */
-        /* The prefetch gather: its ahead operand names its own ids (the alias is the signal), its
-         * output is the plane nothing reads, and it rides the step's start -- before the second
-         * layer's own gather. */
-        int ng = 0;
+        int multi_at = -1, ng = 0, own2 = -1, pfg_at = -1;
         const RecIssue* pfg = nullptr;
-        int own2 = -1, pfg_at = -1;
-        for (i = 0, ng = 0; i < (int)c.issues.size(); ++i) {
+        for (int i = 0; i < (int)c.issues.size(); ++i) {
             const RecIssue& is = c.issues[(size_t)i];
-            if (b.ops[(size_t)is.op - 1].op != "embed_lookup_q") continue;
+            const std::string& nm = b.ops[(size_t)is.op - 1].op;
+            if (nm == "engram_ids_multi") multi_at = i;
+            if (nm != "embed_lookup_q") continue;
             if (is.op == pf_gather) { pfg = &is; pfg_at = i; }
             else if (is.op == gathers[1]) own2 = i;   /* declared second: layer 2's own gather */
             ++ng;
         }
         REQUIRE(pfg != nullptr);
         CHECK_EQ(ng, 3);
-        CHECK_EQ((int64_t)pfg->opd[0].handle, (int64_t)pf_h);          /* ids */
-        CHECK_EQ((int64_t)pfg->opd.back().handle, (int64_t)pf_h);      /* ahead: the same plane */
+        CHECK_EQ((int64_t)pfg->opd[0].handle, (int64_t)ids_h);          /* ids: layer 2's eg.ids slice */
+        CHECK_EQ(pfg->opd[0].offset, T * H);
+        CHECK_EQ(pfg->opd[0].rows, T);
+        CHECK_EQ((int64_t)pfg->opd.back().handle, (int64_t)ids_h);      /* ahead: the same slice */
+        CHECK_EQ(pfg->opd.back().offset, T * H);
         CHECK_EQ(pfg->opd.back().rows, T);
         bool saw_rows = false;
         for (const RadOperand& od : pfg->opd)
             saw_rows = saw_rows || (od.kind == (uint8_t)RAD_OPK_BUF &&
                                     (int64_t)od.handle == (int64_t)pr_h);
         CHECK(saw_rows);                                               /* out: pf_rows */
-        CHECK(first_pf >= 0 && first_pf < pfg_at);                     /* hash before the read */
+        CHECK(multi_at >= 0 && multi_at < pfg_at);                     /* hash before the read */
         CHECK(pfg_at < own2);   /* the step's start, ahead of the layer this read belongs to */
     }
     /* The gate is placement, not naming. A layer NAMED 2=ram whose locked copy is host-gathered
@@ -635,7 +668,7 @@ TEST(the_later_engram_layers_prefetch_at_the_step_start) {
         hyv4flash::step(&c, &k->b);
         CHECK(c.step_fail.empty());
         CHECK_LINT(b, &c);
-        CHECK_EQ(count_issued(b, c, "engram_ids"), 4);
+        CHECK_EQ(count_issued(b, c, "engram_ids_multi"), 2);
         CHECK_EQ(count_issued(b, c, "embed_lookup_q"), 2);
         radtest_set_ngram_resolved(2, RAD_TABLE_PLACE_DISK);
     }
@@ -649,7 +682,7 @@ TEST(the_later_engram_layers_prefetch_at_the_step_start) {
         hyv4flash::step(&c, &k->b);
         CHECK(c.step_fail.empty());
         CHECK_LINT(b, &c);
-        CHECK_EQ(count_issued(b, c, "engram_ids"), 4);
+        CHECK_EQ(count_issued(b, c, "engram_ids_multi"), 2);
         CHECK_EQ(count_issued(b, c, "embed_lookup_q"), 2);
     }
     /* And the other way: the global all-disk step (nothing named at all) IS a disk placement --
@@ -662,7 +695,7 @@ TEST(the_later_engram_layers_prefetch_at_the_step_start) {
         hyv4flash::step(&c, &k->b);
         CHECK(c.step_fail.empty());
         CHECK_LINT(b, &c);
-        CHECK_EQ(count_issued(b, c, "engram_ids"), 6);
+        CHECK_EQ(count_issued(b, c, "engram_ids_multi"), 2);
         CHECK_EQ(count_issued(b, c, "embed_lookup_q"), 3);
         radtest_set_ngram_resolved(2, RAD_TABLE_PLACE_DISK);
     }
@@ -674,7 +707,7 @@ TEST(the_later_engram_layers_prefetch_at_the_step_start) {
         hyv4flash::step(&c, &k->b);
         CHECK(c.step_fail.empty());
         CHECK_LINT(b, &c);
-        CHECK_EQ(count_issued(b, c, "engram_ids"), 4);
+        CHECK_EQ(count_issued(b, c, "engram_ids_multi"), 2);
         CHECK_EQ(count_issued(b, c, "embed_lookup_q"), 2);
     }
     /* Only =1 turns it on: =0 (the sync-hybrid A/B arm) and any other value leave the parent's
@@ -686,7 +719,7 @@ TEST(the_later_engram_layers_prefetch_at_the_step_start) {
         hyv4flash::step(&c, &k->b);
         CHECK(c.step_fail.empty());
         CHECK_LINT(b, &c);
-        CHECK_EQ(count_issued(b, c, "engram_ids"), 4);
+        CHECK_EQ(count_issued(b, c, "engram_ids_multi"), 2);
         CHECK_EQ(count_issued(b, c, "embed_lookup_q"), 2);
     }
     unsetenv("RADIANCE_HY4_ENGRAM_PREFETCH");
@@ -3712,7 +3745,8 @@ struct Query {
 const char* kTrunkOnly[] = { "qsa_work", "qsa_work_pool_tail", "qsa_norm_work_pool_tail",
                              "qsa_norm_work_pool_tail_fp8", "qsa_norm_work_pool_tail_i8",
                              "qsa_tail_store", "idx_pool_gated",
-                             "idx_score", "qsa_select", "engram_ids", "ihc_pre", "ihc_post",
+                             "idx_score", "qsa_select", "engram_ids", "engram_ids_multi",
+                             "engram_gate_ihc_attn", "hc_enter", "ihc_pre", "ihc_post",
                              "idx_pool_gated_fp8", "dsa_score", "attn_kv_sink",
                              "mla_attn_paged_sink" };
 }  // namespace
@@ -5083,12 +5117,12 @@ TEST(the_trunk_writes_its_selection_into_the_snapshot_and_clears_it_on_a_dense_s
         hyv4flash::step(&c, &k->b);
         CHECK(c.step_fail.empty());
         CHECK_LINT(d.b, &c);
-        size_t sel = SIZE_MAX, cp = SIZE_MAX, zero = SIZE_MAX, attn = SIZE_MAX;
+        size_t sel = SIZE_MAX, zero = SIZE_MAX, attn = SIZE_MAX;
         int cps = 0, zeros = 0;
         for (size_t i = 0; i < c.issues.size(); ++i) {
             const rad_op op = c.issues[i].op;
             if (op == m.layers[2].ix.op_select && sel == SIZE_MAX) sel = i;
-            if (op == m.df.op_sel) { cp = i; ++cps; }
+            if (op == m.df.op_sel) ++cps;
             if (op == m.df.op_zero) { zero = i; ++zeros; }
             if ((op == m.layers[2].attn.op_sel || op == m.layers[2].attn.op_paged) &&
                 attn == SIZE_MAX)
@@ -6067,10 +6101,11 @@ TEST(exl3i_aq_trunk_sharing_and_prefill_decode_bands) {
         CHECK(l0.ffn.mlp.aq_down.op != 0);
         CHECK_EQ(l0.ffn.mlp.aq_down.aq, m.ab_trunk.buf);
 
-        /* Layer 1: sliding, MoE, behind Engram (!entered_j) */
+        /* Layer 1: sliding, MoE, behind Engram (F27 entered_eg active -> pre="none" on m.tr.xn, h=0) */
         const auto& l1 = m.layers.at(1);
         CHECK(l1.attn.aq_in.op != 0);
         CHECK_EQ(l1.attn.aq_in.planes, 3);    /* q_a, kv_a, gate */
+        CHECK_EQ(l1.attn.aq_in.x, m.engrams.at(0).op_gate_ihc_attn ? m.tr.xn : m.tr.x);
         CHECK_EQ(l1.attn.aq_in.h, (rad_buf)0);
         CHECK(l1.attn.aq_qa.op != 0);
         CHECK_EQ(l1.attn.aq_qa.planes, 2);    /* q_nope, q_rope */
@@ -7070,6 +7105,477 @@ TEST(f26_preserves_exl3_aq_sharing) {
         CHECK_EQ(count_issued(b, c, "qsa_tail_store"), 0);
         CHECK_EQ(count_issued_matching(b, c, "qsa_norm_work_pool_tail", [&](const RecOp&, const RecIssue& is) {
             return is.op == l2.ix.op_norm_front && is.n == 8;
+        }), 1);
+    }
+}
+
+TEST(f12_hc_enter_replaces_stream_cast_loop_and_falls_back) {
+    /* 1. hc = 2 and hc = 4 with hc_enter declared: 1 hc_enter, 0 stream cast issues. */
+    for (int hc : { 2, 4 }) {
+        MetaKV mk = mini_meta();
+        mk.set("hc_mult", std::to_string(hc).c_str());
+        RadBuilder b;
+        bf16_encs(&b);
+        RadBuildCtx ctx = build_ctx();
+        G3Env g3env;
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& m = *hyv4flash::models[0];
+        CHECK(m.stream_hc_enter);
+        CHECK_EQ(count_op(b, "hc_enter"), 1);
+        const RecOp* he = find_op(b, "hc_enter");
+        REQUIRE(he != nullptr);
+        CHECK_EQ(pint(he, "hc"), (int64_t)hc);
+        CHECK_EQ(pint(he, "n"), (int64_t)128);
+        CHECK_EQ(pstr(he, "dtype"), std::string("bf16"));
+
+        auto k = kit(b, { 1, 1 }, {}, 0);
+        k->b.positions_h = k->pos.data();
+        RadCtx c{ .b = &b, .batch = &k->b };
+        hyv4flash::step(&c, &k->b);
+        CHECK(c.step_fail.empty());
+        CHECK_LINT(b, &c);
+        CHECK_EQ(count_issued(b, c, "hc_enter"), 1);
+        const RecIssue* is = issue_of(b, c, "hc_enter");
+        REQUIRE(is != nullptr);
+        CHECK_EQ((rad_buf)is->opd[0].handle, m.x0);
+        CHECK_EQ((rad_buf)is->opd[1].handle, m.tr.h);
+        CHECK_EQ(is->opd[0].cols, (int64_t)0);
+        CHECK_EQ(is->opd[1].cols, (int64_t)0);
+    }
+    /* 2. hc == 1 fallback: uses decl_copy "cast" once, 0 hc_enter. */
+    {
+        MetaKV mk = mini_meta();
+        mk.set("hc_mult", "1");
+        RadBuilder b;
+        bf16_encs(&b);
+        RadBuildCtx ctx = build_ctx();
+        G3Env g3env;
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& m = *hyv4flash::models[0];
+        CHECK(!m.stream_hc_enter);
+        CHECK_EQ(count_op(b, "hc_enter"), 0);
+        auto k = kit(b, { 1 }, {}, 0);
+        RadCtx c{ .b = &b, .batch = &k->b };
+        hyv4flash::step(&c, &k->b);
+        CHECK(c.step_fail.empty());
+        CHECK_LINT(b, &c);
+        CHECK_EQ(count_issued(b, c, "hc_enter"), 0);
+        CHECK_EQ(count_issued_matching(b, c, "cast", [&](const RecOp&, const RecIssue& is) {
+            return is.op == m.op_stream;
+        }), 1);
+    }
+    /* 3. Undeclared hc_enter fallback at hc = 4: 4 "cast" issues into stream column slices. */
+    {
+        MetaKV mk = mini_meta();
+        mk.set("hc_mult", "4");
+        RadBuilder b;
+        bf16_encs(&b);
+        b.undeclared.insert("hc_enter");
+        RadBuildCtx ctx = build_ctx();
+        G3Env g3env;
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& m = *hyv4flash::models[0];
+        CHECK(!m.stream_hc_enter);
+        CHECK_EQ(count_op(b, "hc_enter"), 0);
+        auto k = kit(b, { 1 }, {}, 0);
+        RadCtx c{ .b = &b, .batch = &k->b };
+        hyv4flash::step(&c, &k->b);
+        CHECK(c.step_fail.empty());
+        CHECK_LINT(b, &c);
+        CHECK_EQ(count_issued(b, c, "hc_enter"), 0);
+        CHECK_EQ(count_issued_matching(b, c, "cast", [&](const RecOp&, const RecIssue& is) {
+            return is.op == m.op_stream;
+        }), 4);
+    }
+}
+
+TEST(f20_engram_ids_multi_mixed_domain_batch_and_fallbacks) {
+    /* 1. Mixed-domain ahead across K = 2 layers (layer 0 device gather, layer 2 host gather) +
+     *    mixed decode+prefill batch (D > 0 && P > 0) + M-18b disk prefetch. */
+    {
+        Declared d(bf16_encs, 1, 0, false, 128, 0, 0, 0, two_engram_layers);
+        REQUIRE_EQ(d.rc, RAD_OK);
+        const RadBuilder& b = d.b;
+        const auto& m = *hyv4flash::models[0];
+        REQUIRE_EQ(m.engrams.size(), (size_t)2);
+        const auto& e0 = m.engrams[0];
+        const auto& e1 = m.engrams[1];
+        CHECK(e0.w.multi);
+        CHECK(e1.w.multi);
+        CHECK(e0.op_ids_multi != 0 && e0.op_ids_multi_dec != 0);
+        CHECK_EQ(e1.op_ids_multi, (rad_op)0);
+        CHECK_EQ(e1.op_ids_multi_dec, (rad_op)0);
+
+        /* Prefill with n_ahead = 5 and only layer 2 on host domain: A = 5 across both layers,
+         * engram_ids_multi hashes K * 5 ahead rows, layer 0 gather ignores ahead, layer 2 gather
+         * receives brow_slice(w.ahead, 1 * 5, 5, H). */
+        auto kp = kit(b, {}, { 8 }, 0);
+        kp->b.positions_h = kp->pos.data();
+        kp->b.n_ahead = 5;
+        RadCtx cp{ .b = &d.b, .batch = &kp->b };
+        cp.host_ops.push_back(e1.op_gather);
+        hyv4flash::step(&cp, &kp->b);
+        CHECK(cp.step_fail.empty());
+        CHECK_LINT(b, &cp);
+        const RecIssue* im = issue_of(b, cp, "engram_ids_multi");
+        REQUIRE(im != nullptr);
+        CHECK_EQ(im->opd[0].rows, (int64_t)(8 + 5));
+        CHECK_EQ(im->opd.back().kind, (uint8_t)RAD_OPK_BUF);
+        CHECK_EQ(im->opd.back().rows, (int64_t)(2 * 5));
+        const RecIssue* g0 = issue_of(b, cp, "embed_lookup_q", 0);
+        const RecIssue* g1 = issue_of(b, cp, "embed_lookup_q", 1);
+        REQUIRE(g0 != nullptr && g1 != nullptr);
+        CHECK_EQ(g0->opd.back().kind, (uint8_t)RAD_OPK_NONE);
+        CHECK_EQ(g1->opd.back().kind, (uint8_t)RAD_OPK_BUF);
+        CHECK_EQ(g1->opd.back().offset, (int64_t)(5 * 10));
+        CHECK_EQ(g1->opd.back().rows, (int64_t)5);
+
+        /* Mixed batch (D = 2, P = 1 -> T = 10) with n_ahead = 3 and M-18b prefetch on. */
+        setenv("RADIANCE_HY4_ENGRAM_PREFETCH", "1", 1);
+        radtest_set_ngram_resolved(2, RAD_TABLE_PLACE_DISK);
+        auto km = kit(b, { 1, 1 }, { 8 }, 0);
+        km->b.positions_h = km->pos.data();
+        km->b.n_ahead = 3;
+        RadCtx cm{ .b = &d.b, .batch = &km->b };
+        cm.host_ops.push_back(e1.op_gather);
+        hyv4flash::step(&cm, &km->b);
+        unsetenv("RADIANCE_HY4_ENGRAM_PREFETCH");
+        radtest_set_ngram_resolved(2, -1);
+        CHECK(cm.step_fail.empty());
+        CHECK_LINT(b, &cm);
+        CHECK_EQ(count_issued(b, cm, "engram_ids_multi"), 2);
+        CHECK_EQ(count_issued(b, cm, "embed_lookup_q"), 3);
+        const RecIssue* md = issue_of(b, cm, "engram_ids_multi", 0);
+        const RecIssue* mp = issue_of(b, cm, "engram_ids_multi", 1);
+        REQUIRE(md != nullptr && mp != nullptr);
+        CHECK_EQ(md->opd[10].rows, (int64_t)(2 * 10));
+        CHECK_EQ(mp->opd[10].rows, (int64_t)(2 * 10));
+        CHECK_EQ(mp->opd[12].rows, (int64_t)(2 * 3));
+    }
+    /* 2. Hashless check across all *w.all layers at layer 0 fails cleanly before issuing multi. */
+    {
+        MetaKV mk = mini_meta();
+        two_engram_layers(mk);
+        RadBuilder b;
+        bf16_encs(&b);
+        /* Only layer 0 has hash constants; layer 2 lacks them -> layer 2 is hashless. */
+        b.encs.insert(b.encs.begin(), { { "blk.0.engram_table", rad_enc_plain(RAD_BF16) },
+                                          { "blk.2.engram_table", rad_enc_plain(RAD_BF16) },
+                                          { "blk.0.engram_mult", rad_enc_plain(RAD_I64) },
+                                          { "blk.0.engram_vocab_sizes", rad_enc_plain(RAD_I64) },
+                                          { "blk.0.engram_offsets", rad_enc_plain(RAD_I64) } });
+        RadBuildCtx ctx = build_ctx();
+        G3Env g3env;
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK(!hyv4flash::models[0]->engrams[0].hashless);
+        CHECK(hyv4flash::models[0]->engrams[1].hashless);
+        auto k = kit(b, { 1 }, {}, 0);
+        RadCtx c{ .b = &b, .batch = &k->b };
+        hyv4flash::step(&c, &k->b);
+        CHECK(!c.step_fail.empty());
+        CHECK_EQ(count_issued(b, c, "engram_ids_multi"), 0);
+    }
+    /* 3. Fallbacks: K == 1 and mismatched engram_token_map sizes both keep legacy engram_ids. */
+    {
+        Declared single;
+        REQUIRE_EQ(single.rc, RAD_OK);
+        CHECK_EQ(count_op(single.b, "engram_ids_multi"), 0);
+        CHECK_EQ(count_op(single.b, "engram_ids"), 2);
+        CHECK(!hyv4flash::models[0]->engrams[0].w.multi);
+    }
+    {
+        MetaKV mk = mini_meta();
+        two_engram_layers(mk);
+        RadBuilder b;
+        bf16_encs(&b);
+        b.encs.insert(b.encs.begin(), { "engram_token_map", rad_enc_plain(RAD_I32) });
+        b.shapes["blk.0.engram_token_map"] = { 300 };
+        b.shapes["blk.2.engram_token_map"] = { 280 };
+        RadBuildCtx ctx = build_ctx();
+        G3Env g3env;
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "engram_ids_multi"), 0);
+        CHECK_EQ(count_op(b, "engram_ids"), 5);   /* 2 per layer + layer 2's M-18b pf_ids */
+        CHECK_EQ(pint(find_op(b, "engram_ids", 0), "map_size"), (int64_t)300);
+        CHECK_EQ(pint(find_op(b, "engram_ids", 2), "map_size"), (int64_t)280);
+        auto k = kit(b, { 1 }, { 8 }, 0);
+        RadCtx c{ .b = &b, .batch = &k->b };
+        hyv4flash::step(&c, &k->b);
+        CHECK(c.step_fail.empty());
+        CHECK_LINT(b, &c);
+        CHECK_EQ(count_issued(b, c, "engram_ids"), 4);
+    }
+}
+
+TEST(f27_engram_gate_ihc_attn_g3b_and_fallbacks) {
+    /* 1. BF16 (mini_meta): F27 declared with post + post_mag, skips engram_gate/ihc_pre/attn_norm on layer 1. */
+    {
+        Declared d;
+        REQUIRE_EQ(d.rc, RAD_OK);
+        const RadBuilder& b = d.b;
+        const auto& m = *hyv4flash::models[0];
+        const auto& l1 = m.layers[1];
+        const auto& eg = m.engrams[0];
+        CHECK_EQ(count_op(b, "engram_gate_ihc_attn"), 1);
+        CHECK(eg.op_gate_ihc_attn != 0);
+        CHECK(eg.attn_codes_if() == nullptr);
+        const RecOp* fo = find_op(b, "engram_gate_ihc_attn");
+        REQUIRE(fo != nullptr);
+        CHECK_EQ(pint(fo, "rows"), (int64_t)4);
+        CHECK(std::fabs(pflt(fo, "post_mag") - 2.0) < 1e-12);
+        CHECK(param(fo, "group") == nullptr);
+        CHECK(in(fo->writes, m.tr.h));
+        CHECK(in(fo->writes, m.tr.xn));
+        CHECK(in(fo->writes, m.tr.post));
+        CHECK_EQ(dead_join(unused_transients(b)), std::string("ix.stage "));
+
+        auto k = kit(b, { 1 }, {}, 0);
+        k->b.positions_h = k->pos.data();
+        RadCtx c{ .b = &d.b, .batch = &k->b };
+        hyv4flash::step(&c, &k->b);
+        CHECK(c.step_fail.empty());
+        CHECK_LINT(b, &c);
+        CHECK_EQ(count_issued(b, c, "engram_gate_ihc_attn"), 1);
+        CHECK_EQ(count_issued(b, c, "engram_gate"), 0);
+        CHECK_EQ(count_issued_matching(b, c, "ihc_pre", [&](const RecOp&, const RecIssue& is) {
+            return is.op == l1.hc_attn.op_pre;
+        }), 0);
+        CHECK_EQ(count_issued_matching(b, c, "rmsnorm", [&](const RecOp&, const RecIssue& is) {
+            return is.op == l1.op_attn_norm;
+        }), 0);
+    }
+    /* 2. G-3b rotated INT8 (int8_trunk_encs): F27 writes junc_attn_in codes when FUSE_JUNCTION_Q=1,
+     *    drops only G-3b when FUSE_JUNCTION_Q=0, and drops F27 completely when JUNCTION=0. */
+    {
+        g3_fusions = true;
+        Declared on(int8_trunk_encs);
+        g3_fusions = false;
+        REQUIRE_EQ(on.rc, RAD_OK);
+        const auto& m = *hyv4flash::models[0];
+        const auto& l1 = m.layers[1];
+        const auto& eg = m.engrams[0];
+        REQUIRE(eg.op_gate_ihc_attn != 0);
+        REQUIRE(eg.attn_codes_if() != nullptr);
+        CHECK_EQ(pint(find_op(on.b, "engram_gate_ihc_attn"), "group"), (int64_t)128);
+        CHECK(l1.attn.q_a.fed);
+        CHECK(!l1.attn.kv_a.fed);   /* bf16 in int8_trunk_encs */
+        CHECK(l1.attn.gate.fed);
+        CHECK(l1.attn.q_a.op_q == 0);
+        CHECK(l1.attn.gate.op_q == 0);
+        const RecBuf* jq8 = find_b(on.b, "trunk_codes.junc_attn_in.128.128.q8");
+        const RecBuf* js8 = find_b(on.b, "trunk_codes.junc_attn_in.128.128.s8");
+        REQUIRE(jq8 != nullptr && js8 != nullptr);
+        CHECK_EQ((rad_buf)(jq8 - on.b.bufs.data() + 1), eg.attn_codes.q8);
+        CHECK_EQ((rad_buf)(js8 - on.b.bufs.data() + 1), eg.attn_codes.s8);
+        steps_clean_at(on.b, 0, 1);
+
+        /* FUSE_JUNCTION_Q=0: F27 still fuses gate+ihc_pre+attn_norm, without G-3b codes. */
+        setenv("RADIANCE_HY4_FUSE_JUNCTION_Q", "0", 1);
+        g3_fusions = true;
+        Declared nq(int8_trunk_encs);
+        g3_fusions = false;
+        unsetenv("RADIANCE_HY4_FUSE_JUNCTION_Q");
+        REQUIRE_EQ(nq.rc, RAD_OK);
+        const auto& mnq = *hyv4flash::models[0];
+        CHECK(mnq.engrams[0].op_gate_ihc_attn != 0);
+        CHECK(mnq.engrams[0].attn_codes_if() == nullptr);
+        CHECK(param(find_op(nq.b, "engram_gate_ihc_attn"), "group") == nullptr);
+        CHECK(!mnq.layers[1].attn.q_a.fed);
+        CHECK(mnq.layers[1].attn.q_a.op_q != 0);
+        steps_clean_at(nq.b, 0, 1);
+
+        /* JUNCTION=0: F27 off, eg.attn_codes_if() null, fallback ops run. */
+        setenv("RADIANCE_HY4_JUNCTION", "0", 1);
+        g3_fusions = true;
+        Declared nj(int8_trunk_encs);
+        g3_fusions = false;
+        unsetenv("RADIANCE_HY4_JUNCTION");
+        REQUIRE_EQ(nj.rc, RAD_OK);
+        CHECK_EQ(count_op(nj.b, "engram_gate_ihc_attn"), 0);
+        CHECK_EQ(hyv4flash::models[0]->engrams[0].op_gate_ihc_attn, (rad_op)0);
+        CHECK(hyv4flash::models[0]->engrams[0].attn_codes_if() == nullptr);
+        auto k = kit(nj.b, { 1 }, {}, 0);
+        RadCtx c{ .b = &nj.b, .batch = &k->b };
+        hyv4flash::step(&c, &k->b);
+        CHECK(c.step_fail.empty());
+        CHECK_LINT(nj.b, &c);
+        CHECK_EQ(count_issued(nj.b, c, "engram_gate"), 1);
+        CHECK_EQ(count_issued(nj.b, c, "engram_gate_ihc_attn"), 0);
+    }
+    /* 3. Fallbacks: hc_mult=1, E%8!=0, E%128!=0 (G-3b off, F27 on), taps=1, calib_dir, undeclared, refused. */
+    {
+        auto check_off = [&](MetaKV& mk, void (*fn)(RadBuilder*), const char* op_undec,
+                             const char* op_refuse, const char* cdir = nullptr) {
+            RadBuilder b;
+            fn(&b);
+            if (op_undec) b.undeclared.insert(op_undec);
+            if (op_refuse) b.refuse.insert(op_refuse);
+            RadBuildCtx ctx = build_ctx();
+            if (cdir) {
+                ctx.calib_dir = cdir;
+                ctx.calib_tokens = 128;
+            }
+            G3Env g3env;
+            REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+            if (cdir) unsetenv("RADIANCE_CALIB_DIR");
+            const auto& m = *hyv4flash::models[0];
+            CHECK_EQ(m.engrams[0].op_gate_ihc_attn, (rad_op)0);
+            if (op_refuse) {
+                const RecOp* ro = find_op(b, op_refuse);
+                REQUIRE(ro != nullptr);
+                CHECK(ro->dropped);
+            } else {
+                CHECK_EQ(count_op(b, "engram_gate_ihc_attn"), 0);
+            }
+            if (!cdir) {
+                auto k = kit(b, { 1 }, {}, 0);
+                k->b.positions_h = k->pos.data();
+                RadCtx c{ .b = &b, .batch = &k->b };
+                hyv4flash::step(&c, &k->b);
+                CHECK(c.step_fail.empty());
+                CHECK_LINT(b, &c);
+                CHECK_EQ(count_issued(b, c, "engram_gate"), 1);
+            }
+        };
+        { MetaKV mk = mini_meta(); mk.set("hc_mult", "1"); check_off(mk, bf16_encs, nullptr, nullptr); }
+        { MetaKV mk = mini_meta(false, 128, 12); check_off(mk, bf16_encs, nullptr, nullptr); }
+        { MetaKV mk = mini_meta(); check_off(mk, bf16_encs, "engram_gate_ihc_attn", nullptr); }
+        { MetaKV mk = mini_meta(); check_off(mk, bf16_encs, nullptr, "engram_gate_ihc_attn"); }
+        { MetaKV mk = mini_meta(); check_off(mk, bf16_encs, nullptr, nullptr, "calib_test_unused"); }
+        {
+            setenv("RADIANCE_HY4_TAPS", "1", 1);
+            MetaKV mk = mini_meta();
+            check_off(mk, bf16_encs, nullptr, nullptr);
+            unsetenv("RADIANCE_HY4_TAPS");
+        }
+        /* E = 136 (E % 8 == 0, E % 128 != 0): F27 runs, G-3b off. */
+        {
+            MetaKV mk = mini_meta(false, 128, 136);
+            RadBuilder b;
+            bf16_encs(&b);
+            RadBuildCtx ctx = build_ctx();
+            g3_fusions = true;
+            G3Env g3env;
+            REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+            g3_fusions = false;
+            const auto& m = *hyv4flash::models[0];
+            CHECK(m.engrams[0].op_gate_ihc_attn != 0);
+            CHECK(m.engrams[0].attn_codes_if() == nullptr);
+            CHECK(param(find_op(b, "engram_gate_ihc_attn"), "group") == nullptr);
+            CHECK(!m.layers[1].attn.q_a.fed);
+        }
+    }
+}
+
+TEST(f27_composes_cleanly_with_exl3_aq_in) {
+    /* 1. F27 active on Engram layer (sliding layer 1 in mini, sparse layers 0 & 2 in two_engram_layers):
+     *    aq_in uses pre="none" on m.tr.xn, h=0, zero duplicate rmsnorm across T=1, 4, 512. */
+    for (int two_eg = 0; two_eg < 2; ++two_eg) {
+        MetaKV mk = exl3_meta(false);
+        if (two_eg) two_engram_layers(mk);
+        set_exl3_act_all(mk, "a8g128");
+        RadBuilder b;
+        exl3_trunk_encs(&b);
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_tok = 1024;
+        G3Env g3env;
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& m = *hyv4flash::models[0];
+        const size_t lay_i = two_eg ? 0 : 1;
+        const auto& lay = m.layers.at(lay_i);
+        const auto& eg = m.engrams.at(0);
+        REQUIRE(eg.op_gate_ihc_attn != 0);
+        REQUIRE(lay.attn.aq_in.op != 0);
+        CHECK_EQ(pstr(b.op_of(lay.attn.aq_in.op), "pre"), std::string("none"));
+        CHECK_EQ(lay.attn.aq_in.x, m.tr.xn);
+        CHECK_EQ(lay.attn.aq_in.g, (rad_weight)0);
+        CHECK_EQ(lay.attn.aq_in.h, (rad_buf)0);
+        CHECK_EQ(lay.attn.aq_in.planes, two_eg ? 4 : 3);
+        for (int t : { 1, 4, 512 }) {
+            auto k = t == 1 ? kit(b, { 1 }, {}, 0) : kit(b, {}, { t }, 0);
+            k->b.positions_h = k->pos.data();
+            RadCtx c{ .b = &b, .batch = &k->b };
+            hyv4flash::step(&c, &k->b);
+            CHECK(c.step_fail.empty());
+            CHECK_LINT(b, &c);
+            CHECK_EQ(count_issued(b, c, "engram_gate_ihc_attn"), two_eg ? 2 : 1);
+            CHECK_EQ(count_issued_matching(b, c, "ihc_pre", [&](const RecOp&, const RecIssue& is) {
+                return is.op == lay.hc_attn.op_pre;
+            }), 0);
+            CHECK_EQ(count_issued_matching(b, c, "rmsnorm", [&](const RecOp&, const RecIssue& is) {
+                return is.op == lay.op_attn_norm;
+            }), 0);
+            CHECK_EQ(count_issued_matching(b, c, "exl3i_actq", [&](const RecOp&, const RecIssue& is) {
+                return is.op == lay.attn.aq_in.op || is.op == lay.attn.aq_in.op_xb;
+            }), t == 4 ? 0 : 1);
+        }
+    }
+    /* 2. Single EXL3_AQ consumer on Engram layer (q_a a8g128, kv_a bf16, gate bf16):
+     *    entered_in=true skips aq_in (ws_in.size() == 1 < 2), q_a reads m.tr.xn directly. */
+    {
+        MetaKV mk = exl3_meta(false);
+        char akey[320];
+        REQUIRE_EQ(exl3_act_key("blk.1.attn_q_a.weight", akey, sizeof akey), 0);
+        mk.set(akey, "a8g128");
+        RadBuilder b;
+        bf16_encs(&b);
+        b.encs.insert(b.encs.begin(), { { "attn_q_a.", enc_exl3(48, false, 128, 256) },
+                                          { "engram_table", rad_enc_plain(RAD_BF16) },
+                                          { "engram_mult", rad_enc_plain(RAD_I64) },
+                                          { "engram_vocab_sizes", rad_enc_plain(RAD_I64) },
+                                          { "engram_offsets", rad_enc_plain(RAD_I64) } });
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_tok = 1024;
+        G3Env g3env;
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& m = *hyv4flash::models[0];
+        const auto& l1 = m.layers.at(1);
+        CHECK(m.engrams.at(0).op_gate_ihc_attn != 0);
+        CHECK_EQ(l1.attn.aq_in.op, (rad_op)0);
+        for (int t : { 1, 512 }) {
+            auto k = t == 1 ? kit(b, { 1 }, {}, 0) : kit(b, {}, { t }, 0);
+            k->b.positions_h = k->pos.data();
+            RadCtx c{ .b = &b, .batch = &k->b };
+            hyv4flash::step(&c, &k->b);
+            CHECK(c.step_fail.empty());
+            CHECK_LINT(b, &c);
+            CHECK_EQ(count_issued(b, c, "engram_gate_ihc_attn"), 1);
+            CHECK_EQ(count_issued_matching(b, c, "exl3i_dense", [&](const RecOp&, const RecIssue& is) {
+                return is.op == l1.attn.q_a.op && (rad_buf)is.opd[0].handle == m.tr.xn;
+            }), 1);
+        }
+    }
+    /* 3. Undeclared engram_gate_ihc_attn fallback with EXL3_AQ: aq_in reverts to pre="rmsnorm" on m.tr.x,
+     *    and T=4 falls back to engram_gate + hc_attn.op_pre + op_attn_norm. */
+    {
+        MetaKV mk = exl3_meta(false);
+        set_exl3_act_all(mk, "a8g128");
+        RadBuilder b;
+        exl3_trunk_encs(&b);
+        b.undeclared.insert("engram_gate_ihc_attn");
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_tok = 1024;
+        G3Env g3env;
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& m = *hyv4flash::models[0];
+        const auto& l1 = m.layers.at(1);
+        CHECK_EQ(m.engrams.at(0).op_gate_ihc_attn, (rad_op)0);
+        REQUIRE(l1.attn.aq_in.op != 0);
+        CHECK_EQ(pstr(b.op_of(l1.attn.aq_in.op), "pre"), std::string("rmsnorm"));
+        CHECK_EQ(l1.attn.aq_in.x, m.tr.x);
+        CHECK_EQ(l1.attn.aq_in.g, l1.attn_gain);
+        auto k = kit(b, { 1, 1, 1, 1 }, {}, 0);
+        k->b.positions_h = k->pos.data();
+        RadCtx c{ .b = &b, .batch = &k->b };
+        hyv4flash::step(&c, &k->b);
+        CHECK(c.step_fail.empty());
+        CHECK_LINT(b, &c);
+        CHECK_EQ(count_issued(b, c, "engram_gate"), 1);
+        CHECK_EQ(count_issued_matching(b, c, "ihc_pre", [&](const RecOp&, const RecIssue& is) {
+            return is.op == l1.hc_attn.op_pre;
+        }), 1);
+        CHECK_EQ(count_issued_matching(b, c, "rmsnorm", [&](const RecOp&, const RecIssue& is) {
+            return is.op == l1.op_attn_norm;
         }), 1);
     }
 }

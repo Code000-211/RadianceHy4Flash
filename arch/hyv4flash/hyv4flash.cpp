@@ -208,6 +208,7 @@ struct Model {
     rad_weight token = 0, head = 0, final_gain = 0;
     rad::exl3::Exl3DenseWeight head_wt{};
     rad_op embed = 0, op_stream = 0, op_norm = 0, op_gather = 0, op_head = 0;
+    bool stream_hc_enter = false;
     Hyper hc_head{};
     std::vector<Layer> layers;
     std::vector<Engram> engrams;
@@ -215,6 +216,8 @@ struct Model {
      * layer's step can issue their step-start prefetch. Holds pointers into `engrams`, which is
      * sized before any declare and never resized again. */
     std::vector<Engram*> eg_pf;
+    /* F20: every Engram layer in ascending order (EngramWire::all), backed by `engrams`. */
+    std::vector<Engram*> eg_all;
     Tap t_embed{}, t_hc_head{}, t_final{};
     bool force_absorbed = false;
     Calib calib{};   /* --calib-dir: the trunk's Hessians (hyv4flash_calib.h) */
@@ -807,6 +810,7 @@ static int buffers(RadBuilder* b, Model& m) {
         if (!m.dense_gu || !m.dense_out) return RAD_E_INVAL;
     }
     m.ew.pf = &m.eg_pf;   /* M-18b: the step-start prefetch registry (Engram::declare) */
+    m.ew.all = &m.eg_all; /* F20: all Engram layers in ascending order */
     if (!s.engram_layers.empty()) RAD_ARCH_TRY(m.ew.declare(b, nm, s, g));
     /* EXL3-V3 AQ v6 shared buffers (lazily declared by the first site that activates):
      * - ab_trunk: sequential trunk sites (attn_in, o_proj, ffn_in, dense down).
@@ -876,6 +880,20 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
     if (!lay.attn_gain) return RAD_E_INVAL;
     lay.op_attn_norm = decl_rmsnorm(b, T, E, s.eps, lay.attn_gain, m.tr.x, m.tr.xn);
     HY4_NEED(lay.op_attn_norm, "rmsnorm");
+    /* F27: on an Engram layer, fuse engram_gate -> hc_attn.pre -> attn_norm [-> G-3b codes]. */
+    if (lay.engram >= 0) {
+        Engram& eg = m.engrams[(size_t)lay.engram];
+        const bool calib_on = m.calib.on() || calib_dir() != nullptr;
+        const Codes::Pair* ep = nullptr;
+        if (Engram::can_attn_fuse(b, s, T, calib_on) &&
+            fuse_on("RADIANCE_HY4_FUSE_JUNCTION_Q") && E % 128 == 0) {
+            const CodeForm f = lay.attn.premap_in(b, nm, s, l, ap);
+            Codes* cs = codes_of(b);
+            if (cs && f.i8 && f.rot && f.g8 == RAD_FP8_BLOCK) ep = cs->get(E, f.g8, "junc_attn_in");
+        }
+        RAD_ARCH_TRY(eg.declare_attn_fuse(b, lay.hc_attn, lay.attn_gain, m.tr.xn, m.tr.post, ep,
+                                          calib_on));
+    }
     /* The previous layer's junction into this connection (one with an Engram in front of it
      * declared its tail 0 form behind the previous layer). */
     if (l > 0 && lay.engram < 0) {
@@ -904,13 +922,18 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
     const int64_t block = lay.sliding ? (int64_t)RAD_KV_BLOCK : s.ix_pool;
     if (!lay.sliding) RAD_ARCH_TRY(lay.ix.premap_weights(b, nm, s, g, l, ap));
     const bool entered_j = (l > 0 && lay.engram < 0 && (bool)m.layers[(size_t)l - 1].j_end);
+    const bool entered_eg =
+        (lay.engram >= 0 && (bool)m.engrams[(size_t)lay.engram].op_gate_ihc_attn);
+    const bool entered_in = entered_j || entered_eg;
+    const ActFP8* in_codes =
+        entered_j ? m.layers[(size_t)l - 1].j_end.codes_if()
+                  : (entered_eg ? m.engrams[(size_t)lay.engram].attn_codes_if() : nullptr);
     const bool may_compact = (l + 1 == s.n_layer && !taps_on() && calib_dir() == nullptr);
     RAD_ARCH_TRY(lay.attn.declare(b, nm, s, g, l, lay.sliding,
                                   lay.sliding ? m.aw_sliding : m.aw_sparse, m.tr.xn, m.tr.y, kv,
                                   block, ap, first_kv,
-                                  l > 0 && lay.engram < 0 ? m.layers[(size_t)l - 1].j_end.codes_if()
-                                                          : nullptr,
-                                  &m.ab_trunk, &m.ab_qa, m.tr.x, lay.attn_gain, entered_j,
+                                  in_codes,
+                                  &m.ab_trunk, &m.ab_qa, m.tr.x, lay.attn_gain, entered_in,
                                   may_compact,
                                   lay.sliding ? nullptr : &lay.ix.key,
                                   lay.sliding ? nullptr : &lay.ix.query_nope,
@@ -1262,9 +1285,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                              {}, { m.mm_rows, m.x0 }, { m.x0 });
         HY4_NEED(m.op_mm_copy && m.op_mm_scatter, "the media rows' cast and scatter_rows");
     }
-    m.op_stream = decl_copy(b, T, E, RAD_BF16, m.x0, m.tr.h);
     HY4_NEED(m.embed, "embed_lookup");
-    HY4_NEED(m.op_stream, "cast");
+    m.stream_hc_enter = (s.hc >= 2 && s.hc <= 8 && rad_op_declared(b, "hc_enter"));
+    if (m.stream_hc_enter) {
+        m.op_stream = mk(b, "hc_enter",
+                         { RAD_RANGE("M", 1, T), RAD_INT("n", E), RAD_INT("hc", s.hc),
+                           RAD_STR("dtype", "bf16") },
+                         {}, { m.x0 }, { m.tr.h });
+        HY4_NEED(m.op_stream, "hc_enter");
+    } else {
+        m.op_stream = decl_copy(b, T, E, RAD_BF16, m.x0, m.tr.h);
+        HY4_NEED(m.op_stream, "cast");
+    }
     /* P-04: one rebase a step for every layer's prefill attention, declared where step() issues it. */
     m.op_rebase = mk(b, "sub_i32", { RAD_RANGE("M", 1, g.max_seqs + 1) }, {}, {}, { m.cu_prefill });
     HY4_NEED(m.op_rebase, "sub_i32");
@@ -1331,11 +1363,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * still using). */
     for (const Layer& l : m.layers)
         if (!l.j_mid.pipe_ok() || !l.j_end.pipe_ok()) m.pipe_on = false;
-    if (m.pipe_on)
+    if (m.pipe_on) {
         for (const Layer& l : m.layers)
             for (const Junction* j : { &l.j_mid, &l.j_end })
                 for (rad_buf v : j->bufs())
                     if (v) rad_buf_concurrent(b, v);
+        for (const Engram& eg : m.engrams)
+            if (eg.attn_codes_if()) {
+                rad_buf_concurrent(b, eg.attn_codes.q8);
+                rad_buf_concurrent(b, eg.attn_codes.s8);
+            }
+    }
     RAD_ARCH_TRY(m.t_final.declare(b, nm, T, "final_hidden", -1, RAD_BF16, E, m.final_hidden));
     m.unpack_hidden = decl_copy(b, T, E, RAD_BF16, m.final_hidden, m.final_hidden);
     HY4_NEED(m.unpack_hidden, "cast (last layer hidden)");
@@ -1550,8 +1588,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     praw(batch->mm_rows, RAD_I32, nmm), brows(m.x0, T));
     }
     m.t_embed.step(c, brows(m.x0, T), T);
-    for (int64_t j = 0; j < s.hc; ++j)
-        RAD_ISSUE_N(c, m.op_stream, T, brows(m.x0, T), bcol(m.tr.h, j * E, E, T));
+    if (m.stream_hc_enter) {
+        RAD_ISSUE_N(c, m.op_stream, T, brows(m.x0, T), brows(m.tr.h, T));
+    } else {
+        for (int64_t j = 0; j < s.hc; ++j)
+            RAD_ISSUE_N(c, m.op_stream, T, brows(m.x0, T), bcol(m.tr.h, j * E, E, T));
+    }
 
     /* P-04: the prefill sequences' bounds rebased to 0, once for every layer (both geometries'
      * absorbed prefill instance and the non-absorbed attention read m.cu_prefill). */
@@ -1591,16 +1633,19 @@ static void step(RadCtx* c, const RadBatch* batch) {
     bool entered = false;   /* the previous junction ran this layer's connection and input norm */
     for (size_t i = 0; i < m.layers.size(); ++i) {
         const Layer& l = m.layers[i];
+        bool entered_layer = entered;
         if (l.engram >= 0) {
-            if (!m.engrams[(size_t)l.engram].step(c, batch)) return;
+            const Engram& eg = m.engrams[(size_t)l.engram];
+            if (!eg.step(c, batch)) return;
+            if (eg.op_gate_ihc_attn) entered_layer = true;
             m.calib.after_engram(c, (int)i, T);
         }
         l.t_stream_in.step(c, brows(m.tr.h, T), T);
-        if (!entered) l.hc_attn.pre(c, m.tr.h, m.tr.x, m.tr.post, T);
+        if (!entered_layer) l.hc_attn.pre(c, m.tr.h, m.tr.x, m.tr.post, T);
         l.t_attn_x.step(c, brows(m.tr.x, T), T);
         l.t_attn_post.step(c, brows(m.tr.post, T), T);
         const rad::exl3::Exl3Aq* aq_in = l.attn.aq_in.issue(c, T);
-        if (!entered && !aq_in)
+        if (!entered_layer && !aq_in)
             RAD_ISSUE_N(c, l.op_attn_norm, T, brows(m.tr.x, T), RAD_W(l.attn_gain), brows(m.tr.xn, T));
         StepPlan lp = p;
         const int32_t* meta = batch->prefill_tail_h;
