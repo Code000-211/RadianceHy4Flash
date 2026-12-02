@@ -38,6 +38,8 @@
 
 #include "hyv4flash_common.h"
 
+#include <cassert>
+
 namespace hyv4flash {
 
 /* What a step's attention does, decided once a step on the host (every layer and rank agrees). */
@@ -45,6 +47,7 @@ struct StepPlan {
     int64_t T = 0, S = 0, D = 0, DT = 0, P = 0;
     bool nonabs = false;   /* the prefill rows [DT, T) run non-absorbed */
     bool select = false;   /* the sparse layers attend through the indexer's selection */
+    bool split = false;    /* P-17: core runs in two pieces via core_piece() */
     int64_t live = 0;      /* the indexer's live block columns */
 };
 
@@ -559,15 +562,13 @@ struct Attn {
                 ps.push_back(RAD_STR("kv_rot", "wht128"));
             }
             ps.push_back(RAD_INT("stable", stable));
-            if (stable) {
-                ps.push_back(RAD_F64("rope_theta", rtheta));
-                ps.push_back(RAD_F64("rope_scale", 1.0));
-                if (rsec && *rsec) {
-                    ps.push_back(RAD_STR("rope_mode", "imrope_gptj"));
-                    ps.push_back(RAD_STR("rope_sections", rsec));
-                } else {
-                    ps.push_back(RAD_STR("rope_mode", "gptj"));
-                }
+            ps.push_back(RAD_F64("rope_theta", rtheta));
+            ps.push_back(RAD_F64("rope_scale", 1.0));
+            if (rsec && *rsec) {
+                ps.push_back(RAD_STR("rope_mode", "imrope_gptj"));
+                ps.push_back(RAD_STR("rope_sections", rsec));
+            } else {
+                ps.push_back(RAD_STR("rope_mode", "gptj"));
             }
             return ps;
         };
@@ -674,19 +675,36 @@ struct Attn {
         return RAD_OK;
     }
 
-    /* The decode rows' query rotary folded into the sinks' stable instances (their optional
-     * `rope_pos`), so a step with no prefill rows needs no `rope` launch. A step with prefill rows
-     * does not fold: one `rope` rotates every row there, and the fast instances and the
-     * non-absorbed path read the rotated buffer. Off with RADIANCE_HY4_FOLD_QROPE=0, which issues
-     * the `rope` launch back. */
-    bool fold_qrope(const StepPlan& p) const {
-        return p.T == p.DT && fuse_on("RADIANCE_HY4_FOLD_QROPE");
+    /* Slice `n` rotary positions starting at row `r0`. For M-RoPE (`[3, batch->n_tok]` pitched at
+     * `batch->n_tok`), RAD_OPK_RAW sets span = 3 * batch->n_tok from `o.raw`, so only `r0 == 0`
+     * stays within the allocation; callers requiring `r0 > 0` must skip RoPE folding. */
+    static RadOperand rope_pos_slice(const Shape& s, const RadBatch* batch, int64_t r0, int64_t n) {
+        if (s.mrope && batch->rope_pos) {
+            assert(r0 == 0 && "M-RoPE RAD_OPK_RAW [3, n_tok] cannot be sliced at r0 > 0");
+            return praw2(batch->rope_pos, RAD_I32, 3, batch->n_tok);
+        }
+        return praw(batch->positions + r0, RAD_I32, n);
+    }
+
+    /* L8 (G-3e): the query rotary folds into the sink instances (`op_paged`/`op_paged_pf` and
+     * `op_sel`/`op_sel_pf`) across decode, absorbed prefill, and selecting prefill steps. Only
+     * when prefill rows `[DT, T)` run `dense()` (`attn_kv_sink`, which cannot fold RoPE) or when
+     * M-RoPE (`s.mrope && queries->rope_pos`) would require a nonzero slice `r0 > 0` (mixed
+     * `DT > 0 && T > DT` or multi-piece `core_piece`) does `op_q_rope` rotate `[0, T)`. Off with
+     * RADIANCE_HY4_FOLD_QROPE=0. */
+    bool fold_qrope(const StepPlan& p, const RadBatch* queries, bool force_split = false) const {
+        if (p.T > p.DT && p.nonabs && (sliding || !p.select)) return false;
+        if (s.mrope && queries && queries->rope_pos &&
+            ((p.DT > 0 && p.T > p.DT) || p.split || force_split))
+            return false;
+        return fuse_on("RADIANCE_HY4_FOLD_QROPE");
     }
 
     /* The front: projections, norms, rotary and the cache store. */
     bool front(RadCtx* c, const RadBatch* batch, const RadBatch* queries, QueryRows rows,
-               const StepPlan& p, const rad::exl3::Exl3Aq* aq_in_issued = nullptr,
-               const rad::exl3::Exl3Aq** aq_qa_out = nullptr) const {
+               StepPlan& p, const rad::exl3::Exl3Aq* aq_in_issued = nullptr,
+               const rad::exl3::Exl3Aq** aq_qa_out = nullptr,
+               const PieceCut* pipe_cut = nullptr) const {
         if (aq_qa_out) *aq_qa_out = nullptr;
         const auto* kb = kv_batch(batch, kv);
         if (!kb || !kb->slot_mapping || !kb->block_table || !kb->seqused) {
@@ -730,7 +748,6 @@ struct Attn {
         }
         kv_a.step(c, act(xa), w.row, T, 0, 0, -1, false, aq_in_issued);
         const RadOperand rpos = rope_pos_of(s, batch, T);
-        const bool qrope_folded = fold_qrope(p);
         const int64_t half = (L + R) / 2;
         /* The row's front in one launch (byte-identical to the norm, the rotary and the store). */
         const bool fused = op_row_front && !kb->stream;
@@ -740,10 +757,6 @@ struct Attn {
         } else {
             RAD_ISSUE_N(c, op_kv_norm, T, bcol(w.row, 0, L, T), RAD_W(kv_gain), bcol(w.row, 0, L, T));
             t_kv_latent.step(c, bcol(w.row, 0, L, T), T);
-        }
-        if (M && !qrope_folded)
-            RAD_ISSUE_N(c, op_q_rope, M, brows(w.q_rope, M), rope_pos_of(s, queries, M));
-        if (!fused) {
             RAD_ISSUE_N(c, op_k_rope, T, bcol(w.row, L, R, T), rpos);
             t_kv_rope.step(c, bcol(w.row, L, R, T), T);
         }
@@ -755,6 +768,12 @@ struct Attn {
              * right before the store (core/kvstream/stage.h), and a staged pass also stores at
              * block-id identity, which is how the stage is read. */
             const bool staged = kv_stage_wait(c, kv, kb, layer);
+            if (!sliding && !p.select && !staged) {
+                const RadKVStream* st = kb->stream;
+                if (st && st->block_bytes > 0 && st->slots > 0 &&
+                    st->slots < st->host_layer_stride / st->block_bytes)
+                    p.select = true;
+            }
             const KVStreamLayer S = kv_stream_layer(c, kv, layer, kb);
             if (!op_store_stream || !S.host || S.blocks <= 0) {
                 rad_step_fail(c, "hyv4flash: the sparse latent cache streams but the build has no "
@@ -769,6 +788,10 @@ struct Attn {
                 RAD_ISSUE_N(c, op_store, T, bcol(w.row, 0, half, T), bcol(w.row, half, half, T),
                             praw(kb->slot_mapping, RAD_I32, T), kv_cache(kv, layer));
         }
+        if (pipe_cut && !rows.ids && piece_ok(batch, p, rows, *pipe_cut))
+            p.split = true;
+        if (M && !fold_qrope(p, queries))
+            RAD_ISSUE_N(c, op_q_rope, M, brows(w.q_rope, M), rope_pos_of(s, queries, M));
         rows.spans([&](int64_t src, int64_t dst, int64_t count) {
             gate.step(c, act(xa), w.gate, T, src, count, dst, false, aqi);
         });
@@ -786,22 +809,24 @@ struct Attn {
         const auto* kb = kv_batch(batch, kv);
         const int64_t pitch = kb->block_table_pitch, D = p.D, DT = p.DT, L = s.kv_lora,
                       R = a.qk_rope, H = a.heads;
-        /* The rotary the decode rows fold (the stable instance's `rope_pos`): front() then issues
-         * no `rope` launch, and w.q_rope holds the projection's columns. Absent (RAD_NONE) when
-         * front() did not fold. */
-        const RadOperand rpos = fold_qrope(p) ? rope_pos_of(s, batch, DT) : RAD_NONE;
-        if (D > 0 && DT > 0)
+        /* L8: when fold_qrope(p, batch) holds, both decode rows [0, DT) and prefill rows [DT, T)
+         * fold the query rotary into `op_paged` / `op_paged_pf` via `rope_pos`. */
+        const bool fold = fold_qrope(p, batch);
+        if (D > 0 && DT > 0) {
+            const RadOperand rpos0 = fold ? rope_pos_slice(s, batch, 0, DT) : RAD_NONE;
             RAD_ISSUE_N(c, op_paged, DT, brows(w.q_lat, DT), brows(w.q_rope, DT),
                         kv_cache(kv, layer), praw2(kb->block_table, RAD_I32, D, pitch),
                         praw(kb->seqused, RAD_I32, D), praw(batch->cu_seqlens, RAD_I32, D + 1),
-                        RAD_W(sinks), brows(w.lat, DT), rpos);
+                        RAD_W(sinks), brows(w.lat, DT), rpos0);
+        }
         const int64_t M = p.T - DT;
         if (!prefill || p.P <= 0 || M <= 0) return;
+        const RadOperand rpos1 = fold ? rope_pos_slice(s, batch, DT, M) : RAD_NONE;
         RAD_ISSUE_N(c, op_paged_pf, M, brow_slice(w.q_lat, DT, M, H * L),
                     brow_slice(w.q_rope, DT, M, H * R), kv_cache(kv, layer),
                     praw2(kb->block_table + D * pitch, RAD_I32, p.P, pitch),
                     praw(kb->seqused + D, RAD_I32, p.P), query_cu(rows, p), RAD_W(sinks),
-                    brow_slice(w.lat, DT, M, H * L));
+                    brow_slice(w.lat, DT, M, H * L), rpos1);
     }
 
     /* The selection form: decode-class rows [0, DT) stable, prefill rows [DT, T) fast.
@@ -811,17 +836,21 @@ struct Attn {
                   int64_t sel0 = 0) const {
         const int64_t DT = p.DT, M = p.T - DT, L = s.kv_lora, R = a.qk_rope, H = a.heads,
                       K = s.ix_group_topk;
-        /* As paged(): the decode rows' rotary is folded into the stable instance. */
-        const RadOperand rpos = fold_qrope(p) ? rope_pos_of(s, batch, DT) : RAD_NONE;
-        if (DT > 0)
+        /* L8: both decode rows [0, DT) and prefill rows [DT, T) fold into `op_sel` / `op_sel_pf`. */
+        const bool fold = fold_qrope(p, batch);
+        if (DT > 0) {
+            const RadOperand rpos0 = fold ? rope_pos_slice(s, batch, 0, DT) : RAD_NONE;
             RAD_ISSUE_N(c, op_sel, DT, brows(w.q_lat, DT), brows(w.q_rope, DT),
                         kv_cache(kv, layer), brow_slice(sel, sel0, DT, K), brows(len, DT),
-                        RAD_W(sinks), brows(w.lat, DT), rpos);
-        if (M > 0)
+                        RAD_W(sinks), brows(w.lat, DT), rpos0);
+        }
+        if (M > 0) {
+            const RadOperand rpos1 = fold ? rope_pos_slice(s, batch, DT, M) : RAD_NONE;
             RAD_ISSUE_N(c, op_sel_pf, M, brow_slice(w.q_lat, DT, M, H * L),
                         brow_slice(w.q_rope, DT, M, H * R), kv_cache(kv, layer),
                         brow_slice(sel, sel0 + DT, M, K), brow_slice(len, DT, M, 1), RAD_W(sinks),
-                        brow_slice(w.lat, DT, M, H * L));
+                        brow_slice(w.lat, DT, M, H * L), rpos1);
+        }
     }
 
     /* The prefill queries' bounds rebased to 0: the compact pass's own (QueryRows::pf_cu), else
@@ -982,19 +1011,21 @@ struct Attn {
         const RadOperand qcu = brow_slice(cut.buf, cut.base + (piece ? 2 : 0), 2, 1);
         const bool selecting = !sliding && p.select;
         if (selecting || !p.nonabs) {
+            const RadOperand rpos =
+                fold_qrope(p, batch, /*force_split=*/true) ? rope_pos_slice(s, batch, r0, n) : RAD_NONE;
             RAD_ISSUE_N(c, op_absorb, n, rows_of(w.q_nope, H * N), RAD_W(kv_b), rows_of(w.q_lat, H * L));
             if (selecting) {
                 const int64_t K = s.ix_group_topk;
                 RAD_ISSUE_N(c, op_sel_pf, n, rows_of(w.q_lat, H * L), rows_of(w.q_rope, H * R),
                             kv_cache(kv, layer), brow_slice(sel, sel0 + r0, n, K),
-                            brow_slice(len, r0, n, 1), RAD_W(sinks), rows_of(w.lat, H * L));
+                            brow_slice(len, r0, n, 1), RAD_W(sinks), rows_of(w.lat, H * L), rpos);
             } else {
                 const RadOperand used = piece ? praw(kb->seqused, RAD_I32, 1)
                                               : brow_slice(cut.buf, cut.base + cut.used_slot(kv), 1, 1);
                 RAD_ISSUE_N(c, op_paged_pf, n, rows_of(w.q_lat, H * L), rows_of(w.q_rope, H * R),
                             kv_cache(kv, layer),
                             praw2(kb->block_table, RAD_I32, 1, kb->block_table_pitch), used, qcu,
-                            RAD_W(sinks), rows_of(w.lat, H * L));
+                            RAD_W(sinks), rows_of(w.lat, H * L), rpos);
             }
             if (op_expand_gate)
                 RAD_ISSUE_N(c, op_expand_gate, n, rows_of(w.lat, H * L), RAD_W(kv_b),

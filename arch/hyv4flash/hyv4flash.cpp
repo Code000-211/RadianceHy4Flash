@@ -1631,8 +1631,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 queries = &compact;
             }
         }
+        const bool jm = (bool)l.j_mid;
+        const bool je = (bool)l.j_end;
+        const PieceCut* pipe_cut = (attn_pieces && pipe && jm && je && !rows.ids) ? &cut : nullptr;
         const rad::exl3::Exl3Aq* aq_qa = nullptr;
-        if (!l.attn.front(c, batch, queries, rows, lp, aq_in, &aq_qa)) return;
+        if (!l.attn.front(c, batch, queries, rows, lp, aq_in, &aq_qa, pipe_cut)) return;
         m.calib.after_front(c, (int)i, l.attn, T);
         /* A pass on a streamed group's ring attends through the selection at every context
          * (hyv4flash_attn.h); every sparse layer of a pass agrees, the view being the pass's. */
@@ -1655,12 +1658,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
             return;
         }
         if (!l.sliding) m.df.snap_step(c, (int)i, m.iw, lp.select, rows, direct);
-        const bool jm = (bool)l.j_mid;
-        const bool je = (bool)l.j_end;
         /* P-17: core(0), then piece 0's junction on lane 1 beside core(1); the pipeline below joins
          * it before piece 1's junction and piece 0's arms (which read what it wrote). */
-        const bool split = attn_pieces && pipe && jm && je && !rows.ids &&
-                           l.attn.piece_ok(batch, lp, rows, cut);
+        const bool split = lp.split;
         if (split) {
             const rad_buf sel = direct ? so.sel : m.iw.sel;
             const int64_t sel0 = direct ? so.first : 0;

@@ -236,10 +236,11 @@ TEST(the_mini_graph_declares_every_layer_kind) {
     CHECK_EQ(count_op(b, "mla_kv_split"), 3);
     CHECK_EQ(count_op(b, "gate_mul"), 3);
     CHECK_EQ(count_op(b, "kv_store"), 3);
-    CHECK_EQ(count_op(b, "qsa_work_pool_tail"), 2);     /* K-24: the key side, fused */
+    CHECK_EQ(count_op(b, "qsa_norm_work_pool_tail"), 2);  /* F26: norm + work + pool + full tail */
+    CHECK_EQ(count_op(b, "qsa_work_pool_tail"), 0);
     CHECK_EQ(count_op(b, "qsa_work"), 0);
     CHECK_EQ(count_op(b, "idx_pool_gated"), 0);
-    CHECK_EQ(count_op(b, "qsa_tail_store"), 2);         /* the long chunks' rows */
+    CHECK_EQ(count_op(b, "qsa_tail_store"), 0);
     CHECK_EQ(count_op(b, "idx_score"), 2);
     CHECK_EQ(count_op(b, "qsa_select"), 2);
     CHECK_EQ(count_op(b, "engram_ids"), 2);             /* the decode and the prefill layout */
@@ -725,8 +726,8 @@ TEST(last_layer_keeps_cache_writers_at_chunk_height_and_queries_at_output_height
         CHECK_EQ(height(last.attn.q_a.op_q), 12);
         CHECK_EQ(height(last.attn.kv_a.op), 12);
         CHECK_EQ(height(last.ix.key.op), 12);
-        CHECK_EQ(height(last.ix.op_front), 12);
-        CHECK_EQ(height(last.ix.op_tail), 12);
+        CHECK_EQ(height(last.ix.op_norm_front), 12);
+        CHECK_EQ(last.ix.op_tail, (rad_op)0);
         CHECK_EQ(height(last.attn.q_a.op), outputs);
         CHECK_EQ(height(last.ix.op_select), outputs);
         CHECK_EQ(height(last.attn.op_sel_pf), outputs);
@@ -743,6 +744,7 @@ TEST(last_layer_keeps_cache_writers_at_chunk_height_and_queries_at_output_height
 TEST(k24_the_key_side_is_one_op_and_its_tail_store_only_past_the_ring) {
     RadBuilder b;
     bf16_encs(&b);
+    b.undeclared.insert("qsa_norm_work_pool_tail"); /* fall back from F26 to K-24 */
     auto mk = mini_meta();
     auto ctx = build_ctx();
     REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
@@ -784,11 +786,13 @@ TEST(k24_the_key_side_is_one_op_and_its_tail_store_only_past_the_ring) {
 TEST(k24_a_library_without_the_fused_key_side_keeps_the_three_ops) {
     RadBuilder b;
     bf16_encs(&b);
+    b.undeclared.insert("qsa_norm_work_pool_tail");
     b.undeclared.insert("qsa_work_pool_tail");
     auto mk = mini_meta();
     auto ctx = build_ctx();
     REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
     const auto& last = hyv4flash::models[0]->layers.back();
+    CHECK_EQ(last.ix.op_norm_front, (rad_op)0);
     CHECK_EQ(last.ix.op_front, (rad_op)0);
     REQUIRE(last.ix.op_work != 0);
     REQUIRE(last.ix.op_pool != 0);
@@ -798,6 +802,7 @@ TEST(k24_a_library_without_the_fused_key_side_keeps_the_three_ops) {
     hyv4flash::step(&c, &k->b);
     CHECK(c.step_fail.empty());
     CHECK_LINT(b, &c);
+    CHECK_EQ(issue_of(b, c, "qsa_norm_work_pool_tail"), nullptr);
     CHECK_EQ(issue_of(b, c, "qsa_work_pool_tail"), nullptr);
     const RecIssue* w = issue_of(b, c, "qsa_work");
     const RecIssue* p = issue_of(b, c, "idx_pool_gated");
@@ -821,11 +826,13 @@ TEST(k24_a_library_without_the_fused_key_side_keeps_the_three_ops) {
 TEST(k24_a_declared_but_unserved_fused_key_side_still_declares) {
     RadBuilder b;
     bf16_encs(&b);
+    b.refuse.insert("qsa_norm_work_pool_tail");
     b.refuse.insert("qsa_work_pool_tail");
     auto mk = mini_meta();
     auto ctx = build_ctx();
     REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
     const auto& last = hyv4flash::models[0]->layers.back();
+    CHECK_EQ(last.ix.op_norm_front, (rad_op)0);
     CHECK_EQ(last.ix.op_front, (rad_op)0);
     REQUIRE(last.ix.op_work != 0);
     REQUIRE(last.ix.op_pool != 0);
@@ -835,21 +842,27 @@ TEST(k24_a_declared_but_unserved_fused_key_side_still_declares) {
     hyv4flash::step(&c, &k->b);
     CHECK(c.step_fail.empty());
     CHECK_LINT(b, &c);
+    CHECK_EQ(issue_of(b, c, "qsa_norm_work_pool_tail"), nullptr);
     CHECK_EQ(issue_of(b, c, "qsa_work_pool_tail"), nullptr);
     CHECK(issue_of(b, c, "qsa_work") != nullptr);
     CHECK(issue_of(b, c, "idx_pool_gated") != nullptr);
     CHECK(issue_of(b, c, "qsa_tail_store") != nullptr);
     /* and every unserved declaration of it is marked dropped (rad_op_dropped), so rad-convert's
      * dead-op count and the engine's holes leave it out: the three ops run in its place */
-    int declared = 0;
-    for (const RecOp& o : b.ops)
-        if (o.op == "qsa_work_pool_tail") {
-            ++declared;
+    int declared_f26 = 0, declared_k24 = 0;
+    for (const RecOp& o : b.ops) {
+        if (o.op == "qsa_norm_work_pool_tail") {
+            ++declared_f26;
             CHECK(o.dropped);
+        } else if (o.op == "qsa_work_pool_tail") {
+            ++declared_k24;
+            CHECK(o.dropped);
+        } else {
+            CHECK(!o.dropped);
         }
-    CHECK(declared > 0);
-    for (const RecOp& o : b.ops)
-        if (o.op != "qsa_work_pool_tail") CHECK(!o.dropped);
+    }
+    CHECK(declared_f26 > 0);
+    CHECK(declared_k24 > 0);
 }
 
 TEST(compact_dense_prefill_keeps_full_keys_and_restores_gather_indices) {
@@ -964,12 +977,14 @@ TEST(a_tail_without_every_decode_row_in_place_runs_the_full_pass) {
         hyv4flash::step(&c, &k->b);
         CHECK_LINT(d.b, &c);
         CHECK(c.step_fail.empty());
-        int64_t q_rows = 0, unpacked = 0;
+        int64_t q_rows = 0, qrope_rows = 0, unpacked = 0;
         for (const auto& issue : c.issues) {
-            if (issue.op == last.attn.op_q_rope) q_rows += issue.n;
+            if (issue.op == last.attn.q_rope.op) q_rows += issue.n;
+            if (issue.op == last.attn.op_q_rope) qrope_rows += issue.n;
             if (issue.op == m.unpack_hidden) ++unpacked;
         }
         CHECK_EQ(q_rows, whole ? 3 : 8);
+        CHECK_EQ(qrope_rows, 0); /* L8: sparse last layer selects and folds q_rope */
         CHECK_EQ(unpacked, whole ? 1 : 0);
     }
 }
@@ -996,8 +1011,9 @@ TEST(a_decode_only_step_folds_the_query_rotary_into_the_sinks) {
     };
     auto sink_op = [&](rad_op op, bool& through_sel) {
         for (const auto& l : m.layers)
-            if (l.attn.op_sel == op || l.attn.op_paged == op) {
-                through_sel = l.attn.op_sel == op;
+            if (l.attn.op_sel == op || l.attn.op_sel_pf == op ||
+                l.attn.op_paged == op || l.attn.op_paged_pf == op) {
+                through_sel = l.attn.op_sel == op || l.attn.op_sel_pf == op;
                 return true;
             }
         return false;
@@ -1007,9 +1023,11 @@ TEST(a_decode_only_step_folds_the_query_rotary_into_the_sinks) {
         int64_t rows = 0, pos_rows = 0;
     };
     /* fold: "1", "0", or nullptr for the shipped default. */
-    auto run = [&](const char* fold, const std::vector<int>& dq, const std::vector<int>& pq) {
+    auto run = [&](const char* fold, const std::vector<int>& dq, const std::vector<int>& pq,
+                   int32_t pf_ctx = 0, bool set_pos_h = false) {
         if (fold) setenv("RADIANCE_HY4_FOLD_QROPE", fold, 1);
-        auto k = kit(d.b, dq, pq);
+        auto k = kit(d.b, dq, pq, pf_ctx);
+        if (set_pos_h) k->b.positions_h = k->pos.data();
         RadCtx c{ .b = &d.b, .batch = &k->b };
         hyv4flash::step(&c, &k->b);
         unsetenv("RADIANCE_HY4_FOLD_QROPE");
@@ -1034,8 +1052,9 @@ TEST(a_decode_only_step_folds_the_query_rotary_into_the_sinks) {
             } else {
                 ++g.positioned;
                 g.pos_rows += rp.rows;
-                /* the step's own rotary positions, one a row it folds */
-                CHECK(rp.raw == (const void*)k->b.positions);
+                /* the step's own rotary positions, sliced per sink instance */
+                CHECK(rp.raw == (const void*)k->b.positions ||
+                      rp.raw == (const void*)(k->b.positions + k->b.n_tok_decode));
                 CHECK_EQ(rp.rows, issue.n);
             }
         }
@@ -1058,13 +1077,27 @@ TEST(a_decode_only_step_folds_the_query_rotary_into_the_sinks) {
     CHECK_EQ(off.positioned, 0);
     CHECK_EQ(off.bare, 3);
 
-    /* One decode row and four prompt rows: the launch carries all five of them, a layer. */
-    const Got mixed = run(nullptr, { 1 }, { 4 });
-    CHECK_EQ(mixed.launches, 3);
-    CHECK_EQ(mixed.rows, 15);
-    CHECK_EQ(mixed.sinks, 3);
-    CHECK_EQ(mixed.positioned, 0);
-    CHECK_EQ(mixed.bare, 3);
+    /* One decode row and four fresh prompt rows (positions_h set -> nonabs=true): sparse layers
+     * select and fold both op_sel and op_sel_pf (L8); sliding keeps op_q_rope and dense(). */
+    const Got mixed_nonabs = run(nullptr, { 1 }, { 4 }, 0, true);
+    CHECK_EQ(mixed_nonabs.launches, 1);
+    CHECK_EQ(mixed_nonabs.rows, 5);
+    CHECK_EQ(mixed_nonabs.sinks, 5);
+    CHECK_EQ(mixed_nonabs.through_sel, 4);
+    CHECK_EQ(mixed_nonabs.through_paged, 1);
+    CHECK_EQ(mixed_nonabs.positioned, 4);
+    CHECK_EQ(mixed_nonabs.bare, 1);
+    CHECK_EQ(mixed_nonabs.pos_rows, 10);
+
+    /* Absorbed mixed (positions_h == nullptr or prefill_ctx=8): all 3 layers fold [0, 1) and [1, 5). */
+    const Got abs_mixed = run(nullptr, { 1 }, { 4 }, 8, true);
+    CHECK_EQ(abs_mixed.launches, 0);
+    CHECK_EQ(abs_mixed.sinks, 6);
+    CHECK_EQ(abs_mixed.through_sel, 4);
+    CHECK_EQ(abs_mixed.through_paged, 2);
+    CHECK_EQ(abs_mixed.positioned, 6);
+    CHECK_EQ(abs_mixed.bare, 0);
+    CHECK_EQ(abs_mixed.pos_rows, 15);
 }
 
 /* #74 review, point 1: the tail's capacity counts the three rotary planes exactly when the
@@ -1428,45 +1461,66 @@ TEST(the_quantised_indexers_swap_the_key_cache_and_the_score_for_the_dsa_forms) 
         CHECK_EQ(small.rc, RAD_E_UNSUPPORTED);              /* mini's indexer head is 16 */
         unsetenv("RADIANCE_HY4_INDEXER");
     }
-    for (int m = 0; m < 3; ++m) {   /* exact, fp8, int8 */
-        const bool q = m > 0, i8 = m == 2;
-        if (q) setenv("RADIANCE_HY4_INDEXER", i8 ? "int8" : "fp8", 1);
-        MetaKV mk = mini_meta();
-        wide_ix(mk);
-        RadBuilder b;
-        bf16_encs(&b);
-        RadBuildCtx ctx = build_ctx();
-        int rc = 0;
-        const std::string err = stderr_of([&] { rc = hyv4flash::declare(&b, mk.meta(), &ctx); });
-        unsetenv("RADIANCE_HY4_INDEXER");
-        if (rc != RAD_OK) fputs(err.c_str(), stderr);
-        REQUIRE_EQ(rc, RAD_OK);
-        CHECK_EQ(count_op(b, "idx_pool_gated_fp8"), m == 1 ? 2 : 0);
-        CHECK_EQ(count_op(b, "idx_pool_gated_i8"), i8 ? 2 : 0);
-        CHECK_EQ(count_op(b, "idx_pool_gated"), 0);
-        CHECK_EQ(count_op(b, "qsa_work_pool_tail"), q ? 0 : 2);   /* K-24: exact only */
-        CHECK_EQ(count_op(b, "dsa_query"), m == 1 ? 2 : 0);
-        CHECK_EQ(count_op(b, "dsa_query_i8"), i8 ? 2 : 0);
-        CHECK_EQ(count_op(b, "dsa_score"), q ? 2 : 0);
-        CHECK_EQ(count_op(b, "idx_score"), q ? 0 : 2);
-        const RecKV* ixk = kv_named(b, "kv_index_keys");
-        REQUIRE(ixk != nullptr);
-        CHECK_EQ(ixk->d.dtype, q ? RAD_U8 : RAD_BF16);
-        CHECK_EQ(ixk->d.head_dim, q ? 17 : 16);
-        CHECK_EQ(block_of(b, "kv_index_keys"), 4);
-        if (q) {
-            const RecOp* sc = find_op(b, "dsa_score");
-            CHECK_EQ(pint(sc, "heads"), 2);
-            CHECK_EQ(pint(sc, "n"), 128);
+    for (int unfused = 0; unfused < 2; ++unfused) {
+        for (int m = 0; m < 3; ++m) {   /* exact, fp8, int8 */
+            const bool q = m > 0, i8 = m == 2;
+            if (q) setenv("RADIANCE_HY4_INDEXER", i8 ? "int8" : "fp8", 1);
+            MetaKV mk = mini_meta();
+            wide_ix(mk);
+            RadBuilder b;
+            bf16_encs(&b);
+            if (unfused) {
+                b.undeclared.insert("qsa_norm_work_pool_tail");
+                b.undeclared.insert("qsa_norm_work_pool_tail_fp8");
+                b.undeclared.insert("qsa_norm_work_pool_tail_i8");
+            }
+            RadBuildCtx ctx = build_ctx();
+            int rc = 0;
+            const std::string err = stderr_of([&] { rc = hyv4flash::declare(&b, mk.meta(), &ctx); });
+            unsetenv("RADIANCE_HY4_INDEXER");
+            if (rc != RAD_OK) fputs(err.c_str(), stderr);
+            REQUIRE_EQ(rc, RAD_OK);
+            if (!unfused) {
+                CHECK_EQ(count_op(b, "qsa_norm_work_pool_tail"), m == 0 ? 2 : 0);
+                CHECK_EQ(count_op(b, "qsa_norm_work_pool_tail_fp8"), m == 1 ? 2 : 0);
+                CHECK_EQ(count_op(b, "qsa_norm_work_pool_tail_i8"), i8 ? 2 : 0);
+                CHECK_EQ(count_op(b, "idx_pool_gated_fp8"), 0);
+                CHECK_EQ(count_op(b, "idx_pool_gated_i8"), 0);
+                CHECK_EQ(count_op(b, "idx_pool_gated"), 0);
+                CHECK_EQ(count_op(b, "qsa_work_pool_tail"), 0);
+                CHECK_EQ(count_op(b, "qsa_tail_store"), 0);
+            } else {
+                CHECK_EQ(count_op(b, "qsa_norm_work_pool_tail"), 0);
+                CHECK_EQ(count_op(b, "qsa_norm_work_pool_tail_fp8"), 0);
+                CHECK_EQ(count_op(b, "qsa_norm_work_pool_tail_i8"), 0);
+                CHECK_EQ(count_op(b, "idx_pool_gated_fp8"), m == 1 ? 2 : 0);
+                CHECK_EQ(count_op(b, "idx_pool_gated_i8"), i8 ? 2 : 0);
+                CHECK_EQ(count_op(b, "idx_pool_gated"), 0);
+                CHECK_EQ(count_op(b, "qsa_work_pool_tail"), q ? 0 : 2);   /* K-24: exact only */
+            }
+            CHECK_EQ(count_op(b, "dsa_query"), m == 1 ? 2 : 0);
+            CHECK_EQ(count_op(b, "dsa_query_i8"), i8 ? 2 : 0);
+            CHECK_EQ(count_op(b, "dsa_score"), q ? 2 : 0);
+            CHECK_EQ(count_op(b, "idx_score"), q ? 0 : 2);
+            const RecKV* ixk = kv_named(b, "kv_index_keys");
+            REQUIRE(ixk != nullptr);
+            CHECK_EQ(ixk->d.dtype, q ? RAD_U8 : RAD_BF16);
+            CHECK_EQ(ixk->d.head_dim, q ? 17 : 16);
+            CHECK_EQ(block_of(b, "kv_index_keys"), 4);
+            if (q) {
+                const RecOp* sc = find_op(b, "dsa_score");
+                CHECK_EQ(pint(sc, "heads"), 2);
+                CHECK_EQ(pint(sc, "n"), 128);
+            }
+            auto k = kit(b, { 1, 1 }, {}, 0);
+            k->b.positions_h = k->pos.data();
+            RadCtx c{ .b = &b, .batch = &k->b };
+            hyv4flash::step(&c, &k->b);
+            CHECK_LINT(b, &c);
+            CHECK(c.step_fail.empty());
+            CHECK_EQ(count_issued(b, c, q ? "dsa_score" : "idx_score"), 2);
+            CHECK_EQ(count_issued(b, c, "mla_attn_sel_sink"), 2);
         }
-        auto k = kit(b, { 1, 1 }, {}, 0);
-        k->b.positions_h = k->pos.data();
-        RadCtx c{ .b = &b, .batch = &k->b };
-        hyv4flash::step(&c, &k->b);
-        CHECK_LINT(b, &c);
-        CHECK(c.step_fail.empty());
-        CHECK_EQ(count_issued(b, c, q ? "dsa_score" : "idx_score"), 2);
-        CHECK_EQ(count_issued(b, c, "mla_attn_sel_sink"), 2);
     }
     setenv("RADIANCE_HY4_INDEXER", "bf16", 1);
     Declared bad;
@@ -1521,7 +1575,8 @@ TEST(the_tower_and_the_three_component_positions) {
             CHECK_EQ(pstr(&o, "mode"), std::string("imrope_gptj"));
             CHECK_EQ(pstr(&o, "sections"), std::string("2 1 1"));
         }
-    CHECK_EQ(pstr(find_op(b, "qsa_work_pool_tail"), "mode"), std::string("imrope_gptj"));
+    CHECK_EQ(pstr(find_op(b, "qsa_norm_work_pool_tail"), "mode"), std::string("imrope_gptj"));
+    CHECK_EQ(pstr(find_op(b, "qsa_norm_work_pool_tail"), "sections"), std::string("2 1 1"));
     const RecBuf* bp = find_b(b, "ix.bpos");
     REQUIRE(bp != nullptr);
     CHECK_EQ(bp->d.rank, 2u);
@@ -3429,7 +3484,7 @@ TEST(the_attention_pieces_bound_each_piece_at_its_own_rows) {
                     continue;
                 }
                 ++pieces;
-                const RadOperand& out = is.opd.back();
+                const RadOperand& out = is.opd[o->op == "mla_attn_paged_sink" ? 7 : 6];
                 const int64_t r0 = out.offset / pitch_of(piped, out.handle);
                 CHECK(r0 == 0 || r0 == 64);
                 const RadOperand& q = is.opd[0];
@@ -3654,7 +3709,9 @@ struct Query {
         k->b.positions_h = k->pos.data();
     }
 };
-const char* kTrunkOnly[] = { "qsa_work", "qsa_work_pool_tail", "qsa_tail_store", "idx_pool_gated",
+const char* kTrunkOnly[] = { "qsa_work", "qsa_work_pool_tail", "qsa_norm_work_pool_tail",
+                             "qsa_norm_work_pool_tail_fp8", "qsa_norm_work_pool_tail_i8",
+                             "qsa_tail_store", "idx_pool_gated",
                              "idx_score", "qsa_select", "engram_ids", "ihc_pre", "ihc_post",
                              "idx_pool_gated_fp8", "dsa_score", "attn_kv_sink",
                              "mla_attn_paged_sink" };
@@ -6325,5 +6382,694 @@ TEST(exl3i_lm_head_and_r16_and_dfly_refusal) {
                 CHECK_EQ(rc, RAD_E_UNSUPPORTED);
             }
         }
+    }
+}
+
+/* ================================================================== Item 7: L8 & F26 */
+
+TEST(l8_mixed_steps_fold_qrope_into_absorbed_prefill_sinks) {
+    Declared d;
+    REQUIRE_EQ(d.rc, RAD_OK);
+    const auto& m = *hyv4flash::models[0];
+
+    /* 1. All 4 sink ops (stable=1 and stable=0) carry rope_* params. */
+    for (size_t li = 0; li < m.layers.size(); ++li) {
+        const auto& a = m.layers[li].attn;
+        for (rad_op op : { a.op_paged, a.op_paged_pf, a.op_sel, a.op_sel_pf }) {
+            if (!op) continue;
+            const RecOp* r = d.b.op_of(op);
+            REQUIRE(r != nullptr);
+            CHECK(param(r, "rope_theta") != nullptr);
+            CHECK(param(r, "rope_scale") != nullptr);
+            CHECK_EQ(pstr(r, "rope_mode"), std::string("gptj"));
+        }
+    }
+
+    auto count_qrope = [&](const RadCtx& c) {
+        int n = 0;
+        for (const auto& l : m.layers)
+            for (const auto& is : c.issues) n += (is.op == l.attn.op_q_rope);
+        return n;
+    };
+
+    /* 2. Absorbed mixed (dq={1}, pq={4}, prefill_ctx=8): 0 op_q_rope, [0,1) & [1,5) folded. */
+    {
+        auto k = kit(d.b, { 1 }, { 4 }, 8);
+        k->b.positions_h = k->pos.data();
+        RadCtx c{ .b = &d.b, .batch = &k->b };
+        hyv4flash::step(&c, &k->b);
+        CHECK_LINT(d.b, &c);
+        CHECK(c.step_fail.empty());
+        CHECK_EQ(count_qrope(c), 0);
+        for (const auto& l : m.layers) {
+            const rad_op d_op = l.sliding ? l.attn.op_paged : l.attn.op_sel;
+            const rad_op pf_op = l.sliding ? l.attn.op_paged_pf : l.attn.op_sel_pf;
+            int got_d = 0, got_pf = 0;
+            for (const auto& is : c.issues) {
+                if (is.op == d_op) {
+                    ++got_d;
+                    CHECK_EQ(is.opd.back().kind, (uint8_t)RAD_OPK_RAW);
+                    CHECK(is.opd.back().raw == (const void*)k->b.positions);
+                    CHECK_EQ(is.opd.back().rows, (int64_t)1);
+                } else if (is.op == pf_op) {
+                    ++got_pf;
+                    CHECK_EQ(is.opd.back().kind, (uint8_t)RAD_OPK_RAW);
+                    CHECK(is.opd.back().raw == (const void*)(k->b.positions + 1));
+                    CHECK_EQ(is.opd.back().rows, (int64_t)4);
+                }
+            }
+            CHECK_EQ(got_d, 1);
+            CHECK_EQ(got_pf, 1);
+        }
+    }
+
+    /* 3. Pure fresh prefill (dq={}, pq={4}, prefill_ctx=0, nonabs=true, !select): 3 op_q_rope, 0 folded. */
+    {
+        auto k = kit(d.b, {}, { 4 }, 0);
+        k->b.positions_h = k->pos.data();
+        RadCtx c{ .b = &d.b, .batch = &k->b };
+        hyv4flash::step(&c, &k->b);
+        CHECK_LINT(d.b, &c);
+        CHECK(c.step_fail.empty());
+        CHECK_EQ(count_qrope(c), 3);
+        CHECK_EQ(count_issued(d.b, c, "attn_kv_sink"), 3);
+    }
+
+    /* 4. Pure absorbed prefill: ctx=8 (<= dense_limit -> all 3 paged_pf) and ctx=12 (> 16 -> 2 sel_pf + 1 paged_pf). */
+    for (int32_t pctx : { 8, 12 }) {
+        auto k = kit(d.b, {}, { 8 }, pctx);
+        k->b.positions_h = k->pos.data();
+        RadCtx c{ .b = &d.b, .batch = &k->b };
+        hyv4flash::step(&c, &k->b);
+        CHECK_LINT(d.b, &c);
+        CHECK(c.step_fail.empty());
+        CHECK_EQ(count_qrope(c), 0);
+        for (const auto& l : m.layers) {
+            const bool sel = !l.sliding && pctx + 8 > 16;
+            const rad_op pf_op = sel ? l.attn.op_sel_pf : l.attn.op_paged_pf;
+            int got_pf = 0;
+            for (const auto& is : c.issues)
+                if (is.op == pf_op) {
+                    ++got_pf;
+                    CHECK_EQ(is.opd.back().kind, (uint8_t)RAD_OPK_RAW);
+                    CHECK(is.opd.back().raw == (const void*)k->b.positions);
+                    CHECK_EQ(is.opd.back().rows, (int64_t)8);
+                }
+            CHECK_EQ(got_pf, 1);
+        }
+    }
+
+    /* 5. Streamed sparse ring_bound (slots < blocks, stage_on=false, ctx<=dense_limit, nonabs=true):
+     *    front() updates p.select=true after kv_stage_wait so sparse layers fold q_rope and
+     *    core() agrees on selecting (kv_resolve + op_sel + op_sel_pf); sliding keeps op_q_rope. */
+    {
+        const int64_t blocks = 64, slots = 16, bbytes = 320;
+        std::vector<uint8_t> host((size_t)(blocks * bbytes * 3));
+        std::vector<int32_t> res((size_t)(blocks * 3)), slot_block((size_t)(slots * 3)),
+            slot_state((size_t)(slots * 6)), ctl(16);
+        RadKVStream st{};
+        st.host = host.data();
+        st.res = res.data();
+        st.slot_block = slot_block.data();
+        st.slot_state = slot_state.data();
+        st.ctl = ctl.data();
+        st.block_bytes = bbytes;
+        st.host_layer_stride = bbytes * blocks;
+        st.slots = slots;
+        st.host_bytes = (int64_t)host.size();
+
+        auto k = kit(d.b, { 1 }, { 4 }, 0);
+        k->pos[0] = 5; k->used[0] = 6; k->ctxl[0] = 5; /* decode ctx <= 16 */
+        k->b.positions_h = k->pos.data();
+        k->b.max_ctx_len = 6; /* below dense_limit=16 -> only ring_bound selects */
+        k->kv[(size_t)m.kv_sparse - 1].stream = &st;
+        RadCtx c{ .b = &d.b, .batch = &k->b };
+        c.stage_on = false;
+        hyv4flash::step(&c, &k->b);
+        CHECK_LINT(d.b, &c);
+        CHECK(c.step_fail.empty());
+        CHECK(c.stages.empty());
+        for (const auto& l : m.layers) {
+            int qr = 0, res_cnt = 0, sel = 0, sel_pf = 0, dense = 0;
+            for (const auto& is : c.issues) {
+                qr += (is.op == l.attn.op_q_rope);
+                res_cnt += (is.op == l.attn.op_resolve);
+                sel += (is.op == l.attn.op_sel && is.opd.back().raw == (const void*)k->b.positions);
+                sel_pf += (is.op == l.attn.op_sel_pf &&
+                           is.opd.back().raw == (const void*)(k->b.positions + 1));
+                dense += (is.op == l.attn.op_dense);
+            }
+            if (l.sliding) {
+                CHECK_EQ(qr, 1);
+                CHECK_EQ(dense, 1);
+            } else {
+                CHECK_EQ(qr, 0);
+                CHECK_EQ(res_cnt, 1);
+                CHECK_EQ(sel, 1);
+                CHECK_EQ(sel_pf, 1);
+                CHECK_EQ(dense, 0);
+            }
+        }
+    }
+
+    /* 6. Compact tail T > DT ({1, 1}, {6}, prefill_ctx=8) and RADIANCE_HY4_FOLD_QROPE=0 override. */
+    {
+        const auto& last = m.layers.back();
+        for (int off : { 0, 1 }) {
+            if (off) setenv("RADIANCE_HY4_FOLD_QROPE", "0", 1);
+            auto k = kit(d.b, { 1, 1 }, { 6 }, 8);
+            k->b.positions_h = k->pos.data();
+            /* [m=3, DT=2, cu={0,1,2,3}, pf_cu={0,1}, ids={0,1,7}, pos={40,47,13}] */
+            std::vector<int32_t> tail = { 3, 2, 0, 1, 2, 3, 0, 1, 0, 1, 7, 40, 47, 13 };
+            k->b.prefill_tail_h = tail.data();
+            RadCtx c{ .b = &d.b, .batch = &k->b };
+            hyv4flash::step(&c, &k->b);
+            unsetenv("RADIANCE_HY4_FOLD_QROPE");
+            CHECK_LINT(d.b, &c);
+            CHECK(c.step_fail.empty());
+            int qr = 0, sel = 0, sel_pf = 0;
+            for (const auto& is : c.issues) {
+                if (is.op == last.attn.op_q_rope) ++qr;
+                if (is.op == last.attn.op_sel) {
+                    ++sel;
+                    CHECK_EQ(is.opd.back().kind, (uint8_t)(off ? RAD_OPK_NONE : RAD_OPK_RAW));
+                    if (!off) CHECK_EQ(is.opd.back().rows, (int64_t)2);
+                }
+                if (is.op == last.attn.op_sel_pf) {
+                    ++sel_pf;
+                    CHECK_EQ(is.opd.back().kind, (uint8_t)(off ? RAD_OPK_NONE : RAD_OPK_RAW));
+                    if (!off) CHECK_EQ(is.opd.back().rows, (int64_t)1);
+                }
+            }
+            CHECK_EQ(qr, off ? 1 : 0);
+            CHECK_EQ(sel, 1);
+            CHECK_EQ(sel_pf, 1);
+        }
+    }
+}
+
+TEST(l8_mrope_mixed_t_gt_dt_and_dfly2_qrope_fold) {
+    /* 1. Trunk M-RoPE mixed T > DT + core_piece under RADIANCE_HY4_PIPE_ATTN=1. */
+    auto mrope_vis_meta = []() {
+        MetaKV k = mini_meta(true, 128, 128);
+        k.set("vision_config.num_hidden_layers", "1").set("vision_config.hidden_size", "32")
+            .set("vision_config.intermediate_size", "64").set("vision_config.patch_size", "4")
+            .set("vision_config.num_channels", "3").set("vision_config.spatial_merge_size", "2")
+            .set("vision_config.num_attention_heads", "2")
+            .set("vision_config.max_image_size", "16").set("vision_config.max_vit_seq_len", "16")
+            .set("vision_config.rms_norm_eps", "1e-05")
+            .set("rope_parameters.sliding_attention.mrope_section", "2 1 1")
+            .set("rope_parameters.deepseek_sparse_attention.mrope_section", "2 1 1");
+        return k;
+    };
+    {
+        MetaKV mk = mrope_vis_meta();
+        RadBuilder b;
+        bf16_encs(&b);
+        RadBuildCtx ctx = build_ctx();
+        ctx.max_enc_patches = 64;
+        G3Env g3env;
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& m = *hyv4flash::models[0];
+        for (const auto& l : m.layers)
+            for (rad_op op : { l.attn.op_paged, l.attn.op_paged_pf, l.attn.op_sel, l.attn.op_sel_pf }) {
+                if (!op) continue;
+                const RecOp* r = b.op_of(op);
+                REQUIRE(r != nullptr);
+                CHECK_EQ(pstr(r, "rope_mode"), std::string("imrope_gptj"));
+                CHECK_EQ(pstr(r, "rope_sections"), std::string("2 1 1"));
+            }
+
+        /* 1a. M-RoPE mixed T > DT (DT > 0 && T > DT): skips folding so RAD_OPK_RAW never slices
+         *     past rope_pos; op_q_rope rotates all T rows at r0 = 0 and sinks get RAD_OPK_NONE. */
+        {
+            auto k = kit(b, { 1 }, { 4 }, 8);
+            const int64_t T = k->b.n_tok;
+            std::vector<int32_t> rpos((size_t)(3 * T), 17);
+            k->b.positions_h = k->pos.data();
+            k->b.rope_pos = rpos.data();
+            RadCtx c{ .b = &b, .batch = &k->b };
+            hyv4flash::step(&c, &k->b);
+            CHECK_LINT(b, &c);
+            CHECK(c.step_fail.empty());
+            for (const auto& l : m.layers) {
+                const rad_op d_op = l.sliding ? l.attn.op_paged : l.attn.op_sel;
+                const rad_op pf_op = l.sliding ? l.attn.op_paged_pf : l.attn.op_sel_pf;
+                int qr = 0, got_d = 0, got_pf = 0;
+                for (const auto& is : c.issues) {
+                    if (is.op == l.attn.op_q_rope) {
+                        ++qr;
+                        CHECK_EQ(is.n, T);
+                        const RadOperand& rp = is.opd.back();
+                        CHECK_EQ(rp.kind, (uint8_t)RAD_OPK_RAW);
+                        CHECK_EQ(rp.rows, (int64_t)3);
+                        CHECK_EQ(rp.cols, T);
+                        CHECK(rp.raw == (const void*)rpos.data());
+                    } else if (is.op == d_op) {
+                        ++got_d;
+                        CHECK_EQ(is.opd.back().kind, (uint8_t)RAD_OPK_NONE);
+                    } else if (is.op == pf_op) {
+                        ++got_pf;
+                        CHECK_EQ(is.opd.back().kind, (uint8_t)RAD_OPK_NONE);
+                    }
+                }
+                CHECK_EQ(qr, 1);
+                CHECK_EQ(got_d, 1);
+                CHECK_EQ(got_pf, 1);
+            }
+        }
+
+        /* 1b. M-RoPE decode-only (T == DT, r0 = 0): folds q_rope with exact [3, T] bounds. */
+        {
+            auto k = kit(b, { 1, 1 }, {}, 0);
+            const int64_t T = k->b.n_tok;
+            std::vector<int32_t> rpos((size_t)(3 * T), 19);
+            k->b.positions_h = k->pos.data();
+            k->b.rope_pos = rpos.data();
+            RadCtx c{ .b = &b, .batch = &k->b };
+            hyv4flash::step(&c, &k->b);
+            CHECK_LINT(b, &c);
+            CHECK(c.step_fail.empty());
+            for (const auto& l : m.layers) {
+                const rad_op d_op = l.sliding ? l.attn.op_paged : l.attn.op_sel;
+                int qr = 0, got_d = 0;
+                for (const auto& is : c.issues) {
+                    qr += (is.op == l.attn.op_q_rope);
+                    if (is.op == d_op) {
+                        ++got_d;
+                        const RadOperand& rp = is.opd.back();
+                        CHECK_EQ(rp.kind, (uint8_t)RAD_OPK_RAW);
+                        CHECK_EQ(rp.rows, (int64_t)3);
+                        CHECK_EQ(rp.cols, T);
+                        CHECK(rp.raw == (const void*)rpos.data());
+                    }
+                }
+                CHECK_EQ(qr, 0);
+                CHECK_EQ(got_d, 1);
+            }
+        }
+
+        /* 1c. M-RoPE unsplit pure absorbed prefill (DT == 0, r0 = 0): folds q_rope with [3, T]. */
+        for (int32_t pctx : { 8, 12 }) {
+            auto k = kit(b, {}, { 8 }, pctx);
+            const int64_t T = k->b.n_tok;
+            std::vector<int32_t> rpos((size_t)(3 * T), 21);
+            k->b.positions_h = k->pos.data();
+            k->b.rope_pos = rpos.data();
+            RadCtx c{ .b = &b, .batch = &k->b };
+            hyv4flash::step(&c, &k->b);
+            CHECK_LINT(b, &c);
+            CHECK(c.step_fail.empty());
+            for (const auto& l : m.layers) {
+                const bool sel = !l.sliding && pctx + 8 > 16;
+                const rad_op pf_op = sel ? l.attn.op_sel_pf : l.attn.op_paged_pf;
+                int qr = 0, got_pf = 0;
+                for (const auto& is : c.issues) {
+                    qr += (is.op == l.attn.op_q_rope);
+                    if (is.op == pf_op) {
+                        ++got_pf;
+                        const RadOperand& rp = is.opd.back();
+                        CHECK_EQ(rp.kind, (uint8_t)RAD_OPK_RAW);
+                        CHECK_EQ(rp.rows, (int64_t)3);
+                        CHECK_EQ(rp.cols, T);
+                        CHECK(rp.raw == (const void*)rpos.data());
+                    }
+                }
+                CHECK_EQ(qr, 0);
+                CHECK_EQ(got_pf, 1);
+            }
+        }
+    }
+
+    /* 2. core_piece under M-RoPE vs 1D text (RADIANCE_HY4_PIPE=1, RADIANCE_HY4_PIPE_ATTN=1). */
+    {
+        const bool g3 = g3_fusions;
+        g3_fusions = true;
+        setenv("RADIANCE_HY4_PIPE_MIN", "64", 1);
+        setenv("RADIANCE_HY4_PIPE_ROWS", "64", 1);
+        setenv("RADIANCE_HY4_PIPE", "1", 1);
+        setenv("RADIANCE_HY4_PIPE_ATTN", "1", 1);
+        {
+            MetaKV mk = mrope_vis_meta();
+            mk.set("moe_intermediate_size", "256");
+            RadBuilder b;
+            pipe_i8_encs(&b);
+            RadBuildCtx ctx = build_ctx(0, 2);
+            ctx.max_enc_patches = 64;
+            const int rc = hyv4flash::declare(&b, mk.meta(), &ctx);
+            REQUIRE_EQ(rc, RAD_OK);
+
+            auto k = kit(b, {}, { 128 }, 96);
+            std::vector<int32_t> rpos((size_t)(3 * 128), 23);
+            k->b.positions_h = k->pos.data();
+            k->b.rope_pos = rpos.data();
+            auto ps = run_passes(b, hyv4flash::step, { k.get() }, 0, 2);
+            CHECK_PASSES(b, ps);
+            const RadCtx& c = *ps[0];
+            int qropes = 0, pieces = 0;
+            for (const auto& l : hyv4flash::models[0]->layers) {
+                const rad_op pf_op = l.sliding ? l.attn.op_paged_pf : l.attn.op_sel_pf;
+                for (const auto& is : c.issues) {
+                    if (is.op == l.attn.op_q_rope) {
+                        ++qropes;
+                        CHECK_EQ(is.n, (int64_t)128);
+                        const RadOperand& rp = is.opd.back();
+                        CHECK_EQ(rp.kind, (uint8_t)RAD_OPK_RAW);
+                        CHECK_EQ(rp.rows, (int64_t)3);
+                        CHECK_EQ(rp.cols, (int64_t)128);
+                        CHECK(rp.raw == (const void*)rpos.data());
+                    }
+                    if (is.op != pf_op) continue;
+                    CHECK_EQ(is.opd.back().kind, (uint8_t)RAD_OPK_NONE);
+                    ++pieces;
+                }
+            }
+            CHECK_EQ(qropes, 3);
+            CHECK_EQ(pieces, 6);
+        }
+        /* 1D text core_piece still folds q_rope with positions + r0. */
+        {
+            MetaKV mk = mini_meta(true, 128, 256);
+            RadBuilder b;
+            pipe_i8_encs(&b);
+            RadBuildCtx ctx = build_ctx(0, 2);
+            REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+            auto k = kit(b, {}, { 128 }, 96);
+            k->b.positions_h = k->pos.data();
+            auto ps = run_passes(b, hyv4flash::step, { k.get() }, 0, 2);
+            CHECK_PASSES(b, ps);
+            const RadCtx& c = *ps[0];
+            int qropes = 0, pieces = 0;
+            for (const auto& l : hyv4flash::models[0]->layers) {
+                const rad_op pf_op = l.sliding ? l.attn.op_paged_pf : l.attn.op_sel_pf;
+                for (const auto& is : c.issues) {
+                    qropes += (is.op == l.attn.op_q_rope);
+                    if (is.op != pf_op) continue;
+                    const RadOperand& out = is.opd[l.sliding ? 7 : 6];
+                    const int64_t r0 = out.offset / (l.attn.a.heads * l.attn.s.kv_lora);
+                    const RadOperand& rp = is.opd.back();
+                    CHECK_EQ(rp.kind, (uint8_t)RAD_OPK_RAW);
+                    CHECK_EQ(rp.rows, (int64_t)64);
+                    CHECK(rp.raw == (const void*)(k->b.positions + r0));
+                    ++pieces;
+                }
+            }
+            CHECK_EQ(qropes, 0);
+            CHECK_EQ(pieces, 6);
+        }
+        unsetenv("RADIANCE_HY4_PIPE");
+        unsetenv("RADIANCE_HY4_PIPE_ATTN");
+        unsetenv("RADIANCE_HY4_PIPE_MIN");
+        unsetenv("RADIANCE_HY4_PIPE_ROWS");
+        g3_fusions = g3;
+    }
+
+    /* 3. DFly2 under M-RoPE folds d.op_q_rope into d.op_attn (mla_attn_sel_sink). */
+    {
+        MetaKV mk = dfly_meta();
+        mk.set("vision_config.num_hidden_layers", "1").set("vision_config.hidden_size", "32")
+            .set("vision_config.intermediate_size", "64").set("vision_config.patch_size", "4")
+            .set("vision_config.num_channels", "3").set("vision_config.spatial_merge_size", "2")
+            .set("vision_config.num_attention_heads", "2")
+            .set("vision_config.max_image_size", "16").set("vision_config.max_vit_seq_len", "16")
+            .set("vision_config.rms_norm_eps", "1e-05")
+            .set("rope_parameters.sliding_attention.mrope_section", "2 1 1")
+            .set("rope_parameters.deepseek_sparse_attention.mrope_section", "2 1 1");
+        RadBuilder b;
+        bf16_encs(&b);
+        RadBuildCtx ctx = spec_ctx(0, 1, 5);
+        ctx.max_seqs = 8;
+        ctx.max_enc_patches = 64;
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& df = hyv4flash::models[0]->df;
+        REQUIRE(df.served);
+        const auto& L = df.lay[0];
+        const RecOp* attn_op = b.op_of(L.op_attn);
+        REQUIRE(attn_op != nullptr);
+        CHECK_EQ(pstr(attn_op, "rope_mode"), std::string("imrope_gptj"));
+        CHECK_EQ(pstr(attn_op, "rope_sections"), std::string("2 1 1"));
+
+        for (int off : { 0, 1 }) {
+            std::unique_ptr<DflyOff> env;
+            if (off) env = std::make_unique<DflyOff>(
+                std::initializer_list<std::pair<const char*, const char*>>{
+                    { "RADIANCE_HY4_FOLD_QROPE", "0" } });
+            auto trunk = kit(b, std::vector<int>(2, 6), {});
+            trunk->b.positions_h = trunk->pos.data();
+            std::vector<int32_t> tr_rp((size_t)(3 * trunk->b.n_tok), 3);
+            trunk->b.rope_pos = tr_rp.data();
+            auto ctxp = context_pass(b, *trunk);
+            std::vector<int32_t> cx_rp((size_t)(3 * ctxp->b.n_tok), 5);
+            ctxp->b.rope_pos = cx_rp.data();
+            Query qp(b, 2, 6, 5);
+            std::vector<int32_t> qp_rp((size_t)(3 * qp.k->b.n_tok), 9);
+            qp.k->b.rope_pos = qp_rp.data();
+            auto ps = run_passes(b, hyv4flash::step, { trunk.get(), ctxp.get(), qp.k.get() }, 0, 1);
+            CHECK_PASSES(b, ps);
+            int qrope_cnt = 0, attn_cnt = 0;
+            for (const auto& s : ps[2]->issues) {
+                qrope_cnt += (s.op == L.op_q_rope);
+                if (s.op == L.op_attn) {
+                    ++attn_cnt;
+                    REQUIRE_EQ(s.opd.size(), (size_t)8);
+                    if (off) {
+                        CHECK_EQ(s.opd[7].kind, (uint8_t)RAD_OPK_NONE);
+                    } else {
+                        CHECK_EQ(s.opd[7].kind, (uint8_t)RAD_OPK_RAW);
+                        CHECK_EQ(s.opd[7].rows, (int64_t)3);
+                        CHECK_EQ(s.opd[7].cols, qp.k->b.n_tok);
+                        CHECK(s.opd[7].raw == (const void*)qp_rp.data());
+                    }
+                }
+            }
+            CHECK_EQ(qrope_cnt, off ? 1 : 0);
+            CHECK_EQ(attn_cnt, 1);
+        }
+    }
+}
+
+TEST(f26_qsa_norm_work_pool_tail_all_precisions_and_tail_bounds) {
+    struct Case { const char* env; const char* op; bool mrope; };
+    const Case cases[] = {
+        { nullptr, "qsa_norm_work_pool_tail", false },
+        { nullptr, "qsa_norm_work_pool_tail", true },
+        { "fp8",   "qsa_norm_work_pool_tail_fp8", false },
+        { "int8",  "qsa_norm_work_pool_tail_i8", false },
+    };
+    for (const Case& cs : cases) {
+        if (cs.env) setenv("RADIANCE_HY4_INDEXER", cs.env, 1);
+        else unsetenv("RADIANCE_HY4_INDEXER");
+        MetaKV mk = mini_meta();
+        mk.set("index_head_dim", "128");
+        if (cs.mrope) {
+            mk.set("vision_config.num_hidden_layers", "1").set("vision_config.hidden_size", "32")
+                .set("vision_config.intermediate_size", "64").set("vision_config.patch_size", "4")
+                .set("vision_config.num_channels", "3").set("vision_config.spatial_merge_size", "2")
+                .set("vision_config.num_attention_heads", "2")
+                .set("vision_config.max_image_size", "16").set("vision_config.max_vit_seq_len", "16")
+                .set("vision_config.rms_norm_eps", "1e-05")
+                .set("rope_parameters.sliding_attention.mrope_section", "2 1 1")
+                .set("rope_parameters.deepseek_sparse_attention.mrope_section", "2 1 1");
+        }
+        RadBuilder b;
+        bf16_encs(&b);
+        RadBuildCtx ctx = build_ctx();
+        if (cs.mrope) ctx.max_enc_patches = 64;
+        G3Env g3env;
+        const int rc = hyv4flash::declare(&b, mk.meta(), &ctx);
+        unsetenv("RADIANCE_HY4_INDEXER");
+        REQUIRE_EQ(rc, RAD_OK);
+
+        CHECK_EQ(count_op(b, cs.op), 2);
+        CHECK_EQ(count_op(b, "qsa_tail_store"), 0);
+        CHECK_EQ(count_op(b, "qsa_work_pool_tail"), 0);
+        CHECK_EQ(count_op(b, "qsa_work"), 0);
+        CHECK_EQ(count_op(b, "idx_pool_gated"), 0);
+        CHECK_EQ(count_op(b, "idx_pool_gated_fp8"), 0);
+        CHECK_EQ(count_op(b, "idx_pool_gated_i8"), 0);
+
+        const RecOp* nf = find_op(b, cs.op);
+        REQUIRE(nf != nullptr);
+        CHECK_EQ(pint(nf, "n"), 128);
+        CHECK_EQ(pint(nf, "ratio"), 4);
+        CHECK_EQ(pint(nf, "block_size"), 4);
+        CHECK_EQ(pstr(nf, "dtype"), std::string("bf16"));
+        CHECK(std::fabs(pflt(nf, "key_eps") - 1e-5) < 1e-12);
+        CHECK(param(nf, "rope_sections") == nullptr);
+        CHECK(param(nf, "rope_scale") == nullptr);
+        CHECK_EQ(pstr(nf, "mode"), std::string(cs.mrope ? "imrope_gptj" : "gptj"));
+        if (cs.mrope) CHECK_EQ(pstr(nf, "sections"), std::string("2 1 1"));
+        else CHECK(param(nf, "sections") == nullptr);
+
+        /* T - S = 11 > w.ring - s.ix_pool: still 1 launch of op_norm_front, 0 qsa_tail_store, 0 key_norm. */
+        auto k = kit(b, {}, { 12 }, 0);
+        k->b.positions_h = k->pos.data();
+        std::vector<int32_t> rpos((size_t)(3 * k->b.n_tok), 7);
+        if (cs.mrope) k->b.rope_pos = rpos.data();
+        RadCtx c{ .b = &b, .batch = &k->b };
+        hyv4flash::step(&c, &k->b);
+        CHECK_LINT(b, &c);
+        CHECK(c.step_fail.empty());
+        CHECK_EQ(count_issued(b, c, cs.op), 2);
+        CHECK_EQ(count_issued(b, c, "qsa_tail_store"), 0);
+        const auto& last = hyv4flash::models[0]->layers.back();
+        int issued_key_norm = 0;
+        for (const auto& is : c.issues) {
+            if (is.op == last.ix.op_norm_front) {
+                REQUIRE_EQ(is.opd.size(), (size_t)16);
+                CHECK_EQ(is.opd[15].kind, (uint8_t)RAD_OPK_WEIGHT);
+                CHECK_EQ(is.opd[15].handle, last.ix.key_gain);
+                CHECK_EQ(is.opd[10].kind, (uint8_t)(cs.mrope ? RAD_OPK_RAW : RAD_OPK_NONE));
+            }
+            if (last.ix.op_key_norm && is.op == last.ix.op_key_norm) ++issued_key_norm;
+        }
+        CHECK_EQ(issued_key_norm, 0);
+    }
+}
+
+TEST(f26_fallback_when_taps_on_or_undeclared_or_refused) {
+    /* 1. RADIANCE_HY4_TAPS=1 keeps op_key_norm + 3-op key side + qsa_tail_store. */
+    {
+        setenv("RADIANCE_HY4_TAPS", "1", 1);
+        MetaKV mk = mini_meta();
+        mk.set("index_head_dim", "128");
+        RadBuilder b;
+        bf16_encs(&b);
+        RadBuildCtx ctx = build_ctx();
+        G3Env g3env;
+        const int rc = hyv4flash::declare(&b, mk.meta(), &ctx);
+        unsetenv("RADIANCE_HY4_TAPS");
+        REQUIRE_EQ(rc, RAD_OK);
+        const auto& last = hyv4flash::models[0]->layers.back();
+        CHECK_EQ(last.ix.op_norm_front, (rad_op)0);
+        CHECK(last.ix.op_key_norm != 0);
+        CHECK(last.ix.op_work != 0);
+        CHECK(last.ix.op_pool != 0);
+        CHECK(last.ix.op_tail != 0);
+        CHECK_EQ(count_op(b, "qsa_norm_work_pool_tail"), 0);
+        auto k = kit(b, {}, { 4 }, 0);
+        k->b.positions_h = k->pos.data();
+        RadCtx c{ .b = &b, .batch = &k->b };
+        hyv4flash::step(&c, &k->b);
+        CHECK_LINT(b, &c);
+        CHECK(c.step_fail.empty());
+    }
+
+    /* 2. b.undeclared (libref/libavx simulation): falls back to op_key_norm + K-24 or 3-op + op_tail. */
+    for (const char* env : { (const char*)nullptr, "fp8", "int8" }) {
+        if (env) setenv("RADIANCE_HY4_INDEXER", env, 1);
+        else unsetenv("RADIANCE_HY4_INDEXER");
+        MetaKV mk = mini_meta();
+        mk.set("index_head_dim", "128");
+        RadBuilder b;
+        bf16_encs(&b);
+        b.undeclared.insert("qsa_norm_work_pool_tail");
+        b.undeclared.insert("qsa_norm_work_pool_tail_fp8");
+        b.undeclared.insert("qsa_norm_work_pool_tail_i8");
+        RadBuildCtx ctx = build_ctx();
+        G3Env g3env;
+        const int rc = hyv4flash::declare(&b, mk.meta(), &ctx);
+        unsetenv("RADIANCE_HY4_INDEXER");
+        REQUIRE_EQ(rc, RAD_OK);
+        const auto& last = hyv4flash::models[0]->layers.back();
+        CHECK_EQ(last.ix.op_norm_front, (rad_op)0);
+        CHECK(last.ix.op_key_norm != 0);
+        CHECK(last.ix.op_tail != 0);
+        CHECK(env ? (last.ix.op_work != 0 && last.ix.op_pool != 0) : (last.ix.op_front != 0));
+    }
+
+    /* 3. b.refuse (narrow D=16 simulation): op_norm_front is dropped and fallback ops run cleanly. */
+    for (const char* env : { (const char*)nullptr, "fp8", "int8" }) {
+        if (env) setenv("RADIANCE_HY4_INDEXER", env, 1);
+        else unsetenv("RADIANCE_HY4_INDEXER");
+        MetaKV mk = mini_meta();
+        if (env) mk.set("index_head_dim", "128");
+        const char* target = !env ? "qsa_norm_work_pool_tail"
+                             : std::strcmp(env, "fp8") == 0 ? "qsa_norm_work_pool_tail_fp8"
+                                                            : "qsa_norm_work_pool_tail_i8";
+        RadBuilder b;
+        bf16_encs(&b);
+        b.refuse.insert(target);
+        RadBuildCtx ctx = build_ctx();
+        G3Env g3env;
+        const int rc = hyv4flash::declare(&b, mk.meta(), &ctx);
+        unsetenv("RADIANCE_HY4_INDEXER");
+        REQUIRE_EQ(rc, RAD_OK);
+        const auto& last = hyv4flash::models[0]->layers.back();
+        CHECK_EQ(last.ix.op_norm_front, (rad_op)0);
+        CHECK(last.ix.op_key_norm != 0);
+        CHECK(last.ix.op_tail != 0);
+        int dropped_nf = 0;
+        for (const RecOp& o : b.ops) {
+            if (o.op == target) {
+                ++dropped_nf;
+                CHECK(o.dropped);
+            } else {
+                CHECK(!o.dropped);
+            }
+        }
+        CHECK_EQ(dropped_nf, 2);
+        auto k = kit(b, {}, { 4 }, 0);
+        k->b.positions_h = k->pos.data();
+        RadCtx c{ .b = &b, .batch = &k->b };
+        hyv4flash::step(&c, &k->b);
+        CHECK_LINT(b, &c);
+        CHECK(c.step_fail.empty());
+        CHECK_EQ(count_issued(b, c, target), 0);
+        CHECK_EQ(count_issued(b, c, "qsa_tail_store"), 2);
+    }
+}
+
+TEST(f26_preserves_exl3_aq_sharing) {
+    MetaKV mk = exl3_meta(false);
+    set_exl3_act_all(mk, "a8g128");
+    RadBuilder b;
+    exl3_trunk_encs(&b);
+    RadBuildCtx ctx = build_ctx(0, 1);
+    ctx.max_tok = 1024;
+    G3Env g3env;
+    REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+    const auto& m = *hyv4flash::models[0];
+    const auto& l0 = m.layers[0];
+    const auto& l2 = m.layers[2];
+
+    CHECK(l0.ix.op_norm_front != 0);
+    CHECK_EQ(l0.ix.op_key_norm, (rad_op)0);
+    CHECK_EQ(l0.ix.op_tail, (rad_op)0);
+    CHECK(l2.ix.op_norm_front != 0);
+    CHECK_EQ(l2.ix.op_key_norm, (rad_op)0);
+    CHECK_EQ(l2.ix.op_tail, (rad_op)0);
+
+    CHECK_EQ(l0.attn.aq_in.planes, 4);    /* q_a, kv_a, gate, ix.key */
+    CHECK_EQ(l0.attn.aq_in.h, m.tr.xn);
+    CHECK_EQ(l0.attn.aq_qa.planes, 4);    /* q_nope, q_rope, ix.query_nope, ix.query_rope */
+
+    /* T=1 decode, T=4 prefill, T=512 prefill (T - S > max_spec): all run F26 + EXL3 AQ cleanly. */
+    for (int t : { 1, 4, 512 }) {
+        auto k = t == 1 ? kit(b, { 1 }, {}, 0) : kit(b, {}, { t }, 8);
+        k->b.positions_h = k->pos.data();
+        RadCtx c{ .b = &b, .batch = &k->b };
+        hyv4flash::step(&c, &k->b);
+        CHECK_LINT(b, &c);
+        CHECK(c.step_fail.empty());
+        CHECK_EQ(count_issued(b, c, "qsa_norm_work_pool_tail"), 2);
+        CHECK_EQ(count_issued(b, c, "qsa_tail_store"), 0);
+    }
+
+    /* Compact tail (rows.ids != nullptr): ix.key and F26 op_norm_front run full T=8 cleanly. */
+    {
+        auto k = kit(b, { 1, 1 }, { 6 }, 8);
+        k->b.positions_h = k->pos.data();
+        std::vector<int32_t> tail = { 3, 2, 0, 1, 2, 3, 0, 1, 0, 1, 7, 40, 47, 13 };
+        k->b.prefill_tail_h = tail.data();
+        RadCtx c{ .b = &b, .batch = &k->b };
+        hyv4flash::step(&c, &k->b);
+        CHECK_LINT(b, &c);
+        CHECK(c.step_fail.empty());
+        CHECK_EQ(count_issued(b, c, "qsa_norm_work_pool_tail"), 2);
+        CHECK_EQ(count_issued(b, c, "qsa_tail_store"), 0);
+        CHECK_EQ(count_issued_matching(b, c, "qsa_norm_work_pool_tail", [&](const RecOp&, const RecIssue& is) {
+            return is.op == l2.ix.op_norm_front && is.n == 8;
+        }), 1);
     }
 }

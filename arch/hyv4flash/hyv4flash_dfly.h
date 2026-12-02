@@ -602,7 +602,8 @@ struct Dfly {
             }
             p.q = true;
             p.lin.mapped = true;   /* the manifest made the name map */
-            if (s.world <= 1) { shard = RAD_SHARD_NONE; parts = {}; }
+            static constexpr std::initializer_list<int64_t> kNoParts{};
+            if (s.world <= 1) { shard = RAD_SHARD_NONE; parts = kNoParts; }
             ActFP8 a{};
             a.x = in;
             if (persist) {
