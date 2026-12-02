@@ -594,6 +594,17 @@ private:
     int  issue_scored_rows(Rank& r);
     int  collect_scored_rows();
 
+    /* Stage-2 Zero-KV `</think>` sampler logit-bias exit (ported from PR #762/#772). */
+    struct ThinkExitRow {
+        int32_t row   = -1;
+        int32_t tok   = -1;
+        float   boost = 0.0f;
+    };
+    int32_t                   think_exit_default_tok_ = -1;
+    std::vector<ThinkExitRow> think_exit_rows_;
+    void stage_think_exit_rows(const StepPlan& plan, const StepOut& so);
+    int  issue_think_exit_rows(Rank& r);
+
     /* Gate for the sampler's host work, which runs while the device executes the model.
      * Staging sampler parameters (and, with a grammar, a whole-vocabulary mask per draft
      * position) touches no stream: Sampler::run issues every upload on the rank thread. So the

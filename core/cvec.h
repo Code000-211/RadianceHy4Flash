@@ -27,10 +27,95 @@
 #pragma once
 #include "rad_internal.h"
 
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <map>
 #include <string>
 #include <vector>
 
 namespace rad {
+
+/* Stage-2 Zero-KV `</think>` sampler logit-bias exit (ported from PR #762/#772).
+ * Operates purely on sampler logits while `in_think && t_think >= min_think_tokens` using a
+ * token safety ceiling (`max_think_tokens`) and/or adaptive `reserve_output_tokens`, never
+ * mutating residual hidden states or KV cache and never overriding `-inf` grammar masks. */
+struct CastThinkExitConfig {
+    bool    enabled               = false;
+    int32_t think_close_token     = -1;     /* < 0 => auto-infer from reasoning.close / tokenizer */
+    int32_t min_think_tokens      = 2048;   /* hard floor: NEVER fires while t_think < min_think_tokens */
+    int32_t pid_gate_index        = -1;     /* optional PID gate index, -1 disables PID trigger */
+    float   pid_threshold         = 0.15f;
+    float   pid_full              = 1.0f;
+    int32_t max_think_tokens      = 0;      /* optional absolute ceiling (0 = disabled) */
+    int32_t reserve_output_tokens = 0;      /* optional adaptive reserve relative to req max_tokens */
+    int32_t ramp_tokens           = 256;    /* linear ramp width (>= 1) */
+    float   bias_start            = 2.0f;   /* starting additive logit boost */
+    float   bias_max              = 15.0f;  /* maximum additive logit boost */
+
+    void sanitize() {
+        if (min_think_tokens < 0) min_think_tokens = 0;
+        if (pid_gate_index < -1 || pid_gate_index >= 8) pid_gate_index = -1;
+        if (!std::isfinite(pid_threshold) || pid_threshold < 0.0f) pid_threshold = 0.0f;
+        if (!std::isfinite(pid_full) || pid_full <= pid_threshold) pid_full = pid_threshold + 1.0f;
+        if (max_think_tokens < 0) max_think_tokens = 0;
+        if (reserve_output_tokens < 0) reserve_output_tokens = 0;
+        if (ramp_tokens < 1) ramp_tokens = 1;
+        if (!std::isfinite(bias_start) || bias_start < 0.0f) bias_start = 0.0f;
+        if (!std::isfinite(bias_max) || bias_max < bias_start) bias_max = bias_start;
+    }
+};
+
+inline float cast_think_exit_boost(const CastThinkExitConfig& cfg, bool in_think, int64_t t_think,
+                                   float pid_u, float pid_u_max = 1.0f,
+                                   int64_t t_generated = -1, int64_t req_max_tokens = 0) {
+    if (!cfg.enabled || !in_think || t_think < (int64_t) cfg.min_think_tokens ||
+        cfg.bias_max <= 0.0f)
+        return 0.0f;
+    bool triggered = false;
+    float progress = 0.0f;
+    const float ramp_denom = (float) std::max<int32_t>(1, cfg.ramp_tokens);
+    if (cfg.pid_gate_index >= 0 && std::isfinite(pid_u) && pid_u >= cfg.pid_threshold) {
+        triggered = true;
+        const float hi = (cfg.pid_full > cfg.pid_threshold)
+                             ? cfg.pid_full
+                             : std::max(pid_u_max, cfg.pid_threshold + 1.0f);
+        const float denom = std::max(1e-6f, hi - cfg.pid_threshold);
+        const float p_pid = std::clamp((pid_u - cfg.pid_threshold) / denom, 0.0f, 1.0f);
+        if (p_pid > progress) progress = p_pid;
+    }
+    if (cfg.max_think_tokens > 0 && t_think >= (int64_t) cfg.max_think_tokens) {
+        triggered = true;
+        const float p_tok =
+            std::clamp((float) (t_think - (int64_t) cfg.max_think_tokens) / ramp_denom, 0.0f, 1.0f);
+        if (p_tok > progress) progress = p_tok;
+    }
+    if (cfg.reserve_output_tokens > 0 && req_max_tokens > (int64_t) cfg.reserve_output_tokens) {
+        const int64_t gen = (t_generated >= 0) ? t_generated : t_think;
+        const int64_t rstart = std::max<int64_t>(
+            0, req_max_tokens - (int64_t) cfg.reserve_output_tokens -
+                   (int64_t) std::max<int32_t>(1, cfg.ramp_tokens));
+        if (gen >= rstart) {
+            triggered = true;
+            const float p_res = std::clamp((float) (gen - rstart) / ramp_denom, 0.0f, 1.0f);
+            if (p_res > progress) progress = p_res;
+        }
+    }
+    if (!triggered) return 0.0f;
+    return cfg.bias_start + progress * (cfg.bias_max - cfg.bias_start);
+}
+
+inline bool cast_think_exit_apply_logit(float* row_logits, int64_t n_vocab_local,
+                                        int64_t vocab_off, int32_t think_close_tok, float boost) {
+    if (!row_logits || boost <= 0.0f || !std::isfinite(boost) || n_vocab_local <= 0) return false;
+    if ((int64_t) think_close_tok < vocab_off ||
+        (int64_t) think_close_tok >= vocab_off + n_vocab_local)
+        return false;
+    const int64_t loc = (int64_t) think_close_tok - vocab_off;
+    if (!std::isfinite(row_logits[loc])) return false;
+    row_logits[loc] += boost;
+    return true;
+}
 
 /* The most directions per layer any architecture declares hooks for. The loader refuses a file
  * that carries more, so "loaded" and "steered" cannot disagree. */
@@ -104,9 +189,29 @@ struct ControlVector {
     std::vector<int32_t>     tgate_gate_first;  /* [tgate_n_gates] per-gate first layer */
     std::vector<int32_t>     tgate_gate_last;   /* [tgate_n_gates] per-gate last layer */
 
+    /* Stage-2 Zero-KV </think> sampler logit-bias exit (default off). */
+    CastThinkExitConfig                        cast_think_exit;
+    std::map<std::string, CastThinkExitConfig> cast_think_exit_by_effort;
+
     bool loaded() const { return n_layers > 0 && n_embd > 0; }
     bool is_cast() const { return loaded() && mode == RAD_CVEC_MODE_CAST && cast_n_routes > 0; }
     bool has_token_gates() const { return loaded() && tgate_n_gates > 0; }
+    bool has_think_exit() const {
+        if (!loaded()) return false;
+        if (cast_think_exit.enabled) return true;
+        for (const auto& kv : cast_think_exit_by_effort)
+            if (kv.second.enabled) return true;
+        return false;
+    }
+    const CastThinkExitConfig& think_exit_for_effort(const std::string& effort) const {
+        if (!effort.empty() && !cast_think_exit_by_effort.empty()) {
+            std::string lo = effort;
+            for (char& c : lo) c = (char) std::tolower((unsigned char) c);
+            const auto it = cast_think_exit_by_effort.find(lo);
+            if (it != cast_think_exit_by_effort.end()) return it->second;
+        }
+        return cast_think_exit;
+    }
     bool covers_token_gates(int64_t l) const {
         if (!has_token_gates()) return false;
         if (!tgate_gate_first.empty() && tgate_gate_first.size() == tgate_gate_last.size()) {

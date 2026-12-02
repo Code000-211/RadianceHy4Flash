@@ -261,8 +261,6 @@ static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap
      * would steer a request that did not ask for it. The fill is a memset of a few KiB. */
     std::memset(out, 0, (size_t) in.n_tok * sizeof(int32_t));
     const CvecGate g = cvec_gate_from_env(in.cvec_cast);
-    const char* te = g.cast_mode ? std::getenv("RADIANCE_CAST_TRACE") : nullptr;
-    const bool cast_trace = te && *te && te[0] != '0';
     for (int64_t i = 0; i < in.n_seq; ++i) {
         const StepEntry& e = in.plan->e[(size_t) i];
         if (!cvec_req_active(e.req, g)) continue;
@@ -314,7 +312,7 @@ static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap
                 const int32_t reset   = (e.req && pos == (int64_t) e.req->prompt.size()) ? 0x10 : 0;
                 const int32_t prefill = e.is_prefill ? 0x20 : 0;
                 out[k] = (1 << 20) | ((slot & 0xFFF) << 8) | prefill | reset | (f & 0xF);
-                if (cast_trace && f == 1 && in.cvec_cast && in.plan && in.plan->draft_pass == 0)
+                if (g.cast_has_router && f == 1 && in.cvec_cast && in.plan && in.plan->draft_pass == 0)
                     in.cvec_cast->route_slots.push_back({ in.step, slot });
             } else {
                 out[k] = f;
