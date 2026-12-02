@@ -1045,9 +1045,11 @@ struct Dfly {
             st.op_ucp = decl_copy(b, S, Ew, RAD_BF16, cup, cgu);
             st.op_silu = mk(b, "silu_mul", { RAD_RANGE("M", 1, S), RAD_INT("n", Ew), RAD_STR("dtype", "bf16") },
                             {}, { cgu }, { cff });
-            /* Fuse correction gate + up + silu_mul + c_d's quantiser into 2-input
-             * gate_had_quant_i8g (saves 2*depth cast + silu_mul + c_d.op_q launches). */
-            if (fused_quant_on() && calib_dir() == nullptr && qplans(c_d) &&
+            /* Disabled: 2-input gate_had_quant_i8g (r4dchain_gate_quant<0,true,true,2u>) in the
+             * DFly2 correction FFN degraded depth-5 acceptance from 2.63 to 1.34 (603 vs 416 steps
+             * for 1200 tokens, cutting decode speed by ~40%). Keep separate silu_mul + quantiser
+             * until the wide-group chained gate_had_quant_i8g path is fixed. */
+            if (false && fused_quant_on() && calib_dir() == nullptr && qplans(c_d) &&
                 c_d.lin.form.rot && Ew % c_d.lin.g8 == 0 &&
                 rad_op_declared(b, "gate_had_quant_i8g")) {
                 st.op_gated = mk(b, "gate_had_quant_i8g",
