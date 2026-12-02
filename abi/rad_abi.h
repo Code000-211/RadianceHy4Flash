@@ -29,12 +29,13 @@ extern "C" {
 /* Rolling-window depth for DFly2-safe card-side PID gate history (1 + RAD_SCHED_MAX_SPEC = 65). */
 #define RAD_CONTROL_VECTOR_PID_HIST 65
 
-/* Steering injection modes for CAST v3 `hc_cast_add` and `hc_token_gate_add`. */
+/* Steering injection modes for CAST v3/v4 `hc_cast_add` and `hc_token_gate_add`. */
 enum {
     RAD_STEER_ADDITIVE          = 0,
     RAD_STEER_NORM_PRESERVING   = 1,
     RAD_STEER_CLAMPED_NORM_PROJ = 2, /* absolute target_proj t* */
-    RAD_STEER_CLAMPED_NORM_COS  = 3  /* relative target_cos c*: t* = c* * ||h_s||_2 */
+    RAD_STEER_CLAMPED_NORM_COS  = 3, /* relative target_cos c*: t* = c* * ||h_s||_2 */
+    RAD_STEER_GEODESIC_COS      = 4  /* exact geodesic cosine rotation in span(h_s, v_s) */
 };
 
 /* ================================================================== plugin identity */

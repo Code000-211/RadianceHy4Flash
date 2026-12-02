@@ -220,6 +220,7 @@ bool parse_steer_mode_str(const std::string& s, int32_t* out) {
     if (s == "additive") { *out = RAD_STEER_ADDITIVE; return true; }
     if (s == "norm_preserving") { *out = RAD_STEER_NORM_PRESERVING; return true; }
     if (s == "clamped_norm_preserving") { *out = RAD_STEER_CLAMPED_NORM_PROJ; return true; }
+    if (s == "geodesic_cosine_clamp") { *out = RAD_STEER_GEODESIC_COS; return true; }
     return false;
 }
 
@@ -449,6 +450,12 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
                     else if (!spec.has_target_proj) {
                         *why = "control vector " + path + ": gate '" + spec.name +
                                "' inject_mode 'clamped_norm_preserving' requires target_proj or target_cos";
+                        return RAD_E_INVAL;
+                    }
+                } else if (spec.steer_mode == RAD_STEER_GEODESIC_COS) {
+                    if (!spec.has_target_cos && !spec.has_target_proj) {
+                        *why = "control vector " + path + ": gate '" + spec.name +
+                               "' inject_mode 'geodesic_cosine_clamp' requires target_cos (or target_proj)";
                         return RAD_E_INVAL;
                     }
                 }
@@ -984,6 +991,10 @@ int control_vector_load(const std::string& path, const std::string& arch, int64_
                         else if (!has_proj)
                             return fail("control vector " + path + ": expert " + std::to_string(e) +
                                         " clamped_norm_preserving requires expert_target_proj or expert_target_cos");
+                    } else if (sm == RAD_STEER_GEODESIC_COS) {
+                        if (!has_cos && !has_proj)
+                            return fail("control vector " + path + ": expert " + std::to_string(e) +
+                                        " geodesic_cosine_clamp requires expert_target_cos (or expert_target_proj)");
                     }
                     emodes[(size_t) e] = sm;
                     if (sm != RAD_STEER_ADDITIVE) any_non_add = true;
@@ -997,10 +1008,14 @@ int control_vector_load(const std::string& path, const std::string& arch, int64_
                             const int32_t sm = out->cast_expert_mode[(size_t) e];
                             const float mode_f = (sm == RAD_STEER_ADDITIVE)        ? 0.0f
                                                : (sm == RAD_STEER_NORM_PRESERVING) ? 1.0f
+                                               : (sm == RAD_STEER_GEODESIC_COS)    ? 3.0f
                                                                                    : 2.0f;
+                            const bool has_cos = (size_t) e < pj.cast_expert_has_cos.size() &&
+                                                 pj.cast_expert_has_cos[(size_t) e];
                             float tgt = 0.0f;
                             if (layer_active &&
-                                (sm == RAD_STEER_CLAMPED_NORM_PROJ || sm == RAD_STEER_CLAMPED_NORM_COS)) {
+                                (sm == RAD_STEER_CLAMPED_NORM_PROJ || sm == RAD_STEER_CLAMPED_NORM_COS ||
+                                 sm == RAD_STEER_GEODESIC_COS)) {
                                 bool ok = true;
                                 std::string twhy;
                                 tgt = resolve_layer_target(pj.cast_expert_targets[(size_t) e],
@@ -1012,7 +1027,9 @@ int control_vector_load(const std::string& path, const std::string& arch, int64_
                             const size_t base_idx = (size_t) ((l * n_experts + e) * 4);
                             out->cast_expert_target[base_idx + 0] = mode_f;
                             out->cast_expert_target[base_idx + 1] = tgt;
-                            out->cast_expert_target[base_idx + 2] = (sm == RAD_STEER_CLAMPED_NORM_COS) ? 1.0f : 0.0f;
+                            out->cast_expert_target[base_idx + 2] =
+                                (sm == RAD_STEER_CLAMPED_NORM_COS || (sm == RAD_STEER_GEODESIC_COS && has_cos))
+                                    ? 1.0f : 0.0f;
                             out->cast_expert_target[base_idx + 3] = layer_active ? 1.0f : 0.0f;
                         }
                     }
@@ -1299,10 +1316,13 @@ int control_vector_load(const std::string& path, const std::string& arch, int64_
                     const int32_t sm = sp.steer_mode;
                     const float mode_f = (sm == RAD_STEER_ADDITIVE)        ? 0.0f
                                        : (sm == RAD_STEER_NORM_PRESERVING) ? 1.0f
+                                       : (sm == RAD_STEER_GEODESIC_COS)    ? 3.0f
                                                                            : 2.0f;
                     const float active = (l >= g_first[(size_t) g] && l <= g_last[(size_t) g]) ? 1.0f : 0.0f;
                     float tgt = 0.0f;
-                    if (active > 0.0f && (sm == RAD_STEER_CLAMPED_NORM_PROJ || sm == RAD_STEER_CLAMPED_NORM_COS)) {
+                    if (active > 0.0f &&
+                        (sm == RAD_STEER_CLAMPED_NORM_PROJ || sm == RAD_STEER_CLAMPED_NORM_COS ||
+                         sm == RAD_STEER_GEODESIC_COS)) {
                         bool ok = true;
                         std::string twhy;
                         tgt = resolve_layer_target(sp.target_vals, l,
@@ -1316,7 +1336,9 @@ int control_vector_load(const std::string& path, const std::string& arch, int64_
                     out->tgate_target[base_idx + 0] = active;
                     out->tgate_target[base_idx + 1] = mode_f;
                     out->tgate_target[base_idx + 2] = tgt;
-                    out->tgate_target[base_idx + 3] = (sm == RAD_STEER_CLAMPED_NORM_COS) ? 1.0f : 0.0f;
+                    out->tgate_target[base_idx + 3] =
+                        (sm == RAD_STEER_CLAMPED_NORM_COS || (sm == RAD_STEER_GEODESIC_COS && sp.has_target_cos))
+                            ? 1.0f : 0.0f;
                 }
             }
         }

@@ -1066,6 +1066,36 @@ TEST(cast_v3_span_expert_targets_and_gate_layer_validation) {
         }
     })";
     CHECK(load(w, n, n_layers, "v3-neg-top-gl.gguf", neg_top_gl_json, "hyv4flash").rc < 0);
+
+    /* CAST v4 exact geodesic_cosine_clamp mode parses and packs mode_f=3.0f, is_cos=1.0f. */
+    const char* geo_json = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [2, 4],
+        "cast": {
+            "router_layer": 1, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]],
+            "expert_inject_mode": ["geodesic_cosine_clamp", "additive"],
+            "expert_target_cos": [0.35, 0.0]
+        },
+        "token_gates": {
+            "gate_layer": 2, "layer_range": [2, 3], "scale": 1.0,
+            "gates": [
+                { "name": "g", "tau_lo": 0.2, "tau_hi": 0.6, "scale": 1.0, "sign": 1.0,
+                  "phase_mask": 7, "inject_mode": "geodesic_cosine_clamp", "target_cos": 0.40 }
+            ]
+        }
+    })";
+    const Loaded ok_geo = load(w, n, n_layers, "v4-geodesic.gguf", geo_json, "hyv4flash");
+    REQUIRE_EQ(ok_geo.rc, RAD_OK);
+    CHECK_EQ(ok_geo.cv.cast_expert_mode[0], RAD_STEER_GEODESIC_COS);
+    CHECK_NEAR(ok_geo.cv.cast_expert_target[(2 * 2 + 0) * 4 + 0], 3.0f, 1e-6);
+    CHECK_NEAR(ok_geo.cv.cast_expert_target[(2 * 2 + 0) * 4 + 1], 0.35f, 1e-6);
+    CHECK_NEAR(ok_geo.cv.cast_expert_target[(2 * 2 + 0) * 4 + 2], 1.0f, 1e-6);
+    CHECK_NEAR(ok_geo.cv.cast_expert_target[(2 * 2 + 0) * 4 + 3], 1.0f, 1e-6);
+    CHECK_EQ(ok_geo.cv.tgate_steer_mode[0], RAD_STEER_GEODESIC_COS);
+    CHECK_NEAR(ok_geo.cv.tgate_target[(2 * 1 + 0) * 4 + 0], 1.0f, 1e-6);
+    CHECK_NEAR(ok_geo.cv.tgate_target[(2 * 1 + 0) * 4 + 1], 3.0f, 1e-6);
+    CHECK_NEAR(ok_geo.cv.tgate_target[(2 * 1 + 0) * 4 + 2], 0.40f, 1e-6);
+    CHECK_NEAR(ok_geo.cv.tgate_target[(2 * 1 + 0) * 4 + 3], 1.0f, 1e-6);
 }
 
 RAD_TEST_MAIN()

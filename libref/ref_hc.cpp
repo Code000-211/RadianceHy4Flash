@@ -377,6 +377,32 @@ static void hc_steer_stream_f64(double* hv, const float* vs, int64_t n, double s
     if (ss_h <= 1e-24 || ss_d <= 1e-24) return;
     double frac = 1.0;
     const double L_h = std::sqrt(ss_h);
+    if (mode == 3) {
+        /* Exact geodesic cosine clamp in span(h, v_hat):
+         *   theta' = max(acos(c*), acos(c) - dtheta_max), dtheta_max = L_d / L_h
+         *   h' = a * h + b * d, with a = sqrt((1 - c'^2)/(1 - c^2)), b = L_h * (c' - a*c) / L_d.
+         * Exact norm preservation (||h'|| == ||h||) and 0.0% cosine undershoot. */
+        const double L_d = std::sqrt(ss_d);
+        const double c = std::max(-1.0, std::min(1.0, dot_hd / (L_h * L_d)));
+        const double c_raw = (is_cos != 0) ? target : (target / L_h);
+        const double c_star = std::max(-0.999999, std::min(0.999999, c_raw));
+        if (c >= c_star) return;
+        const double sin2_c = 1.0 - c * c;
+        if (sin2_c <= 1e-12) return;
+        const double theta = std::acos(c);
+        const double theta_star = std::acos(c_star);
+        const double dtheta_max = L_d / L_h;
+        const double theta_p = std::max(theta_star, theta - dtheta_max);
+        if (theta_p >= theta - 1e-9) return;
+        const double c_p = std::cos(theta_p);
+        const double sin2_cp = std::max(0.0, 1.0 - c_p * c_p);
+        const double a = std::sqrt(sin2_cp / sin2_c);
+        const double b = L_h * (c_p - a * c) / L_d;
+        for (int64_t i = 0; i < n; ++i)
+            hv[i] = a * hv[i] + b * (scale * (double)vs[i]);
+        *modified = true;
+        return;
+    }
     if (mode == 2) {
         const double L_d = std::sqrt(ss_d);
         const double p = dot_hd / L_d;

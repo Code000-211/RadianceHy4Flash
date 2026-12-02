@@ -688,11 +688,39 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
     }
 }
 
+/* Exact geodesic cosine rotation coefficients in span(h, d):
+ *   h' = a * h + b * d, with ||h'|| == ||h|| and cos(h', d_hat) == cos(theta') (0.0% undershoot).
+ * Returns false if already at/past target cosine or degenerate. */
+__device__ __forceinline__ bool hc_geodesic_coeffs(float tot_h, float tot_d, float tot_dot,
+                                                   float target, int is_cos,
+                                                   float* out_a, float* out_b) {
+    const float L_h = sqrtf(tot_h);
+    const float L_d = sqrtf(tot_d);
+    const float c = fminf(1.0f, fmaxf(-1.0f, tot_dot / (L_h * L_d)));
+    const float c_raw = (is_cos != 0) ? target : (target / L_h);
+    const float c_star = fminf(0.999999f, fmaxf(-0.999999f, c_raw));
+    if (c >= c_star) return false;
+    const float sin2_c = 1.0f - c * c;
+    if (sin2_c <= 1e-12f) return false;
+    const float theta = acosf(c);
+    const float theta_star = acosf(c_star);
+    const float dtheta_max = L_d / L_h;
+    const float theta_p = fmaxf(theta_star, theta - dtheta_max);
+    if (theta_p >= theta - 1e-7f) return false;
+    const float c_p = cosf(theta_p);
+    const float sin2_cp = fmaxf(0.0f, 1.0f - c_p * c_p);
+    const float a = sqrtf(sin2_cp / sin2_c);
+    const float b = L_h * (c_p - a * c) / L_d;
+    *out_a = a;
+    *out_b = b;
+    return true;
+}
+
 /* ============================================================== hc_cast_add
  *
  * Sequence-latched CAST steering: reads route=seq_route[slot], maps (route, phase) -> expert via
- * rmap[route*3 + (phase-2)], and applies additive, norm_preserving, or clamped_norm_preserving
- * steering (single-pass Wave32 register caching for n <= 4096, 2-pass fallback for n > 4096). */
+ * rmap[route*3 + (phase-2)], and applies additive, norm_preserving, clamped_norm_preserving, or
+ * exact geodesic_cosine_clamp steering (single-pass Wave32 register caching for n <= 4096). */
 __global__ __launch_bounds__(kThreads)
 void hc_cast_add_kernel(unsigned short* __restrict__ h,
                         const float* __restrict__ v,
@@ -751,6 +779,14 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
         float tot_h = 0.0f, tot_d = 0.0f, tot_dot = 0.0f;
         hc_red3(ss_h, ss_d, dot_hd, s_red, &tot_h, &tot_d, &tot_dot);
         if (tot_h <= 1e-24f || tot_d <= 1e-24f) return;
+        if (mode == 3) {
+            float ga = 1.0f, gb = 0.0f;
+            if (!hc_geodesic_coeffs(tot_h, tot_d, tot_dot, target, is_cos, &ga, &gb)) return;
+            cnt = 0;
+            for (long i = threadIdx.x; i < n; i += kThreads, ++cnt)
+                hp[i] = f2bf(ga * hr[cnt] + gb * dr[cnt]);
+            return;
+        }
         const float L_h = sqrtf(tot_h);
         float frac = 1.0f;
         if (mode == 2) {
@@ -786,6 +822,13 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
         float tot_h = 0.0f, tot_d = 0.0f, tot_dot = 0.0f;
         hc_red3(ss_h, ss_d, dot_hd, s_red, &tot_h, &tot_d, &tot_dot);
         if (tot_h <= 1e-24f || tot_d <= 1e-24f) return;
+        if (mode == 3) {
+            float ga = 1.0f, gb = 0.0f;
+            if (!hc_geodesic_coeffs(tot_h, tot_d, tot_dot, target, is_cos, &ga, &gb)) return;
+            for (long i = threadIdx.x; i < n; i += kThreads)
+                hp[i] = f2bf(ga * bf2f(hp[i]) + gb * scale * vs[i]);
+            return;
+        }
         const float L_h = sqrtf(tot_h);
         float frac = 1.0f;
         if (mode == 2) {
@@ -1049,6 +1092,13 @@ void hc_token_gate_add_kernel(unsigned short* __restrict__ h,
                 float tot_h = 0.0f, tot_d = 0.0f, tot_dot = 0.0f;
                 hc_red3(ss_h, ss_d, dot_hd, s_red, &tot_h, &tot_d, &tot_dot);
                 if (tot_h <= 1e-24f || tot_d <= 1e-24f) continue;
+                if (mode == 3) {
+                    float ga = 1.0f, gb = 0.0f;
+                    if (!hc_geodesic_coeffs(tot_h, tot_d, tot_dot, target, is_cos, &ga, &gb)) continue;
+                    for (int k = 0; k < cnt; ++k) hr[k] = ga * hr[k] + gb * dr[k];
+                    modified = true;
+                    continue;
+                }
                 const float L_h = sqrtf(tot_h);
                 float frac = 1.0f;
                 if (mode == 2) {
@@ -1101,6 +1151,13 @@ void hc_token_gate_add_kernel(unsigned short* __restrict__ h,
                 float tot_h = 0.0f, tot_d = 0.0f, tot_dot = 0.0f;
                 hc_red3(ss_h, ss_d, dot_hd, s_red, &tot_h, &tot_d, &tot_dot);
                 if (tot_h <= 1e-24f || tot_d <= 1e-24f) continue;
+                if (mode == 3) {
+                    float ga = 1.0f, gb = 0.0f;
+                    if (!hc_geodesic_coeffs(tot_h, tot_d, tot_dot, target, is_cos, &ga, &gb)) continue;
+                    for (long i = threadIdx.x; i < n; i += kThreads)
+                        hp[i] = f2bf(ga * bf2f(hp[i]) + gb * eff_scale * vg[i]);
+                    continue;
+                }
                 const float L_h = sqrtf(tot_h);
                 float frac = 1.0f;
                 if (mode == 2) {
@@ -1216,28 +1273,36 @@ void hc_cast_tgate_add_kernel(unsigned short* __restrict__ h,
                 float tot_h = 0.0f, tot_d = 0.0f, tot_dot = 0.0f;
                 hc_red3(ss_h, ss_d, dot_hd, s_red, &tot_h, &tot_d, &tot_dot);
                 if (tot_h > 1e-24f && tot_d > 1e-24f) {
-                    const float L_h = sqrtf(tot_h);
-                    float frac = 1.0f;
-                    if (mode == 2) {
-                        const float L_d = sqrtf(tot_d);
-                        const float p = tot_dot / L_d;
-                        const float t_star = (is_cos != 0) ? (target * L_h) : target;
-                        frac = fminf(1.0f, fmaxf(0.0f, (t_star - p) / L_d));
-                    }
-                    if (frac > 1e-12f || mode != 2) {
-                        float tot_u = tot_h + 2.0f * frac * tot_dot + frac * frac * tot_d;
-                        if (tot_u <= 1e-4f * fmaxf(tot_h, frac * frac * tot_d)) {
-                            float ss_u = 0.0f;
-                            for (int k = 0; k < cnt; ++k) {
-                                const float u = hr[k] + frac * dr[k];
-                                ss_u += u * u;
-                            }
-                            tot_u = hc_red1(ss_u, s_red[0]);
-                        }
-                        if (tot_u > 1e-24f) {
-                            const float g_scale = L_h * rsqrtf(tot_u);
-                            for (int k = 0; k < cnt; ++k) hr[k] = (hr[k] + frac * dr[k]) * g_scale;
+                    if (mode == 3) {
+                        float ga = 1.0f, gb = 0.0f;
+                        if (hc_geodesic_coeffs(tot_h, tot_d, tot_dot, target, is_cos, &ga, &gb)) {
+                            for (int k = 0; k < cnt; ++k) hr[k] = ga * hr[k] + gb * dr[k];
                             modified = true;
+                        }
+                    } else {
+                        const float L_h = sqrtf(tot_h);
+                        float frac = 1.0f;
+                        if (mode == 2) {
+                            const float L_d = sqrtf(tot_d);
+                            const float p = tot_dot / L_d;
+                            const float t_star = (is_cos != 0) ? (target * L_h) : target;
+                            frac = fminf(1.0f, fmaxf(0.0f, (t_star - p) / L_d));
+                        }
+                        if (frac > 1e-12f || mode != 2) {
+                            float tot_u = tot_h + 2.0f * frac * tot_dot + frac * frac * tot_d;
+                            if (tot_u <= 1e-4f * fmaxf(tot_h, frac * frac * tot_d)) {
+                                float ss_u = 0.0f;
+                                for (int k = 0; k < cnt; ++k) {
+                                    const float u = hr[k] + frac * dr[k];
+                                    ss_u += u * u;
+                                }
+                                tot_u = hc_red1(ss_u, s_red[0]);
+                            }
+                            if (tot_u > 1e-24f) {
+                                const float g_scale = L_h * rsqrtf(tot_u);
+                                for (int k = 0; k < cnt; ++k) hr[k] = (hr[k] + frac * dr[k]) * g_scale;
+                                modified = true;
+                            }
                         }
                     }
                 }
@@ -1273,6 +1338,13 @@ void hc_cast_tgate_add_kernel(unsigned short* __restrict__ h,
                     float tot_h = 0.0f, tot_d = 0.0f, tot_dot = 0.0f;
                     hc_red3(ss_h, ss_d, dot_hd, s_red, &tot_h, &tot_d, &tot_dot);
                     if (tot_h <= 1e-24f || tot_d <= 1e-24f) continue;
+                    if (mode == 3) {
+                        float ga = 1.0f, gb = 0.0f;
+                        if (!hc_geodesic_coeffs(tot_h, tot_d, tot_dot, target, is_cos, &ga, &gb)) continue;
+                        for (int k = 0; k < cnt; ++k) hr[k] = ga * hr[k] + gb * dr[k];
+                        modified = true;
+                        continue;
+                    }
                     const float L_h = sqrtf(tot_h);
                     float frac = 1.0f;
                     if (mode == 2) {
@@ -1323,28 +1395,36 @@ void hc_cast_tgate_add_kernel(unsigned short* __restrict__ h,
                 float tot_h = 0.0f, tot_d = 0.0f, tot_dot = 0.0f;
                 hc_red3(ss_h, ss_d, dot_hd, s_red, &tot_h, &tot_d, &tot_dot);
                 if (tot_h > 1e-24f && tot_d > 1e-24f) {
-                    const float L_h = sqrtf(tot_h);
-                    float frac = 1.0f;
-                    if (mode == 2) {
-                        const float L_d = sqrtf(tot_d);
-                        const float p = tot_dot / L_d;
-                        const float t_star = (is_cos != 0) ? (target * L_h) : target;
-                        frac = fminf(1.0f, fmaxf(0.0f, (t_star - p) / L_d));
-                    }
-                    if (frac > 1e-12f || mode != 2) {
-                        float tot_u = tot_h + 2.0f * frac * tot_dot + frac * frac * tot_d;
-                        if (tot_u <= 1e-4f * fmaxf(tot_h, frac * frac * tot_d)) {
-                            float ss_u = 0.0f;
-                            for (long i = threadIdx.x; i < n; i += kThreads) {
-                                const float u = bf2f(hp[i]) + frac * scale * vs[i];
-                                ss_u += u * u;
-                            }
-                            tot_u = hc_red1(ss_u, s_red[0]);
-                        }
-                        if (tot_u > 1e-24f) {
-                            const float g_scale = L_h * rsqrtf(tot_u);
+                    if (mode == 3) {
+                        float ga = 1.0f, gb = 0.0f;
+                        if (hc_geodesic_coeffs(tot_h, tot_d, tot_dot, target, is_cos, &ga, &gb)) {
                             for (long i = threadIdx.x; i < n; i += kThreads)
-                                hp[i] = f2bf((bf2f(hp[i]) + frac * scale * vs[i]) * g_scale);
+                                hp[i] = f2bf(ga * bf2f(hp[i]) + gb * scale * vs[i]);
+                        }
+                    } else {
+                        const float L_h = sqrtf(tot_h);
+                        float frac = 1.0f;
+                        if (mode == 2) {
+                            const float L_d = sqrtf(tot_d);
+                            const float p = tot_dot / L_d;
+                            const float t_star = (is_cos != 0) ? (target * L_h) : target;
+                            frac = fminf(1.0f, fmaxf(0.0f, (t_star - p) / L_d));
+                        }
+                        if (frac > 1e-12f || mode != 2) {
+                            float tot_u = tot_h + 2.0f * frac * tot_dot + frac * frac * tot_d;
+                            if (tot_u <= 1e-4f * fmaxf(tot_h, frac * frac * tot_d)) {
+                                float ss_u = 0.0f;
+                                for (long i = threadIdx.x; i < n; i += kThreads) {
+                                    const float u = bf2f(hp[i]) + frac * scale * vs[i];
+                                    ss_u += u * u;
+                                }
+                                tot_u = hc_red1(ss_u, s_red[0]);
+                            }
+                            if (tot_u > 1e-24f) {
+                                const float g_scale = L_h * rsqrtf(tot_u);
+                                for (long i = threadIdx.x; i < n; i += kThreads)
+                                    hp[i] = f2bf((bf2f(hp[i]) + frac * scale * vs[i]) * g_scale);
+                            }
                         }
                     }
                 }
@@ -1371,6 +1451,13 @@ void hc_cast_tgate_add_kernel(unsigned short* __restrict__ h,
                     float tot_h = 0.0f, tot_d = 0.0f, tot_dot = 0.0f;
                     hc_red3(ss_h, ss_d, dot_hd, s_red, &tot_h, &tot_d, &tot_dot);
                     if (tot_h <= 1e-24f || tot_d <= 1e-24f) continue;
+                    if (mode == 3) {
+                        float ga = 1.0f, gb = 0.0f;
+                        if (!hc_geodesic_coeffs(tot_h, tot_d, tot_dot, target, is_cos, &ga, &gb)) continue;
+                        for (long i = threadIdx.x; i < n; i += kThreads)
+                            hp[i] = f2bf(ga * bf2f(hp[i]) + gb * eff_scale * vg[i]);
+                        continue;
+                    }
                     const float L_h = sqrtf(tot_h);
                     float frac = 1.0f;
                     if (mode == 2) {

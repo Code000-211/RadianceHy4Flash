@@ -3524,6 +3524,7 @@ std::string Engine::cvec_json() const {
                 Json em = Json::array();
                 for (int32_t m : cvec_.cast_expert_mode)
                     em.push_back(m == RAD_STEER_NORM_PRESERVING ? "norm_preserving"
+                               : m == RAD_STEER_GEODESIC_COS    ? "geodesic_cosine_clamp"
                                : m >= RAD_STEER_CLAMPED_NORM_PROJ ? "clamped_norm_preserving"
                                                                   : "additive");
                 cj["expert_inject_mode"] = std::move(em);
@@ -3553,6 +3554,7 @@ std::string Engine::cvec_json() const {
                 const int32_t sm = (size_t) g < cvec_.tgate_steer_mode.size()
                                        ? cvec_.tgate_steer_mode[(size_t) g] : RAD_STEER_ADDITIVE;
                 gj["inject_mode"] = sm == RAD_STEER_NORM_PRESERVING ? "norm_preserving"
+                                  : sm == RAD_STEER_GEODESIC_COS    ? "geodesic_cosine_clamp"
                                   : sm >= RAD_STEER_CLAMPED_NORM_PROJ ? "clamped_norm_preserving"
                                                                       : "additive";
                 if (cvec_.tgate_has_pid != 0 && (size_t) (g * 5 + 4) < cvec_.tgate_pid_cfg.size()) {
