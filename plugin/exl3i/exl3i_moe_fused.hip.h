@@ -26,7 +26,8 @@ static __device__ __forceinline__ Planes dn_planes_of(const Exl3iMoeFused& q, in
   const Exl3iMoeDnCls& C0 = q.dn_cls[0];
   const Exl3iMoeDnCls& C1 = q.dn_cls[1];
   w.codes = (const unsigned*)entry_at(c ? C1.codes : C0.codes, c ? C1.codes_s0 : C0.codes_s0, j);
-  w.suh = (const _Float16*)entry_at(c ? C1.suh : C0.suh, c ? C1.suh_s0 : C0.suh_s0, j);
+  w.suh = (const _Float16*)entry_at(c ? p.cls[1].dn_suh : p.cls[0].dn_suh,
+                                    c ? p.cls[1].dn_suh_s0 : p.cls[0].dn_suh_s0, j);
   w.suh1 = w.suh;
   w.svh = (const _Float16*)entry_at(c ? C1.svh : C0.svh, c ? C1.svh_s0 : C0.svh_s0, j);
   w.dn_suh = w.suh;

@@ -146,7 +146,6 @@ static int fill_common(const RadArgs* a, int op, Exl3iMoe* q, Exl3iMoeFused* qf)
             else if (p == EXL3I_MP_SVH) { k->svh = t->data; k->svh_s0 = s0; }
             else if (p == EXL3I_MP_DN_SUH) {
                 k->dn_suh = t->data; k->dn_suh_s0 = s0;
-                if (qf) { qf->dn_cls[c].suh = t->data; qf->dn_cls[c].suh_s0 = s0; }
             } else if (p == EXL3I_MP_DN_RECORD && qf) {
                 qf->dn_cls[c].codes = t->data; qf->dn_cls[c].codes_s0 = s0;
             } else if (p == EXL3I_MP_DN_SVH && qf) {

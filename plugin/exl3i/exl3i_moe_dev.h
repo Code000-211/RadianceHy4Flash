@@ -64,24 +64,22 @@ static inline int exl3i_moe_fused_rw(int64_t W) {
 
 typedef struct Exl3iMoeDnCls {
     const void* codes;
-    const void* suh;
     const void* svh;
     int64_t     codes_s0;
-    int64_t     suh_s0;
     int64_t     svh_s0;
 } Exl3iMoeDnCls;
 
 typedef struct Exl3iMoeFused {
-    Exl3iMoe      base;       /* gate_up weight + x, y [T, D], sorted, off, xr, T, n_tok, n_expert, top_k, n_class, y_cols=D, x_bf16, limit, glu */
-    Exl3iMoeDnCls dn_cls[2];  /* down projection class tables [D, W] at rate m_dn */
+    Exl3iMoe      base;       /* gate_up weight (cls[c].dn_suh holds down suh) + x, y [T, D], sorted, off, xr, T, n_tok, n_expert, top_k, n_class, y_cols=D, x_bf16, limit, glu */
+    Exl3iMoeDnCls dn_cls[2];  /* down projection codes/svh class tables [D, W] at rate m_dn */
     int32_t       m_dn;       /* down rate m / 16 */
     int32_t       W;          /* intermediate width N / 2 */
 } Exl3iMoeFused;
 
 #ifdef __cplusplus
-static_assert(sizeof(Exl3iMoeFused) <= 768, "Exl3iMoeFused must fit 768 B (kKargMax / RAD_CHAIN_KARG_OFF)");
+static_assert(sizeof(Exl3iMoeFused) <= 512, "Exl3iMoeFused + 256 B hidden args must fit 768 B AQL karg slot");
 #else
-_Static_assert(sizeof(Exl3iMoeFused) <= 768, "Exl3iMoeFused must fit 768 B (kKargMax / RAD_CHAIN_KARG_OFF)");
+_Static_assert(sizeof(Exl3iMoeFused) <= 512, "Exl3iMoeFused + 256 B hidden args must fit 768 B AQL karg slot");
 #endif
 
 int exl3i_launch_moe_fused_mad(const Exl3iMoeFused* a, void* stream);
