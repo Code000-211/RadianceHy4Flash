@@ -366,7 +366,6 @@ public:
     void  w2_close();
     void* w2_layer(int layer, const rad_weight* first, int64_t n_place, int64_t rows);
     void  w2_tail();
-    void  w2_on_residency(rad_weight w, const void* ptr);
     bool  w2_on() const { return w2_ != nullptr; }
     bool  w2_stats(RadW2Stats* out);
     uint64_t w2_epoch() const;

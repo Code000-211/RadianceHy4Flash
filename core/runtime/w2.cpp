@@ -65,12 +65,6 @@ int64_t now_ns() {
                std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-inline bool in_pools(const RadW2Pools& pl, uint64_t p) {
-    for (int i = 0; i < pl.n && i < RAD_W2_MAX_POOLS; ++i)
-        if (p >= pl.lo[i] && p < pl.hi[i]) return true;
-    return false;
-}
-
 /* Waits until done() holds; false once `until` (ns) passed or *stop was set.
  * Uses a tight _mm_pause() spin while active (w2_serve parks on x.cv once active_until
  * elapses), avoiding _mm_mwaitx dead-sleeps on already-written lines and wakeup latency. */
@@ -161,7 +155,6 @@ void Ctx::w2_open(const W2Config& cfg, const uint64_t* lo, const uint64_t* hi, c
     std::memset(x->stats_h, 0, sizeof(RadW2Stats));
     x->n_layers = (int)nl;
     x->bound.assign((size_t)nl, 0);
-    x->has_host.assign((size_t)nl, 0);
     W2State* xs = x.get();
     x->thr = std::thread([this, xs] { w2_serve(*xs); });
     uint8_t km[RAD_W2_MAX_EXPERT + 1];
@@ -229,25 +222,7 @@ uint64_t Ctx::w2_epoch() const { return w2_ ? w2_->epoch : 0; }
  * this group three routed layers ago, and the DMA engine has rewritten the slots since. Nothing
  * reads a slot between this acquire and the tail's own reads behind its done word. */
 void Ctx::w2_tail() {
-    if (!w2_ || !w2_->ring_cached) return;
-    const W2State& x = *w2_;
-    /* Skip the system-scope acquire on layers with no experts in any host pinned pool
-     * (guaranteed 0 misses -> the tail never reads the cached ring). */
-    if (x.cur_layer >= 0 && x.cur_layer < x.n_layers && !x.has_host[(size_t)x.cur_layer])
-        return;
-    rad_dev_acquire_next();
-}
-
-void Ctx::w2_on_residency(rad_weight w, const void* ptr) {
-    if (!w2_ || !ptr) return;
-    W2State& x = *w2_;
-    if ((size_t)w >= x.w_layer.size()) return;
-    const int lay = x.w_layer[w];
-    if (lay < 0 || lay >= x.n_layers) return;
-    if (!x.has_host[(size_t)lay] && in_pools(x.pools, (uint64_t)(uintptr_t)ptr)) {
-        x.has_host[(size_t)lay] = 1;
-        ++x.epoch;
-    }
+    if (w2_ && w2_->ring_cached) rad_dev_acquire_next();
 }
 
 /* A pass that carries the form is about to run (issued or played): the serving thread polls. */
@@ -341,26 +316,6 @@ void* Ctx::w2_layer(int layer, const rad_weight* first, int64_t n_place, int64_t
     if (rows < x.cfg.min_rows || layer < 0 || layer >= x.n_layers || !first || n_place <= 0 ||
         n_place > RAD_W2_MAX_EXPERT)
         return nullptr;
-    auto peek_ptr = [&](rad_weight w) -> const void* {
-        if ((size_t)w >= w_tmpl_.size()) return nullptr;
-        const void* p = w_tmpl_[w].data;
-        if (residency_) {
-            if (const WeightSlot* s = residency_->lookup(w)) p = s->ptr;
-        }
-        return p;
-    };
-    bool any_host = false;
-    for (int64_t p = 0; p < n_place; ++p) {
-        const rad_weight w = first[p];
-        if (!w || (size_t)w >= wmemb_head_.size() || wmemb_head_[w] < 0) continue;
-        const WMemb& m = wmemb_[(size_t)wmemb_head_[w]];
-        if (m.next >= 0) continue;
-        const void* ptr = peek_ptr(w);
-        if (ptr && in_pools(x.pools, (uint64_t)(uintptr_t)ptr)) {
-            any_host = true;
-            break;
-        }
-    }
     if (!x.bound[(size_t)layer]) {
         RadW2Layer* L = x.layers_h + layer;
         std::memset(L, 0, sizeof(RadW2Layer));
@@ -372,8 +327,6 @@ void* Ctx::w2_layer(int layer, const rad_weight* first, int64_t n_place, int64_t
             const WeightTable& t = wtabs_[(size_t)m.slot];
             if (!t.dev) return nullptr;                     /* not bound yet: a later pass */
             L->ent[p] = (const uint64_t*)((void**)t.dev + m.entry);
-            if ((size_t)w >= x.w_layer.size()) x.w_layer.resize((size_t)w + 1, -1);
-            x.w_layer[w] = (int16_t)layer;
         }
         const int g = layer % RAD_W2_GROUPS;
         L->magic = RAD_W2_MAGIC;
@@ -394,13 +347,8 @@ void* Ctx::w2_layer(int layer, const rad_weight* first, int64_t n_place, int64_t
         if (rec_) tape_pause(false);
         if (!wrote) return nullptr;
         x.bound[(size_t)layer] = 1;
-        x.has_host[(size_t)layer] = any_host ? 1 : 0;
-        ++x.epoch;
-    } else if (x.has_host[(size_t)layer] != (any_host ? 1 : 0)) {
-        x.has_host[(size_t)layer] = any_host ? 1 : 0;
         ++x.epoch;
     }
-    x.cur_layer = layer;
     if (rec_) rec_->w2 = true;
     w2_kick();
     return x.layers + layer;
