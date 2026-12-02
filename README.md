@@ -204,6 +204,84 @@ Decode does not go through the cut: with DFly2 the first measurement (210 W) rea
 tok/s at 1 / 8 clients, the same greedy tokens with and without the pipeline. The cut costs about
 0.1 GiB of activation arena (0.05 GiB at first, 0.04 GiB more with the fix) and 0.32 GiB of the pools.
 
+## Native Shared-KV Test-Time Compute (TTC)
+
+`hy4flash-only` includes a native C++ **KV-shared parallel Test-Time Compute (TTC)** engine directly
+inside the server (no external proxy, strictly opt-in and off by default). Instead of prefilling the
+prompt `N` times, the prompt is prefilled **once** and its KV pages are shared across up to `N`
+parallel decode branches.
+
+### How it works
+
+```mermaid
+flowchart TD
+    Req["Chat Request (/v1/chat/completions)"] --> Gate{"Bypass check (tools, non-chat, N<=1)?"}
+    Gate -- Yes --> Single["Run standard N=1 decode"]
+    Gate -- No --> Elastic["Elastic N Admission (max-ttc-seqs & KV headroom)"]
+    Elastic --> Prefill["Prefill Prompt Once (Shared KV Prefix)"]
+    Prefill --> Cast{"ttc-cast-routes set?"}
+    Cast -- "No match" --> SingleCont["Continue branch 0 only (N=1)"]
+    Cast -- "Match / unset" --> Fork["Fork N Parallel Decode Branches (shared KV)"]
+    Fork --> Mode{"TTC Mode (auto: math vs general)"}
+    Mode -- Math --> Maj{"Strict majority >= N/2 + 1 on boxed answer?"}
+    Maj -- Yes --> Cancel["Early-cancel running siblings & pick winner"]
+    Maj -- "No (tie / split)" --> JudgeM["1-shot Internal Math Verification Judge"]
+    Mode -- General --> JudgeG["1-shot Internal Listwise Critic Judge"]
+    Cancel --> Out["Return Winning Response"]
+    JudgeM --> Out
+    JudgeG --> Out
+    Single --> Out
+    SingleCont --> Out
+```
+
+Key properties:
+
+- **Adaptive CAST-route gating (`ttc-cast-routes`):** When a CAST control vector is loaded, branch 0
+  prefills the prompt once and latches its CAST route. Parallel branches `1..N-1` are forked **only**
+  when the latched route matches `ttc-cast-routes`; ordinary prompts stay at `N = 1` with zero extra
+  decode cost.
+- **Elastic admission (`ttc-elastic`):** Live scheduler load and free KV pages dynamically clamp `N`
+  (capped to `N <= 2` below 30% free KV, dropped to `N = 1` below 15% free KV). `max-ttc-seqs` sets
+  a lightweight decode-slot ceiling for TTC branches without inflating the `max-num-seqs` KV
+  reservation.
+- **Early cancellation (`ttc-early-cancel`):** In `math` mode, normalized `\boxed{...}` /
+  `\fbox{...}` / `FINAL ANSWER:` extractions are checked as branches finish. As soon as a strict
+  majority (`>= N/2 + 1`) forms, still-running sibling branches are cancelled immediately and the
+  cleanest winning branch (`Finish::Stop`, then shortest) is returned. Ties and `general` prompts
+  use a single internal judge pass.
+- **Zero-KV `</think>`-exit:** Independently of TTC, a loaded CAST control vector can enable
+  `cast.think_exit` (and per-effort `cast.think_exit_by_effort`) in its sidecar `.json` to apply a
+  commit-only sampler logit boost to `</think>` once the thinking budget is reached, with zero extra
+  KV traffic.
+
+### Example YAML configuration (CAST-gated TTC)
+
+Add these keys under `models.<name>:` alongside your `control-vector`:
+
+```yaml
+    control-vector: /srv/models/cast-v3.gguf
+    ttc-default-mode: auto
+    ttc-max-n: 4
+    max-ttc-seqs: 16
+    ttc-elastic: true
+    ttc-early-cancel: true
+    ttc-cast-routes: deep_reasoning,ml_research_ideation,code_tech
+```
+
+| Key / CLI flag | Default | Description |
+|---|---|---|
+| `ttc-default-mode` | `off` | `off` \| `auto` \| `math` \| `general` |
+| `ttc-max-n` | `1` | Parallel branch ceiling (`1..16`) |
+| `max-ttc-seqs` | `0` (auto: `2 × max-num-seqs`) | Lightweight decode-slot ceiling for TTC branches (`0..256`) |
+| `ttc-elastic` | `true` | Dynamically clamp `N` under live concurrency and KV headroom |
+| `ttc-early-cancel` | `true` | Cancel running sibling branches once a strict math majority forms |
+| `ttc-cast-routes` | *(empty = all)* | Comma-separated CAST route names that trigger parallel branching |
+| `ttc-effort-n` | *(unset)* | Optional per-`reasoning_effort` map, e.g. `low=1,medium=2,high=4,xhigh=8` |
+
+Per-request overrides are supported via the `"ttc"` JSON object in `/v1/chat/completions` or
+`X-TTC-N`, `X-TTC-Mode`, `X-TTC-Elastic`, and `X-TTC-Early-Cancel` HTTP headers (precedence:
+JSON body > HTTP headers > server defaults).
+
 ## Build from source
 
 You need Linux, git, a C++20 compiler, CMake 3.21+, Ninja and ROCm (`hipcc`).
