@@ -146,6 +146,10 @@ void BatchBuilder::carve(Set& s, char* h) {
     /* Each sequence's words for the plugin, carved only when the program declared a bound. */
     pair(&s.h_pw,    &s.d_pw,    pw_cap_ ? S * pw_cap_ : 0);
     pair(&s.h_pwcu,  &s.d_pwcu,  pw_cap_ ? S + 1 : 0);
+    static_assert(sizeof(AdvCvecInit) % sizeof(int32_t) == 0, "AdvCvecInit must be int32-aligned");
+    pair(&s.h_cvec_init, &s.d_cvec_init,
+         proj_on_handle_ != RAD_NULL_HANDLE
+             ? S * (int64_t)(sizeof(AdvCvecInit) / sizeof(int32_t)) : 0);
     /* Host-only (derived metadata is copied into the planned arena), but carved on both sides to
      * keep device offsets equal to host offsets. */
     {
@@ -417,6 +421,7 @@ int BatchBuilder::layout(Program& prog, const Config& cfg) {
     /* ------------------------------------------------------------ derived buffers */
     derived_.clear();
     derived_bytes_ = 0;
+    proj_on_handle_ = RAD_NULL_HANDLE;
     for (size_t bi = 1; bi < prog.buffers.size(); ++bi) {
         BufferInfo& b = prog.buffers[bi];
         if (b.decl.kind != RAD_BUF_DERIVED) continue;
@@ -453,6 +458,8 @@ int BatchBuilder::layout(Program& prog, const Config& cfg) {
         d.capacity = n;
         d.buf = &b;
         d.off = derived_bytes_;
+        if (std::strcmp(d.name, "projection_on_rows") == 0 && proj_on_handle_ == RAD_NULL_HANDLE)
+            proj_on_handle_ = d.handle;
 
         /* `conv_state_index` reads a rolling window, and conv groups may differ in depth, so the
          * buffer names its group; 0 means the only conv group. With several conv groups and no
@@ -616,7 +623,7 @@ void BatchBuilder::fini() {
 
 /* ------------------------------------------------------------------ derivations */
 int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int64_t n_out,
-                                  const int32_t*& tail) {
+                                  const int32_t*& tail, int32_t step) {
     if (derived_.empty()) return RAD_OK;
 
     DeriveInput in;
@@ -630,6 +637,7 @@ int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int64_t n_out,
     in.n_tok = plan.n_tok;
     in.n_seq = (int64_t)plan.e.size();
     in.state_chunk = geo_.state_chunk;
+    in.step = step;
 
     /* derived_ is sorted by (derivation, group), so an entry matching the previous one on both
      * reuses its result. Different groups never share. */
@@ -1007,6 +1015,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         s.h_rows[2 * max_seqs_ + i] = e.dev_out;
         s.h_rows[3 * max_seqs_ + i] = e.dev_aux;
     }
+    const CvecGate cvec_g = cvec_gate_from_env();
     for (int64_t i = 0; i < n_seq; ++i) {
         const StepEntry& e = plan.e[(size_t)i];
         /* The advance indexes the card's max_seqs StepSlots by this. */
@@ -1056,7 +1065,14 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
             if (ls >= 0 && e.n_tokens > 0) lora_rows = true;
         }
         /* The same rows derive.cpp's projection_on_rows sets (RadBatch::control_vector). */
-        if (cvec_entry_has_active_rows(e, cvec_gate_from_env())) cvec_rows = 1;
+        if (cvec_entry_has_active_rows(e, cvec_g)) cvec_rows = 1;
+        if (s.h_cvec_init) {
+            AdvCvecInit* ci = reinterpret_cast<AdvCvecInit*>(s.h_cvec_init);
+            if (plan.draft_pass == 0 && !e.dev && e.produces_token)
+                cvec_fill_init(e, cvec_g, &ci[i]);
+            else
+                ci[i] = AdvCvecInit{};
+        }
         /* Rotary position of each row at its own position (draft-head rows rotate at the index
          * they write, not the token they embed). Three planes of n_tok. */
         if (mm_on_) {
@@ -1296,7 +1312,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
 
     /* Derivations read the host staging: after the fills, before the event. */
     const int32_t* tail = nullptr;
-    RAD_TRY_NULL(run_derivations(plan, s, n_out, tail));
+    RAD_TRY_NULL(run_derivations(plan, s, n_out, tail, step));
 
     /* ---------------------------------------------------------- encoder rows
      * Behind the slab on every rank's stream. Rank 0 gets the staged rows, the others zeros, so the
@@ -1470,6 +1486,15 @@ AdvanceArgs BatchBuilder::advance_args(int rank) const {
     if (mm_on_) {
         a.rope_off   = off(s.d_rope);
         a.rope_pitch = (int32_t)last_n_tok_;
+    }
+    const CvecGate cg = cvec_gate_from_env();
+    if (cg.cast_mode) {
+        if (s.d_cvec_init) a.cvec_init_off = off(s.d_cvec_init);
+        if (proj_on_handle_ != RAD_NULL_HANDLE && ranks_[(size_t)rank].prog &&
+            (size_t)proj_on_handle_ < ranks_[(size_t)rank].prog->buffers.size()) {
+            a.proj_on = static_cast<int32_t*>(
+                ranks_[(size_t)rank].prog->buffers[proj_on_handle_].ptr);
+        }
     }
     return a;
 }

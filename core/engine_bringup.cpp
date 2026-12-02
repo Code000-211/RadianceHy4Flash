@@ -1217,7 +1217,7 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
      * declare only (the direction table never changes); the per-request switch rides the derived
      * mask, not this struct. */
     if (cvec_.loaded() && rank >= 0 && rank < (int) cvec_views_.size() &&
-        cvec_views_[(size_t) rank].dir)
+        (cvec_views_[(size_t) rank].dir || cvec_views_[(size_t) rank].tgate_tbl))
         bc.cvec = &cvec_views_[(size_t) rank];
     return bc;
 }
@@ -1686,12 +1686,20 @@ int Engine::declare() {
         const char* mode_name = cvec_.mode == RAD_CVEC_MODE_CAST ? "cast"
                               : cvec_.mode == RAD_CVEC_MODE_ADD  ? "add"
                                                                  : "project";
-        cvec_set_cast_mode(cvec_.is_cast(), cvec_.cast_think_after);
-        RAD_INFO("control vectors: %s: mode=%s, %lld directions of %lld%s, layers %d..%d, scale %.3f -- "
+        cvec_set_cast_mode(cvec_.is_cast() || cvec_.has_token_gates(),
+                           cvec_.cast_think_after, cvec_.is_cast());
+        const std::string tgate_note =
+            cvec_.has_token_gates()
+                ? (", token_gates=" + std::to_string(cvec_.tgate_n_gates) +
+                   " @L" + std::to_string(cvec_.tgate_gate_layer) +
+                   " -> L" + std::to_string(cvec_.tgate_first) + ".." +
+                   std::to_string(cvec_.tgate_last))
+                : "";
+        RAD_INFO("control vectors: %s: mode=%s, %lld directions of %lld%s, layers %d..%d, scale %.3f%s -- "
                  "default %s%s",
                  cvec_.path.c_str(), mode_name, (long long) cvec_.n_dirs,
                  (long long) cvec_.n_embd, rank_note.c_str(),
-                 cvec_.first, cvec_.last, (double) cvec_.user_scale,
+                 cvec_.first, cvec_.last, (double) cvec_.user_scale, tgate_note.c_str(),
                  default_on ? "ON" : "off",
                  default_on ? " (--control-vector on; a request can still say false)"
                             : " until a request asks for it (the dashboard's switch, or a request's "
@@ -1701,7 +1709,7 @@ int Engine::declare() {
                "requests opt in");
     } else {
         cvec_default_.store(false);
-        cvec_set_cast_mode(false, 24);
+        cvec_set_cast_mode(false, 24, true);
     }
 
     /* Declare once per rank (rank and world_size in RadBuildCtx; the plugin declares dimensions
@@ -2295,7 +2303,7 @@ int Engine::plan() {
         /* The direction table was allocated in declare(); it is not part of the program, and
          * claiming its bytes back keeps a deployment that offers a vector planning against the
          * same card as one that does not (VramFacts::held_out). */
-        const int64_t cvec_bytes = cvec_.loaded() ? (int64_t) cvec_.dir.size() * 4 : 0;
+        const int64_t cvec_bytes = cvec_.loaded() ? control_vector_device_bytes(cvec_) : 0;
         for (VramFacts& f : facts) f.held_out = cvec_bytes;
         /* In a fleet of several models the fleet grants this engine its part of each card
          * (fleet/broker.h); everything after splits the grant as it would the card. The free

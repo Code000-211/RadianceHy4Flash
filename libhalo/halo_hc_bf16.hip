@@ -370,6 +370,457 @@ void hc_add_kernel(unsigned short* __restrict__ h, const float* __restrict__ v,
     for (long i = threadIdx.x; i < n; i += kThreads) hp[i] = f2bf(bf2f(hp[i]) + rscale * vs[i]);
 }
 
+/* ============================================================== hc_token_gate_eval
+ *
+ * CAST v2/v3 Variant A per-token soft-ramp multi-gate evaluator: runs on gate_layer BEFORE any
+ * steering on gate_layer. One workgroup per (gate g, row r). Zero D2H syncs. */
+__global__ __launch_bounds__(kThreads)
+void hc_token_gate_eval_kernel(const unsigned short* __restrict__ h,
+                               const float* __restrict__ gtbl,
+                               const float* __restrict__ gcfg,
+                               const int32_t* __restrict__ on,
+                               float* __restrict__ row_gates,
+                               long rows, long n, int hc, long hrow,
+                               int n_gates, long rgrow,
+                               int eval_mask, int raw_mode) {
+    const int g = (int)blockIdx.x;
+    const long r = (long)blockIdx.y;
+    if (g >= n_gates || r >= rows) return;
+    if (((eval_mask >> g) & 1) == 0) return;
+
+    const int32_t flag = on[r];
+    const int phase = flag & 0xF;
+    const float* cfg = gcfg + (long)g * 5;
+    const int pmask = (int)cfg[4];
+    if (phase < 2 || phase > 4) {
+        if (threadIdx.x == 0) row_gates[r * rgrow + g] = 0.0f;
+        return;
+    }
+    if (pmask <= 0 || ((pmask >> (phase - 2)) & 1) == 0) {
+        if (threadIdx.x == 0) row_gates[r * rgrow + g] = raw_mode ? -1.0f : 0.0f;
+        return;
+    }
+
+    const long hn = (long)hc * n;
+    const unsigned short* hp = h + r * hrow;
+    const float* mu = gtbl + (long)g * hn;
+    const float* c  = gtbl + (long)(n_gates + g) * hn;
+
+    float ss = 0.0f;
+    float dot = 0.0f;
+    for (long j = threadIdx.x; j < hn; j += kThreads) {
+        const float d = bf2f(hp[j]) - mu[j];
+        ss  += d * d;
+        dot += d * c[j];
+    }
+    __shared__ float s_ss[kWaves];
+    __shared__ float s_dot[kWaves];
+    const float wss  = halo_wave_sum(ss);
+    const float wdot = halo_wave_sum(dot);
+    if ((threadIdx.x % kWave) == 0) {
+        const int wid = threadIdx.x / kWave;
+        s_ss[wid]  = wss;
+        s_dot[wid] = wdot;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot_ss = 0.0f, tot_dot = 0.0f;
+        for (int k = 0; k < kWaves; ++k) {
+            tot_ss  += s_ss[k];
+            tot_dot += s_dot[k];
+        }
+        const float inv_norm = rsqrtf(tot_ss + 1e-12f);
+        const float s      = tot_dot * inv_norm;
+        const float tau_lo = cfg[0];
+        const float tau_hi = cfg[1];
+        const float gscale = cfg[2];
+        const float gsign  = cfg[3];
+        const float v      = gsign * s;
+        float e_raw;
+        if (tau_hi > tau_lo) {
+            const float t = (v - tau_lo) / (tau_hi - tau_lo);
+            e_raw = fminf(fmaxf(t, 0.0f), 1.0f);
+        } else {
+            e_raw = (v >= tau_lo) ? 1.0f : 0.0f;
+        }
+        row_gates[r * rgrow + g] = raw_mode ? e_raw : (e_raw * gscale);
+    }
+}
+
+/* ============================================================== hc_token_gate_pid
+ *
+ * CAST v3 DFly2-safe card-side rolling-window leaky-PID controller.
+ * One block per (seq i, gate g). */
+__global__ __launch_bounds__(1)
+void hc_token_gate_pid_kernel(float* __restrict__ row_gates,
+                              const float* __restrict__ pid_cfg,
+                              const float* __restrict__ gcfg,
+                              const int32_t* __restrict__ on,
+                              const int32_t* __restrict__ cu,
+                              const int32_t* __restrict__ num_accepted,
+                              float* __restrict__ pid_state,
+                              long rows, int n_gates, int max_slots, int pid_hist,
+                              long rgrow, long psrow, int eval_mask) {
+    const int i = (int)blockIdx.x;
+    const int g = (int)blockIdx.y;
+    if (g >= n_gates) return;
+    if (((eval_mask >> g) & 1) == 0) return;
+
+    const int32_t row0 = cu[i];
+    const int32_t row1 = cu[i + 1];
+    if (row0 < 0 || row0 >= row1 || row0 >= rows) return;
+    const int32_t rend = (row1 < rows) ? row1 : (int32_t)rows;
+    const int32_t f0 = on[row0];
+    const int32_t fl = on[rend - 1];
+    if ((f0 & 0xF) < 2 && (fl & 0xF) < 2) return;
+    const int32_t active_flag = ((f0 & 0xF) >= 2) ? f0 : fl;
+    if ((active_flag & 0xF) > 4) return;
+    const int32_t slot = (active_flag >> 8) & 0xFFF;
+    if (slot < 0 || slot >= max_slots) return;
+
+    const float* cfg = pid_cfg + (long)g * 5;
+    const float kp = cfg[0], ki = cfg[1], kd = cfg[2], gamma = cfg[3], i_max = cfg[4];
+    const float gscale = gcfg[(long)g * 5 + 2];
+
+    const int32_t n_acc = num_accepted ? num_accepted[i] : 1;
+    int32_t prev_idx = n_acc - 1;
+    if (prev_idx < 0) prev_idx = 0;
+    if (prev_idx >= pid_hist) prev_idx = pid_hist - 1;
+
+    float* hist = pid_state + (long)slot * psrow + (long)g * pid_hist * 2;
+    float I_prev = hist[(long)prev_idx * 2 + 0];
+    float e_prev = hist[(long)prev_idx * 2 + 1];
+    const int32_t q_len = rend - row0;
+    const bool is_prefill_chunk = ((f0 & 0x20) != 0) || ((fl & 0x20) != 0) ||
+                                  ((f0 & 0xF) < 2) || (q_len > pid_hist);
+
+    for (int32_t j = 0; j < q_len; ++j) {
+        const int32_t r = row0 + j;
+        const int32_t flg = on[r];
+        if (flg & 0x10) { I_prev = 0.0f; e_prev = 0.0f; }
+        const int32_t ph = flg & 0xF;
+        float* cell = row_gates + (long)r * rgrow + g;
+        const float e_t = *cell;
+        if (ph < 2 || ph > 4 || e_t < 0.0f) {
+            *cell = 0.0f;
+            if (!is_prefill_chunk && j < pid_hist) {
+                hist[(long)j * 2 + 0] = I_prev;
+                hist[(long)j * 2 + 1] = e_prev;
+            }
+            continue;
+        }
+        const float u_t = kp * e_t + ki * I_prev + kd * (e_t - e_prev);
+        const float I_next = fminf(fmaxf(gamma * I_prev + e_t, 0.0f), i_max);
+        const float alpha = fminf(fmaxf(u_t, 0.0f), 1.0f) * gscale;
+        *cell = alpha;
+        I_prev = I_next;
+        e_prev = e_t;
+        if (!is_prefill_chunk && j < pid_hist) {
+            hist[(long)j * 2 + 0] = I_next;
+            hist[(long)j * 2 + 1] = e_t;
+        }
+    }
+    if (is_prefill_chunk) {
+        hist[0] = I_prev;
+        hist[1] = e_prev;
+    }
+}
+
+/* ============================================================== hc_token_gate_add
+ *
+ * CAST v2/v3 multi-gate steering: early-exits without touching `h` or `v` when
+ * all masked row_gates[r, 0..K-1] are 0.0f. Supports additive (mode=0), norm_preserving (mode=1),
+ * and clamped_norm_preserving (mode=2) with Wave32 single-pass register caching (n <= 4096)
+ * and 2-pass fallback (n > 4096). */
+__global__ __launch_bounds__(kThreads)
+void hc_token_gate_add_kernel(unsigned short* __restrict__ h,
+                              const float* __restrict__ v,
+                              const float* __restrict__ row_gates,
+                              const float* __restrict__ gsteer,
+                              long rows, long n, int hc, long hrow,
+                              int n_gates, long rgrow, float scale,
+                              int gate_mask) {
+    const long r = (long)blockIdx.y;
+    if (r >= rows) return;
+    const float* rg = row_gates + r * rgrow;
+    float alpha[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES];
+    bool any = false;
+    bool any_np = false;
+    #pragma unroll
+    for (int g = 0; g < RAD_CONTROL_VECTOR_MAX_TOKEN_GATES; ++g) {
+        float ag = 0.0f;
+        if (g < n_gates && ((gate_mask >> g) & 1) != 0) {
+            const float active = gsteer ? gsteer[(long)g * 4 + 0] : 1.0f;
+            if (active != 0.0f) ag = rg[g];
+        }
+        alpha[g] = ag;
+        if (ag != 0.0f) {
+            any = true;
+            if (gsteer && (int)gsteer[(long)g * 4 + 1] != 0) any_np = true;
+        }
+    }
+    if (!any) return;
+
+    const long s = (long)blockIdx.x;
+    unsigned short* hp = h + r * hrow + s * n;
+
+    if (!any_np) {
+        for (long i = threadIdx.x; i < n; i += kThreads) {
+            float delta = 0.0f;
+            #pragma unroll
+            for (int g = 0; g < RAD_CONTROL_VECTOR_MAX_TOKEN_GATES; ++g) {
+                if (g < n_gates && alpha[g] != 0.0f)
+                    delta += alpha[g] * v[((long)g * hc + s) * n + i];
+            }
+            hp[i] = f2bf(bf2f(hp[i]) + scale * delta);
+        }
+        return;
+    }
+
+    constexpr int kMaxReg = 16;
+    __shared__ float s_red[3 * kWaves];
+
+    if (n <= (long)kMaxReg * kThreads) {
+        float h_reg[kMaxReg];
+        float ss = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < kMaxReg; ++k) {
+            const long i = threadIdx.x + (long)k * kThreads;
+            float hv = (i < n) ? bf2f(hp[i]) : 0.0f;
+            h_reg[k] = hv;
+            ss += hv * hv;
+        }
+        const float wss = halo_wave_sum(ss);
+        if ((threadIdx.x % kWave) == 0) s_red[threadIdx.x / kWave] = wss;
+        __syncthreads();
+        __shared__ float s_ss_tot;
+        if (threadIdx.x == 0) {
+            float tot = 0.0f;
+            for (int w = 0; w < kWaves; ++w) tot += s_red[w];
+            s_ss_tot = tot;
+        }
+        __syncthreads();
+        if (s_ss_tot <= 1e-24f) return;
+
+        bool modified = false;
+        for (int g = 0; g < n_gates; ++g) {
+            const float frac = scale * alpha[g];
+            if (fabsf(frac) <= 1e-12f) continue;
+            const float* vg = v + ((long)g * hc + s) * n;
+            const int mode = gsteer ? (int)gsteer[(long)g * 4 + 1] : 0;
+            if (mode == 0) {
+                #pragma unroll
+                for (int k = 0; k < kMaxReg; ++k) {
+                    const long i = threadIdx.x + (long)k * kThreads;
+                    if (i < n) h_reg[k] += frac * vg[i];
+                }
+                modified = true;
+                continue;
+            }
+            float cur_ss = 0.0f, hv_dot = 0.0f, vv = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < kMaxReg; ++k) {
+                const long i = threadIdx.x + (long)k * kThreads;
+                const float hv = h_reg[k];
+                const float vi = (i < n) ? vg[i] : 0.0f;
+                cur_ss += hv * hv;
+                hv_dot += hv * vi;
+                vv     += vi * vi;
+            }
+            const float w0 = halo_wave_sum(cur_ss);
+            const float w1 = halo_wave_sum(hv_dot);
+            const float w2 = halo_wave_sum(vv);
+            if ((threadIdx.x % kWave) == 0) {
+                const int wid = threadIdx.x / kWave;
+                s_red[wid]              = w0;
+                s_red[kWaves + wid]     = w1;
+                s_red[2 * kWaves + wid] = w2;
+            }
+            __syncthreads();
+            __shared__ float s_a, s_b, s_t_ss, s_step_frac;
+            __shared__ int s_skip, s_recompute;
+            if (threadIdx.x == 0) {
+                float t_ss = 0.0f, t_hv = 0.0f, t_vv = 0.0f;
+                for (int w = 0; w < kWaves; ++w) {
+                    t_ss += s_red[w];
+                    t_hv += s_red[kWaves + w];
+                    t_vv += s_red[2 * kWaves + w];
+                }
+                s_skip = 1;
+                s_recompute = 0;
+                if (t_ss > 1e-24f && t_vv > 1e-24f) {
+                    const float ss_d = frac * frac * t_vv;
+                    const float dot_hd = frac * t_hv;
+                    if (ss_d > 1e-24f) {
+                        float step_frac = 1.0f;
+                        if (mode == 2) {
+                            const float h_norm = sqrtf(t_ss);
+                            const float L_d = sqrtf(ss_d);
+                            const float p = dot_hd / L_d;
+                            const float target = gsteer[(long)g * 4 + 2];
+                            const bool is_cos  = gsteer[(long)g * 4 + 3] != 0.0f;
+                            const float t_star = is_cos ? (target * h_norm) : target;
+                            step_frac = fminf(1.0f, fmaxf(0.0f, (t_star - p) / L_d));
+                        }
+                        if (step_frac > 1e-12f) {
+                            const float new_ss = t_ss + 2.0f * step_frac * dot_hd + step_frac * step_frac * ss_d;
+                            if (new_ss <= 1e-4f * fmaxf(t_ss, step_frac * step_frac * ss_d)) {
+                                s_t_ss = t_ss;
+                                s_step_frac = step_frac;
+                                s_recompute = 1;
+                            } else if (new_ss > 1e-24f) {
+                                s_a = sqrtf(t_ss) * rsqrtf(new_ss);
+                                s_b = s_a * step_frac * frac;
+                                s_skip = 0;
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            if (s_recompute) {
+                float ss_u = 0.0f;
+                const float sf = s_step_frac * frac;
+                #pragma unroll
+                for (int k = 0; k < kMaxReg; ++k) {
+                    const long i = threadIdx.x + (long)k * kThreads;
+                    const float u = (i < n) ? (h_reg[k] + sf * vg[i]) : 0.0f;
+                    ss_u += u * u;
+                }
+                const float wu = halo_wave_sum(ss_u);
+                if ((threadIdx.x % kWave) == 0) s_red[threadIdx.x / kWave] = wu;
+                __syncthreads();
+                if (threadIdx.x == 0) {
+                    float u_tot = 0.0f;
+                    for (int w = 0; w < kWaves; ++w) u_tot += s_red[w];
+                    if (u_tot > 1e-24f) {
+                        s_a = sqrtf(s_t_ss) * rsqrtf(u_tot);
+                        s_b = s_a * sf;
+                        s_skip = 0;
+                    }
+                }
+                __syncthreads();
+            }
+            if (!s_skip) {
+                const float ca = s_a, cb = s_b;
+                #pragma unroll
+                for (int k = 0; k < kMaxReg; ++k) {
+                    const long i = threadIdx.x + (long)k * kThreads;
+                    if (i < n) h_reg[k] = ca * h_reg[k] + cb * vg[i];
+                }
+                modified = true;
+            }
+        }
+        if (modified) {
+            #pragma unroll
+            for (int k = 0; k < kMaxReg; ++k) {
+                const long i = threadIdx.x + (long)k * kThreads;
+                if (i < n) hp[i] = f2bf(h_reg[k]);
+            }
+        }
+    } else {
+        /* Clean 2-pass fallback for n > 4096. */
+        for (int g = 0; g < n_gates; ++g) {
+            const float frac = scale * alpha[g];
+            if (fabsf(frac) <= 1e-12f) continue;
+            const float* vg = v + ((long)g * hc + s) * n;
+            const int mode = gsteer ? (int)gsteer[(long)g * 4 + 1] : 0;
+            if (mode == 0) {
+                for (long i = threadIdx.x; i < n; i += kThreads)
+                    hp[i] = f2bf(bf2f(hp[i]) + frac * vg[i]);
+                __syncthreads();
+                continue;
+            }
+            float cur_ss = 0.0f, hv_dot = 0.0f, vv = 0.0f;
+            for (long i = threadIdx.x; i < n; i += kThreads) {
+                const float hv = bf2f(hp[i]);
+                const float vi = vg[i];
+                cur_ss += hv * hv;
+                hv_dot += hv * vi;
+                vv     += vi * vi;
+            }
+            const float w0 = halo_wave_sum(cur_ss);
+            const float w1 = halo_wave_sum(hv_dot);
+            const float w2 = halo_wave_sum(vv);
+            if ((threadIdx.x % kWave) == 0) {
+                const int wid = threadIdx.x / kWave;
+                s_red[wid]              = w0;
+                s_red[kWaves + wid]     = w1;
+                s_red[2 * kWaves + wid] = w2;
+            }
+            __syncthreads();
+            __shared__ float s_a, s_b, s_t_ss, s_step_frac;
+            __shared__ int s_skip, s_recompute;
+            if (threadIdx.x == 0) {
+                float t_ss = 0.0f, t_hv = 0.0f, t_vv = 0.0f;
+                for (int w = 0; w < kWaves; ++w) {
+                    t_ss += s_red[w];
+                    t_hv += s_red[kWaves + w];
+                    t_vv += s_red[2 * kWaves + w];
+                }
+                s_skip = 1;
+                s_recompute = 0;
+                if (t_ss > 1e-24f && t_vv > 1e-24f) {
+                    const float ss_d = frac * frac * t_vv;
+                    const float dot_hd = frac * t_hv;
+                    if (ss_d > 1e-24f) {
+                        float step_frac = 1.0f;
+                        if (mode == 2) {
+                            const float h_norm = sqrtf(t_ss);
+                            const float L_d = sqrtf(ss_d);
+                            const float p = dot_hd / L_d;
+                            const float target = gsteer[(long)g * 4 + 2];
+                            const bool is_cos  = gsteer[(long)g * 4 + 3] != 0.0f;
+                            const float t_star = is_cos ? (target * h_norm) : target;
+                            step_frac = fminf(1.0f, fmaxf(0.0f, (t_star - p) / L_d));
+                        }
+                        if (step_frac > 1e-12f) {
+                            const float new_ss = t_ss + 2.0f * step_frac * dot_hd + step_frac * step_frac * ss_d;
+                            if (new_ss <= 1e-4f * fmaxf(t_ss, step_frac * step_frac * ss_d)) {
+                                s_t_ss = t_ss;
+                                s_step_frac = step_frac;
+                                s_recompute = 1;
+                            } else if (new_ss > 1e-24f) {
+                                s_a = sqrtf(t_ss) * rsqrtf(new_ss);
+                                s_b = s_a * step_frac * frac;
+                                s_skip = 0;
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            if (s_recompute) {
+                float ss_u = 0.0f;
+                const float sf = s_step_frac * frac;
+                for (long i = threadIdx.x; i < n; i += kThreads) {
+                    const float u = bf2f(hp[i]) + sf * vg[i];
+                    ss_u += u * u;
+                }
+                const float wu = halo_wave_sum(ss_u);
+                if ((threadIdx.x % kWave) == 0) s_red[threadIdx.x / kWave] = wu;
+                __syncthreads();
+                if (threadIdx.x == 0) {
+                    float u_tot = 0.0f;
+                    for (int w = 0; w < kWaves; ++w) u_tot += s_red[w];
+                    if (u_tot > 1e-24f) {
+                        s_a = sqrtf(s_t_ss) * rsqrtf(u_tot);
+                        s_b = s_a * sf;
+                        s_skip = 0;
+                    }
+                }
+                __syncthreads();
+            }
+            if (!s_skip) {
+                const float ca = s_a, cb = s_b;
+                for (long i = threadIdx.x; i < n; i += kThreads)
+                    hp[i] = f2bf(ca * bf2f(hp[i]) + cb * vg[i]);
+            }
+            __syncthreads();
+        }
+    }
+}
+
 /* A wave's dot product of the LDS vector with a contiguous bf16 row, using 512-byte loads but
 
 /* hc_read, its scratch sizing and mtp_enter are the rest of libr4d's r4d_hc_bf16.hip:
@@ -491,4 +942,110 @@ extern "C" int halo_rad_hc_add(const RadArgs* a, RadStream stream) {
                     0, (unsigned short*)h->data, (const float*)v->data,
                     (const int32_t*)on->data, (long)rows, (long)n, (long)hrow,
                     (float)halo_getf(a, "scale", 1.0), (long)vsep);
+}
+
+extern "C" int halo_rad_hc_token_gate_eval(const RadArgs* a, RadStream stream) {
+    const RadTensor* h         = halo_opt(a, 0);
+    const RadTensor* gtbl      = halo_opt(a, 1);
+    const RadTensor* gcfg      = halo_opt(a, 2);
+    const RadTensor* on        = halo_opt(a, 3);
+    const RadTensor* row_gates = halo_opt(a, 4);
+    if (!h || !gtbl || !gcfg || !on || !row_gates) return HALO_NO(RAD_E_INVAL);
+    HALO_DT(h, RAD_BF16); HALO_DT(gtbl, RAD_F32); HALO_DT(gcfg, RAD_F32);
+    HALO_DT(on, RAD_I32); HALO_DT(row_gates, RAD_F32);
+    long long rows = 0, n = 0, hc = 0, hrow = 0;
+    const int rc = hc_common(a, h, &rows, &n, &hc, &hrow);
+    if (rc != RAD_OK) return rc;
+    const int n_gates = (int)halo_geti_or(a, "n_gates", 0);
+    if (n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES) return HALO_NO(RAD_E_INVAL);
+    long long tblelems = 0, cfgrows = 0, onrows = 0, rgrows = 0;
+    if (halo_rows_pitch(gtbl, 1, &tblelems) < 0 || tblelems < 2LL * n_gates * hc * n)
+        return HALO_NO(RAD_E_STRIDE);
+    if (halo_rows_pitch(gcfg, 5, &cfgrows) < 0 || cfgrows < n_gates)
+        return HALO_NO(RAD_E_STRIDE);
+    if (halo_rows_pitch(on, 1, &onrows) < 0 || onrows < rows)
+        return HALO_NO(RAD_E_STRIDE);
+    const long long rgrow = halo_rows_pitch(row_gates, n_gates, &rgrows);
+    if (rgrow < 0 || rgrows < rows) return HALO_NO(RAD_E_STRIDE);
+    const int eval_mask = (int)halo_geti_or(a, "eval_mask", -1);
+    const int raw_mode  = (int)halo_geti_or(a, "raw_mode", 0);
+
+    return HALO_EMIT(stream, hc_token_gate_eval_kernel, dim3((unsigned)n_gates, (unsigned)rows),
+                    dim3(kThreads), 0, (const unsigned short*)h->data, (const float*)gtbl->data,
+                    (const float*)gcfg->data, (const int32_t*)on->data, (float*)row_gates->data,
+                    (long)rows, (long)n, (int)hc, (long)hrow, n_gates, (long)rgrow,
+                    eval_mask, raw_mode);
+}
+
+extern "C" int halo_rad_hc_token_gate_pid(const RadArgs* a, RadStream stream) {
+    const RadTensor* row_gates    = halo_opt(a, 0);
+    const RadTensor* pid_cfg      = halo_opt(a, 1);
+    const RadTensor* gcfg         = halo_opt(a, 2);
+    const RadTensor* on           = halo_opt(a, 3);
+    const RadTensor* cu           = halo_opt(a, 4);
+    const RadTensor* num_accepted = halo_opt(a, 5);
+    const RadTensor* pid_state    = halo_opt(a, 6);
+    if (!row_gates || !pid_cfg || !gcfg || !on || !cu || !pid_state)
+        return HALO_NO(RAD_E_INVAL);
+    HALO_DT(row_gates, RAD_F32); HALO_DT(pid_cfg, RAD_F32); HALO_DT(gcfg, RAD_F32);
+    HALO_DT(on, RAD_I32); HALO_DT(cu, RAD_I32); HALO_DT(pid_state, RAD_F32);
+    if (num_accepted) HALO_DT(num_accepted, RAD_I32);
+    const int n_gates   = (int)halo_geti_or(a, "n_gates", 0);
+    const int max_slots = (int)halo_geti_or(a, "max_slots", 0);
+    const int pid_hist  = (int)halo_geti_or(a, "pid_hist", RAD_CONTROL_VECTOR_PID_HIST);
+    if (n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES) return HALO_NO(RAD_E_INVAL);
+    if (max_slots < 1 || pid_hist < 1) return HALO_NO(RAD_E_INVAL);
+    long long rgrows = 0, psrows = 0, pcrows = 0, gcrows = 0, onrows = 0, curows = 0, narows = 0;
+    const long long rgrow = halo_rows_pitch(row_gates, n_gates, &rgrows);
+    const long long psrow = halo_rows_pitch(pid_state, (long long)n_gates * pid_hist * 2, &psrows);
+    if (rgrow < 0 || rgrows < 1) return HALO_NO(RAD_E_STRIDE);
+    if (halo_rows_pitch(cu, 1, &curows) < 0 || curows < 2) return HALO_NO(RAD_E_STRIDE);
+    const long long rows  = rgrows;
+    const long long n_seq = curows - 1;
+    if (psrow < 0 || psrows < max_slots) return HALO_NO(RAD_E_STRIDE);
+    if (halo_rows_pitch(pid_cfg, 5, &pcrows) < 0 || pcrows < n_gates) return HALO_NO(RAD_E_STRIDE);
+    if (halo_rows_pitch(gcfg, 5, &gcrows) < 0 || gcrows < n_gates) return HALO_NO(RAD_E_STRIDE);
+    if (halo_rows_pitch(on, 1, &onrows) < 0 || onrows < rows) return HALO_NO(RAD_E_STRIDE);
+    if (num_accepted && (halo_rows_pitch(num_accepted, 1, &narows) < 0 || narows < n_seq))
+        return HALO_NO(RAD_E_STRIDE);
+    const int eval_mask = (int)halo_geti_or(a, "eval_mask", -1);
+
+    return HALO_EMIT(stream, hc_token_gate_pid_kernel, dim3((unsigned)n_seq, (unsigned)n_gates), dim3(1), 0,
+                     (float*)row_gates->data, (const float*)pid_cfg->data, (const float*)gcfg->data,
+                     (const int32_t*)on->data, (const int32_t*)cu->data,
+                     num_accepted ? (const int32_t*)num_accepted->data : nullptr,
+                     (float*)pid_state->data, (long)rows, n_gates, max_slots,
+                     pid_hist, (long)rgrow, (long)psrow, eval_mask);
+}
+
+extern "C" int halo_rad_hc_token_gate_add(const RadArgs* a, RadStream stream) {
+    const RadTensor* h         = halo_opt(a, 0);
+    const RadTensor* v         = halo_opt(a, 1);
+    const RadTensor* row_gates = halo_opt(a, 2);
+    const RadTensor* gsteer    = halo_opt(a, 3);
+    if (!h || !v || !row_gates) return HALO_NO(RAD_E_INVAL);
+    HALO_DT(h, RAD_BF16); HALO_DT(v, RAD_F32); HALO_DT(row_gates, RAD_F32);
+    if (gsteer) HALO_DT(gsteer, RAD_F32);
+    long long rows = 0, n = 0, hc = 0, hrow = 0;
+    const int rc = hc_common(a, h, &rows, &n, &hc, &hrow);
+    if (rc != RAD_OK) return rc;
+    const int n_gates = (int)halo_geti_or(a, "n_gates", 0);
+    if (n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES) return HALO_NO(RAD_E_INVAL);
+    long long vrows = 0, rgrows = 0;
+    if (halo_rows_pitch(v, n, &vrows) < 0 || vrows < (long long)n_gates * hc)
+        return HALO_NO(RAD_E_STRIDE);
+    const long long rgrow = halo_rows_pitch(row_gates, n_gates, &rgrows);
+    if (rgrow < 0 || rgrows < rows) return HALO_NO(RAD_E_STRIDE);
+    if (gsteer) {
+        long long gsrows = 0;
+        if (halo_rows_pitch(gsteer, 4, &gsrows) < 0 || gsrows < n_gates)
+            return HALO_NO(RAD_E_STRIDE);
+    }
+    const int gate_mask = (int)halo_geti_or(a, "gate_mask", -1);
+
+    return HALO_EMIT(stream, hc_token_gate_add_kernel, dim3((unsigned)hc, (unsigned)rows),
+                    dim3(kThreads), 0, (unsigned short*)h->data, (const float*)v->data,
+                    (const float*)row_gates->data, gsteer ? (const float*)gsteer->data : nullptr,
+                    (long)rows, (long)n, (int)hc, (long)hrow,
+                    n_gates, (long)rgrow, (float)halo_getf(a, "scale", 1.0), gate_mask);
 }

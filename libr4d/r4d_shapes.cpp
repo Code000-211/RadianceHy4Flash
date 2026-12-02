@@ -686,12 +686,16 @@ extern "C" int r4d_shape_hc_add(const RadParam* p, int n_p, int operand, RadOpdD
 extern "C" int r4d_shape_hc_cast_route(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
     const int64_t nr = pi(p, n_p, "n_routes"), ms = pi(p, n_p, "max_slots");
+    const int64_t ood_rank = pi(p, n_p, "ood_rank", 0);
     const uint32_t D = dt_act(p, n_p, "dtype");
     const RadOpdDesc l[] = {
         opd(D, M, hc * n),
         opd((uint32_t) RAD_F32, (1 + nr) * hc * n + nr),
         opd_idx(M, 1, 1, 0),
         opd_idx(ms, 1, nr, 0),
+        ood_rank > 0 ? opd((uint32_t) RAD_F32, ood_rank, hc * n) : opd_none(),
+        opd_none(),
+        opd_none(),
     };
     R4D_PICK(l);
 }
@@ -706,6 +710,68 @@ extern "C" int r4d_shape_hc_cast_add(const RadParam* p, int n_p, int operand, Ra
         opd_idx(M, 1, 1, 0),
         opd_idx(ms, 1, nr, 0),
         opd_idx(nr * 3, 1, ne, 0),
+        opd_none(),
+    };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_hc_token_gate_eval(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t ng = pi(p, n_p, "n_gates");
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, hc * n),
+        opd((uint32_t) RAD_F32, 2 * ng * hc * n),
+        opd((uint32_t) RAD_F32, ng, 5),
+        opd_idx(M, 1, 1, 0),
+        opd((uint32_t) RAD_F32, M, ng),
+    };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_hc_token_gate_pid(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), ng = pi(p, n_p, "n_gates");
+    const int64_t ms = pi(p, n_p, "max_slots"), ph = pi(p, n_p, "pid_hist", 65);
+    const RadOpdDesc l[] = {
+        opd((uint32_t) RAD_F32, M, ng),
+        opd((uint32_t) RAD_F32, ng, 5),
+        opd((uint32_t) RAD_F32, ng, 5),
+        opd_idx(M, 1, 1, 0),
+        opd_idx(2, 1, M, -1, RAD_OPD_F_IDX_CU),
+        opd_idx(1, 1, ph, 1),
+        opd((uint32_t) RAD_F32, ms, ng, ph, 2),
+    };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_hc_token_gate_add(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t ng = pi(p, n_p, "n_gates");
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, hc * n),
+        opd((uint32_t) RAD_F32, ng * hc, n),
+        opd((uint32_t) RAD_F32, M, ng),
+        opd_none(),
+    };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_hc_cast_tgate_add(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t nr = pi(p, n_p, "n_routes"), ne = pi(p, n_p, "n_experts");
+    const int64_t ms = pi(p, n_p, "max_slots"), ng = pi(p, n_p, "n_gates");
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, hc * n),
+        opd((uint32_t) RAD_F32, ne * hc, n),
+        opd_idx(M, 1, 1, 0),
+        opd_idx(ms, 1, nr, 0),
+        opd_idx(nr * 3, 1, ne, 0),
+        opd((uint32_t) RAD_F32, ng * hc, n),
+        opd((uint32_t) RAD_F32, M, ng),
+        opd_none(),
+        opd_none(),
     };
     R4D_PICK(l);
 }

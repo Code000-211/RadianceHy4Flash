@@ -569,6 +569,50 @@ extern "C" int halo_shape_hc_add(const RadParam* p, int n_p, int operand, RadOpd
     HALO_PICK(l);
 }
 
+extern "C" int halo_shape_hc_token_gate_eval(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t ng = pi(p, n_p, "n_gates");
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, hc * n),
+        opd((uint32_t) RAD_F32, 2 * ng * hc * n),
+        opd((uint32_t) RAD_F32, ng, 5),
+        opd_idx(M, 1, 1, 0),
+        opd((uint32_t) RAD_F32, M, ng),
+    };
+    HALO_PICK(l);
+}
+
+extern "C" int halo_shape_hc_token_gate_pid(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t ng = pi(p, n_p, "n_gates");
+    const int64_t ms = pi(p, n_p, "max_slots");
+    const int64_t ph = pi_or(p, n_p, "pid_hist", RAD_CONTROL_VECTOR_PID_HIST);
+    const RadOpdDesc l[] = {
+        opd((uint32_t) RAD_F32, M, ng),
+        opd((uint32_t) RAD_F32, ng, 5),
+        opd((uint32_t) RAD_F32, ng, 5),
+        opd_idx(M, 1, 1, 0),
+        opd_idx(2, 1, 1, 0),
+        opd_idx(1, 1, 1, 0),
+        opd((uint32_t) RAD_F32, ms, ng * ph * 2),
+    };
+    HALO_PICK(l);
+}
+
+extern "C" int halo_shape_hc_token_gate_add(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t ng = pi(p, n_p, "n_gates");
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, hc * n),
+        opd((uint32_t) RAD_F32, ng * hc, n),
+        opd((uint32_t) RAD_F32, M, ng),
+        opd((uint32_t) RAD_F32, ng, 4),
+    };
+    HALO_PICK(l);
+}
+
 /* hc_write's operands with the all-reduce in front; `y` is also the message. */
 extern "C" int halo_shape_ar_hc_write(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     return halo_shape_hc_write(p, n_p, operand, out);

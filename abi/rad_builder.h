@@ -376,6 +376,36 @@ typedef struct RadControlVector {
     int64_t        cast_max_slots;    /* capacity of cast_seq_route (e.g. 256) */
     float          cast_min_margin;   /* min (top1 - top2) router margin; below -> -1 (stock fallback) */
     int32_t        _cast_pad;
+    /* CAST v2 Variant A per-token soft-ramp gate fields (non-null / nonzero only when
+     * tgate_n_gates > 0; trailing and zero-defaulted). Composable with sequence-latched CAST
+     * routing and standalone when cast_n_routes == 0. */
+    const float*   tgate_tbl;         /* device: packed [2 * tgate_n_gates * hc * n_embd] f32 ([mu, c]) */
+    const float*   tgate_cfg;         /* device: [tgate_n_gates, 5] f32 ({tau_lo, tau_hi, scale, sign, phase_mask}) */
+    const float*   tgate_dir;         /* device: [(tgate_last - tgate_first + 1), tgate_n_gates * hc, n_embd] f32 */
+    int64_t        tgate_gate_layer;  /* layer at which hc_token_gate_eval reads unsteered h */
+    int64_t        tgate_first;       /* inclusive first layer steered by hc_token_gate_add (>= tgate_gate_layer) */
+    int64_t        tgate_last;        /* inclusive last layer steered by hc_token_gate_add */
+    int64_t        tgate_n_gates;     /* number of independent per-token gates (0 = disabled, 1..8) */
+    float          tgate_scale;       /* global multiplier applied by hc_token_gate_add */
+    int32_t        _tgate_pad;
+    /* ---- CAST v3 trailing fields (offset >= 192; zero-defaulted = v1/v2 compat) ---- */
+    const int32_t* cast_expert_mode;     /* device [cast_n_experts] i32 (RAD_STEER_*) */
+    const float*   cast_expert_target;   /* device [n_layers, cast_n_experts, 4] f32 ecfg table */
+    const float*   cast_ood_basis;       /* device [cast_ood_rank, hc * n_embd] f32 */
+    const float*   cast_ood_whiten;      /* device [hc * n_embd] f32 (diag inv_std) or null */
+    float*         cast_route_trace;     /* device [cast_max_slots, 6] f32 {route,top1,top2,margin,ood_dist,abstained} */
+    int64_t        cast_ood_rank;        /* 0 = OOD basis disabled */
+    int64_t        cast_ood_whiten_mode; /* 0 = unit L2 (ood_norm=1), 1 = diag_inv_std (ood_norm=1), 2 = raw Mahalanobis (ood_norm=0) */
+    float          cast_ood_max_dist;    /* > 0 && finite -> OOD threshold (<= 0 = disabled) */
+    int32_t        _v3_pad0;
+    const int32_t* tgate_steer_mode;     /* device [tgate_n_gates] i32 (RAD_STEER_*) */
+    const float*   tgate_target;         /* device [n_layers, tgate_n_gates, 4] f32 gsteer table */
+    const float*   tgate_pid_cfg;        /* device [tgate_n_gates, 5] f32 {kp,ki,kd,gamma,i_max} */
+    float*         tgate_pid_state;      /* device [cast_max_slots, tgate_n_gates, 65, 2] f32 */
+    int64_t        tgate_has_pid;        /* 1 if any gate has non-default PID parameters */
+    int32_t        tgate_gate_layers[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES]; /* per-gate eval layer */
+    int32_t        tgate_gate_first[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES];  /* per-gate first layer */
+    int32_t        tgate_gate_last[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES];   /* per-gate last layer */
 } RadControlVector;
 
 /* ================================================================== weights */

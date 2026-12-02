@@ -204,10 +204,8 @@ static const RadParamSpec pAttnDense[] = {
     P_STR("dtype"),
     P_F64O("scale"),
     /* Selects the query-block height; a host-side bound on the cu_seqlens segments. Absent, the
-     * shim passes the total token count, a valid bound that picks the tall arm (speed only). A
-     * capacity, as libr4d's copy declares it: the sizing declare runs at a smaller max_tok and may
-     * declare a smaller bound than the real one the kernel was chosen with. */
-    { "max_seqlen", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_CAPACITY },
+     * shim passes the total token count, a valid bound that picks the tall arm (speed only). */
+    P_INTO("max_seqlen"),
     /* attn_paged's window over a segment's own positions (docs/OPS.md); 0 is none. */
     P_INTO("window"),
     /* cu_seqlens read in units that many rows apart, and blocks of `block` rows from a segment's
@@ -601,6 +599,43 @@ static const RadOperandSpec oHcProject[] = {
 };
 static const RadConstraint cHcProject[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+};
+static const RadParamSpec pHcTokenGateEval[] = {
+    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_gates"), P_STR("dtype"),
+    P_INTO("eval_mask"), P_INTO("raw_mode"),
+};
+static const RadOperandSpec oHcTokenGateEval[] = {
+    { "h", RAD_OPD_IN, 0 }, { "gtbl", RAD_OPD_IN, 0 }, { "gcfg", RAD_OPD_IN, 0 },
+    { "on", RAD_OPD_IN, 0 }, { "row_gates", RAD_OPD_OUT, 0 },
+};
+static const RadParamSpec pHcTokenGatePid[] = {
+    P_INT("M"), P_INT("n_gates"), P_INT("max_slots"), P_INTO("pid_hist"), P_INTO("eval_mask"),
+};
+static const RadOperandSpec oHcTokenGatePid[] = {
+    { "row_gates", RAD_OPD_INOUT, 0 },
+    { "pid_cfg", RAD_OPD_IN, 0 },
+    { "gcfg", RAD_OPD_IN, 0 },
+    { "on", RAD_OPD_IN, 0 },
+    { "cu", RAD_OPD_IN, 0 },
+    { "num_accepted", RAD_OPD_IN, RAD_OPD_F_OPTIONAL },
+    { "pid_state", RAD_OPD_INOUT, 0 },
+};
+static const RadParamSpec pHcTokenGateAdd[] = {
+    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_gates"), P_F64("scale"), P_STR("dtype"),
+    P_INTO("gate_mask"),
+};
+static const RadOperandSpec oHcTokenGateAdd[] = {
+    { "h", RAD_OPD_INOUT, 0 }, { "v", RAD_OPD_IN, 0 }, { "row_gates", RAD_OPD_IN, 0 },
+    { "gsteer", RAD_OPD_IN, RAD_OPD_F_OPTIONAL },
+};
+static const RadConstraint cHcTokenGate[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 2), C_LE("hc", 8),
+    C_GE("n_gates", 1), C_LE("n_gates", RAD_CONTROL_VECTOR_MAX_TOKEN_GATES),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cHcTokenGatePid[] = {
+    C_GE("M", 1), C_GE("n_gates", 1), C_LE("n_gates", RAD_CONTROL_VECTOR_MAX_TOKEN_GATES),
+    C_GE("max_slots", 1),
 };
 /* The gated residual. `hc_enter` and `hc_write` share a parameter list; `hc_read` adds the two
  * switches its operand list depends on: `inject` 0 is the final mixer and `group` 0 a read whose
@@ -3658,6 +3693,15 @@ static const RadOpSchema kSchemas[] = {
            "[hc, n] when `vsep` is n -- and scale a finite non-zero multiplier. A row whose flag "
            "is 0 is neither read nor written, so an unsteered request's stream is the stock "
            "model's."),
+    SCHEMA("hc_token_gate_eval", pHcTokenGateEval, oHcTokenGateEval,
+           "CAST v2/v3 per-token multi-gate evaluator: computes centered-normalized cosine soft-ramp "
+           "alphas (or raw exceedance when raw_mode=1) into row_gates[M, n_gates] on active decode phases."),
+    SCHEMA("hc_token_gate_pid", pHcTokenGatePid, oHcTokenGatePid,
+           "CAST v3 card-side rolling-window leaky-PID controller: transforms raw exceedances in "
+           "row_gates[M, n_gates] into stateful PID gains indexed by num_accepted."),
+    SCHEMA("hc_token_gate_add", pHcTokenGateAdd, oHcTokenGateAdd,
+           "CAST v2/v3 per-token multi-gate steering: additive or Wave32 norm-preserving / "
+           "clamped-norm-preserving steering using active gated vectors."),
     SCHEMA("hc_write", pHcPlain, oHcWrite,
            "the write half: h[s] += inj[s] * y, into the UNNORMED stream."),
     SCHEMA("mtp_enter", pMtpEnter, oMtpEnter,
@@ -9003,6 +9047,33 @@ HALO_WIN_TREE_PAIR(512, 4) HALO_WIN_TREE_PAIR(512, 8)
   ROW(cHcProject), NOTUNE,
   nullptr, nullptr, halo_rad_hc_add, nullptr, nullptr, nullptr,
   halo_shape_hc_add },
+
+{ "hc_token_gate_eval_bf16", "hc_token_gate_eval", "norm",
+  "CAST v2/v3 per-token gate eval: computes soft-ramp per-row gate alphas (or raw exceedance)",
+  "any M, any n, hc 2..8, n_gates 1..8",
+  "bf16 stream, f32 gate table [mu, c], f32 gate cfg, i32 switch -> f32 row_gates",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
+  ROW(cHcTokenGate), NOTUNE,
+  nullptr, nullptr, halo_rad_hc_token_gate_eval, nullptr, nullptr, nullptr,
+  halo_shape_hc_token_gate_eval },
+
+{ "hc_token_gate_pid_f32", "hc_token_gate_pid", "norm",
+  "CAST v3 per-token gate leaky-PID controller: DFly2-safe rolling-window PID",
+  "any M, n_gates 1..8, any max_slots, pid_hist >= 2",
+  "f32 row_gates, f32 pid_state, f32 pid_cfg, i32 on, i32 slots, i32 num_accepted -> f32 row_gates",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
+  ROW(cHcTokenGatePid), NOTUNE,
+  nullptr, nullptr, halo_rad_hc_token_gate_pid, nullptr, nullptr, nullptr,
+  halo_shape_hc_token_gate_pid },
+
+{ "hc_token_gate_add_bf16", "hc_token_gate_add", "norm",
+  "CAST v2/v3 per-token gate add: additive or norm-preserving gated per-stream steering",
+  "any M, any n, hc 2..8, n_gates 1..8",
+  "bf16 stream, f32 gate dir table, f32 row_gates, optional f32 gsteer",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
+  ROW(cHcTokenGate), NOTUNE,
+  nullptr, nullptr, halo_rad_hc_token_gate_add, nullptr, nullptr, nullptr,
+  halo_shape_hc_token_gate_add },
 
 { "mtp_enter_bf16", "mtp_enter", "norm",
   "MTP head entry: two norms, a per-sub-stream fc and one broadcast fc",

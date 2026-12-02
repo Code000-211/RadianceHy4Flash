@@ -503,4 +503,129 @@ TEST(cast_sequence_latched_routing_and_phase_steering) {
             CHECK_NEAR(h_dec[(size_t)(r0 * hn + j)], want[r0], 1e-5);
 }
 
+/* Standalone CAST v2 token_gates (cast_has_router=false): leaves all prefill tokens (including
+ * prompt_len-1) inactive (flag 0) so zero steering kernels launch on pure prefill, while emitting
+ * decode phase flags 2 (think_early), 3 (think_late), 4 (output) consistently for DFly2 draft rows. */
+TEST(cast_v2_standalone_token_gates_phase_flags_and_prefill_skip) {
+    rad::Request r;
+    r.sp.use_control_vector = true;
+    r.sp.reasoning.open = 100;
+    r.sp.reasoning.close = 101;
+    r.sp.reasoning.starts_open = true;
+    r.prompt = { 1, 2, 3, 4, 5 };  /* prompt_len = 5 */
+
+    rad::CvecGate tg{};
+    tg.cast_mode        = true;
+    tg.cast_think_after = 2;
+    tg.cast_has_router  = false;
+
+    /* Pure prefill: every prompt token (0..4) stays 0 and entry is inactive. */
+    rad::StepEntry pf{}; pf.req = &r; pf.ctx_len = 0; pf.n_tokens = 5;
+    CHECK(!rad::cvec_entry_has_active_rows(pf, tg));
+    for (int64_t p = 0; p < 5; ++p) CHECK_EQ(rad::cvec_row_flag(&r, p, tg), 0);
+
+    /* Decode inside <think> with speculative draft tokens advancing across think_early -> think_late. */
+    r.output = { 10 };  /* committed_last = 5, body = 1 */
+    rad::StepEntry dec{}; dec.req = &r; dec.ctx_len = 5; dec.n_tokens = 2;
+    CHECK(rad::cvec_entry_has_active_rows(dec, tg));
+    CHECK_EQ(rad::cvec_row_flag(&r, 5, tg), 2);  /* body=1 < 2 -> think_early */
+    CHECK_EQ(rad::cvec_row_flag(&r, 6, tg), 3);  /* draft extra=1 -> body+1=2 -> think_late */
+
+    /* After </think>: output (4). */
+    r.output = { 10, 11, 101 };
+    CHECK_EQ(rad::cvec_row_flag(&r, 7, tg), 4);
+}
+
+TEST(cast_v3_reprefill_row_flag_and_prefill_bit_and_trace_dedup) {
+    /* Challenger Case 1C: re-prefill at pos=512 must not leak future </think> in r.output. */
+    rad::Request r;
+    r.sp.use_control_vector = true;
+    r.sp.reasoning.open = 100;
+    r.sp.reasoning.close = 101;
+    r.sp.reasoning.starts_open = false;
+    r.prompt.assign(512, 7);
+    r.output.push_back(100);                 /* pos=512: <think> */
+    for (int i = 0; i < 24; ++i) r.output.push_back(10 + i); /* pos=513..536: 24 body tokens */
+    r.output.push_back(101);                 /* pos=537: </think> */
+    for (int i = 0; i < 4; ++i) r.output.push_back(40 + i);  /* pos=538..541: output */
+
+    rad::CvecGate cg{};
+    cg.cast_mode = true;
+    cg.cast_think_after = 24;
+    cg.cast_has_router = true;
+
+    CHECK_EQ(rad::cvec_row_flag(&r, 511, cg), 1);  /* last prompt token */
+    CHECK_EQ(rad::cvec_row_flag(&r, 512, cg), 2);  /* <think>: body=0 < 24 */
+    CHECK_EQ(rad::cvec_row_flag(&r, 535, cg), 2);  /* 23rd body token: body=23 < 24 */
+    CHECK_EQ(rad::cvec_row_flag(&r, 536, cg), 3);  /* 24th body token: body=24 >= 24 */
+    CHECK_EQ(rad::cvec_row_flag(&r, 537, cg), 4);  /* </think> -> OUTPUT */
+    CHECK_EQ(rad::cvec_row_flag(&r, 541, cg), 4);
+
+    /* Also verify starts_open=true bounded scan. */
+    rad::Request r_open = r;
+    r_open.sp.reasoning.starts_open = true;
+    r_open.output.clear();
+    for (int i = 0; i < 25; ++i) r_open.output.push_back(10 + i);
+    r_open.output.push_back(101);
+    for (int i = 0; i < 4; ++i) r_open.output.push_back(40 + i);
+    CHECK_EQ(rad::cvec_row_flag(&r_open, 512, cg), 2);  /* body=1 < 24 */
+    CHECK_EQ(rad::cvec_row_flag(&r_open, 534, cg), 2);  /* body=23 < 24 */
+    CHECK_EQ(rad::cvec_row_flag(&r_open, 535, cg), 3);  /* body=24 >= 24 */
+    CHECK_EQ(rad::cvec_row_flag(&r_open, 536, cg), 3);  /* body=25 >= 24 */
+    CHECK_EQ(rad::cvec_row_flag(&r_open, 537, cg), 4);  /* </think> -> OUTPUT */
+
+    /* d_projection_on_rows: 0x20 bit for is_prefill, 0x10 reset at prompt_len, draft_pass==-1 trace dedup. */
+    const int idx = rad::derive_index("projection_on_rows");
+    REQUIRE(idx >= 0);
+    const rad::DeriveRow* dr = rad::derive_row(idx);
+    REQUIRE(dr != nullptr);
+
+    setenv("RADIANCE_CAST_TRACE", "1", 1);
+    rad::cvec_set_cast_mode(true, 24, true);
+
+    rad::StepPlan plan_pf;
+    plan_pf.draft_pass = 0;
+    rad::StepEntry e_pf{};
+    e_pf.req = &r; e_pf.card = 2; e_pf.ctx_len = 509; e_pf.n_tokens = 5; e_pf.is_prefill = true;
+    plan_pf.e.push_back(e_pf);
+    const int32_t cu_pf[2] = { 0, 5 };
+    rad::DeriveInput in_pf{};
+    in_pf.plan = &plan_pf; in_pf.cu_seqlens = cu_pf; in_pf.n_tok = 5; in_pf.n_seq = 1; in_pf.step = 7;
+    int32_t out[8]{}; int64_t n_out = 0;
+    CHECK_OK(dr->fn(in_pf, out, 8, &n_out));
+    CHECK_EQ(n_out, 5);
+    CHECK_EQ(out[0], 0); /* pos=509 < 511 */
+    CHECK_EQ(out[1], 0); /* pos=510 < 511 */
+    CHECK_EQ(out[2], (1 << 20) | (2 << 8) | 0x20 | 1);        /* pos=511: route + 0x20 */
+    CHECK_EQ(out[3], (1 << 20) | (2 << 8) | 0x20 | 0x10 | 2); /* pos=512: 0x20 + 0x10 reset + phase=2 */
+    CHECK_EQ(out[4], (1 << 20) | (2 << 8) | 0x20 | 2);        /* pos=513: 0x20 + phase=2 */
+
+    /* Drafter pass (draft_pass = -1) for same step must NOT push duplicate trace slot. */
+    rad::StepPlan plan_dr = plan_pf;
+    plan_dr.draft_pass = -1;
+    in_pf.plan = &plan_dr;
+    CHECK_OK(dr->fn(in_pf, out, 8, &n_out));
+    const auto slots = rad::cvec_take_cast_route_slots(7);
+    REQUIRE_EQ((int)slots.size(), 1);
+    CHECK_EQ(slots[0], 2);
+
+    /* Decode entry (is_prefill = false) must NOT set 0x20. */
+    rad::StepPlan plan_dec;
+    plan_dec.draft_pass = 0;
+    rad::StepEntry e_dec{};
+    e_dec.req = &r; e_dec.card = 2; e_dec.ctx_len = 512; e_dec.n_tokens = 2; e_dec.is_prefill = false;
+    plan_dec.e.push_back(e_dec);
+    const int32_t cu_dec[2] = { 0, 2 };
+    rad::DeriveInput in_dec{};
+    in_dec.plan = &plan_dec; in_dec.cu_seqlens = cu_dec; in_dec.n_tok = 2; in_dec.n_seq = 1; in_dec.step = 8;
+    CHECK_OK(dr->fn(in_dec, out, 8, &n_out));
+    CHECK_EQ(out[0], (1 << 20) | (2 << 8) | 0x10 | 2);
+    CHECK_EQ(out[1], (1 << 20) | (2 << 8) | 2);
+    CHECK_EQ(out[0] & 0x20, 0);
+    CHECK_EQ(out[1] & 0x20, 0);
+
+    unsetenv("RADIANCE_CAST_TRACE");
+    rad::cvec_set_cast_mode(false);
+}
+
 RAD_TEST_MAIN()

@@ -47,6 +47,7 @@ int halo_rad_fourier_embed(const RadArgs*, RadStream);
 int halo_rad_end_status(const RadArgs*, RadStream);
 int halo_rad_hc_enter(const RadArgs*, RadStream);
 int halo_rad_hc_write(const RadArgs*, RadStream);
+int halo_rad_hc_token_gate_add(const RadArgs*, RadStream);
 }
 
 namespace {
@@ -335,6 +336,41 @@ int main() {
         { "end_status M 3 end 5 rep 1", "end_status", halo_rad_end_status, { I("M", 3), I("end", 5), I("rep", 1) } },
         { "hc_enter bf16 M 5 n 520 hc 4", "hc_enter", halo_rad_hc_enter, { I("M", 5), I("n", 520), I("hc", 4), S("dtype", "bf16") } },
         { "hc_write bf16 M 5 n 520 hc 4", "hc_write", halo_rad_hc_write, { I("M", 5), I("n", 520), I("hc", 4), S("dtype", "bf16") }, {}, nullptr, 1e-2 },
+        { "hc_token_gate_add near-cancel n=512", "hc_token_gate_add", halo_rad_hc_token_gate_add,
+          { I("M", 2), I("n", 512), I("hc", 4), I("n_gates", 1), F("scale", 1.0), S("dtype", "bf16"), I("gate_mask", 1) },
+          { desc(RAD_BF16, { 2, 4 * 512 }), desc(RAD_F32, { 1 * 4, 512 }), desc(RAD_F32, { 2, 1 }), desc(RAD_F32, { 1, 4 }) },
+          [](std::vector<std::vector<char>>& b) {
+              for (int64_t r = 0; r < 2; ++r)
+                  for (int64_t s = 0; s < 4; ++s)
+                      for (int64_t i = 0; i < 512; ++i) {
+                          const float hv = 1.0f;
+                          const float dv = -1.0f + ((i % 2 == 0) ? 1e-4f : -1e-4f) + 2e-5f * (float)(s + 1);
+                          const uint16_t hb = rad_f32_to_bf16(hv);
+                          std::memcpy(b[0].data() + 2 * (r * 4 * 512 + s * 512 + i), &hb, 2);
+                          if (r == 0) std::memcpy(b[1].data() + 4 * (s * 512 + i), &dv, 4);
+                      }
+              const float rg[2] = { 1.0f, 1.0f };
+              const float gs[4] = { 1.0f, 1.0f, 0.0f, 0.0f };
+              std::memcpy(b[2].data(), rg, sizeof rg);
+              std::memcpy(b[3].data(), gs, sizeof gs);
+          }, 2e-2 },
+        { "hc_token_gate_add near-cancel n=4608", "hc_token_gate_add", halo_rad_hc_token_gate_add,
+          { I("M", 1), I("n", 4608), I("hc", 2), I("n_gates", 1), F("scale", 1.0), S("dtype", "bf16"), I("gate_mask", 1) },
+          { desc(RAD_BF16, { 1, 2 * 4608 }), desc(RAD_F32, { 1 * 2, 4608 }), desc(RAD_F32, { 1, 1 }), desc(RAD_F32, { 1, 4 }) },
+          [](std::vector<std::vector<char>>& b) {
+              for (int64_t s = 0; s < 2; ++s)
+                  for (int64_t i = 0; i < 4608; ++i) {
+                      const float hv = 1.0f;
+                      const float dv = -1.0f + ((i % 2 == 0) ? 1e-4f : -1e-4f) + 2e-5f * (float)(s + 1);
+                      const uint16_t hb = rad_f32_to_bf16(hv);
+                      std::memcpy(b[0].data() + 2 * (s * 4608 + i), &hb, 2);
+                      std::memcpy(b[1].data() + 4 * (s * 4608 + i), &dv, 4);
+                  }
+              const float rg[1] = { 1.0f };
+              const float gs[4] = { 1.0f, 1.0f, 0.0f, 0.0f };
+              std::memcpy(b[2].data(), rg, sizeof rg);
+              std::memcpy(b[3].data(), gs, sizeof gs);
+          }, 2e-2 },
     };
     int fails = 0;
     for (const Case& c : cases) fails += run_case(ref, c);

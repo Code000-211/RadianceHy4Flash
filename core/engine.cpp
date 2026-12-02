@@ -1661,10 +1661,17 @@ int Engine::step_loop() {
         dump_buffers(ranks_[0]->ctx, b->step);
 
         if (cvec_.is_cast() && !cvec_views_.empty() && cvec_views_[0].cast_seq_route) {
-            auto routed = cvec_take_cast_route_slots();
+            auto routed = cvec_take_cast_route_slots(b->step);
             if (!routed.empty()) {
                 const int64_t ms = cvec_views_[0].cast_max_slots;
                 std::vector<int32_t> h_routes((size_t)ms, -99);
+                std::vector<float> h_trace;
+                bool has_trace = false;
+                if (cvec_views_[0].cast_route_trace) {
+                    h_trace.assign((size_t)(ms * 6), 0.0f);
+                    has_trace = rad_memcpy_async(h_trace.data(), cvec_views_[0].cast_route_trace,
+                                                 ms * 6 * 4, ranks_[0]->ctx.stream()) >= 0;
+                }
                 if (rad_memcpy_async(h_routes.data(), cvec_views_[0].cast_seq_route, ms * 4,
                                      ranks_[0]->ctx.stream()) >= 0 &&
                     rad_stream_sync(ranks_[0]->ctx.stream()) >= 0) {
@@ -1672,9 +1679,18 @@ int Engine::step_loop() {
                         const int32_t rt = (sl >= 0 && sl < ms) ? h_routes[(size_t)sl] : -99;
                         const char* rname = (rt >= 0 && (size_t)rt < cvec_.cast_route_names.size())
                                                 ? cvec_.cast_route_names[(size_t)rt].c_str()
-                                                : "?";
-                        fprintf(stderr, "[CAST] latched slot=%d -> route=%d (%s) step=%d\n",
-                                (int)sl, (int)rt, rname, b->step);
+                                                : (rt == -1 ? "abstained" : "?");
+                        if (has_trace && sl >= 0 && sl < ms) {
+                            const float* tr = &h_trace[(size_t)sl * 6];
+                            fprintf(stderr,
+                                    "[CAST] latched slot=%d -> route=%d (%s) step=%d "
+                                    "top1=%.4f top2=%.4f margin=%.4f ood_dist=%.4f abstained=%d\n",
+                                    (int)sl, (int)rt, rname, b->step, tr[1], tr[2], tr[3], tr[4],
+                                    (int)tr[5]);
+                        } else {
+                            fprintf(stderr, "[CAST] latched slot=%d -> route=%d (%s) step=%d\n",
+                                    (int)sl, (int)rt, rname, b->step);
+                        }
                         fflush(stderr);
                     }
                 }
@@ -3367,6 +3383,67 @@ std::string Engine::cvec_json() const {
         o["mode"]    = cvec_.mode == RAD_CVEC_MODE_CAST ? "cast"
                      : cvec_.mode == RAD_CVEC_MODE_ADD  ? "add"
                                                         : "project";
+        if (cvec_.is_cast()) {
+            Json cj;
+            cj["router_layer"] = cvec_.cast_router_layer;
+            cj["n_routes"]     = cvec_.cast_n_routes;
+            cj["n_experts"]    = cvec_.cast_n_experts;
+            cj["think_after"]  = cvec_.cast_think_after;
+            cj["min_margin"]   = cvec_.cast_min_margin;
+            cj["ood_rank"]     = cvec_.cast_ood_rank;
+            cj["ood_max_dist"] = cvec_.cast_ood_max_dist;
+            cj["ood_whiten_mode"] = cvec_.cast_ood_whiten_mode == 2 ? "diag_mahalanobis"
+                                  : cvec_.cast_ood_whiten_mode == 1 ? "diag_inv_std"
+                                                                    : "none";
+            if (!cvec_.cast_expert_mode.empty()) {
+                Json em = Json::array();
+                for (int32_t m : cvec_.cast_expert_mode)
+                    em.push_back(m == RAD_STEER_NORM_PRESERVING ? "norm_preserving"
+                               : m >= RAD_STEER_CLAMPED_NORM_PROJ ? "clamped_norm_preserving"
+                                                                  : "additive");
+                cj["expert_inject_mode"] = std::move(em);
+            }
+            o["cast"] = std::move(cj);
+        }
+        if (cvec_.has_token_gates()) {
+            Json tg;
+            tg["gate_layer"]  = cvec_.tgate_gate_layer;
+            tg["layer_range"] = Json::array({ cvec_.tgate_first, cvec_.tgate_last });
+            tg["n_gates"]     = cvec_.tgate_n_gates;
+            tg["scale"]       = cvec_.tgate_scale;
+            tg["gate_names"]  = cvec_.tgate_names;
+            tg["has_pid"]     = cvec_.tgate_has_pid != 0;
+            Json gs = Json::array();
+            for (int64_t g = 0; g < cvec_.tgate_n_gates; ++g) {
+                Json gj;
+                gj["name"] = (size_t) g < cvec_.tgate_names.size() ? cvec_.tgate_names[(size_t) g] : "";
+                gj["gate_layer"] = (size_t) g < cvec_.tgate_gate_layers.size()
+                                       ? cvec_.tgate_gate_layers[(size_t) g]
+                                       : cvec_.tgate_gate_layer;
+                const int32_t gf = (size_t) g < cvec_.tgate_gate_first.size()
+                                       ? cvec_.tgate_gate_first[(size_t) g] : cvec_.tgate_first;
+                const int32_t gl = (size_t) g < cvec_.tgate_gate_last.size()
+                                       ? cvec_.tgate_gate_last[(size_t) g] : cvec_.tgate_last;
+                gj["layer_range"] = Json::array({ gf, gl });
+                const int32_t sm = (size_t) g < cvec_.tgate_steer_mode.size()
+                                       ? cvec_.tgate_steer_mode[(size_t) g] : RAD_STEER_ADDITIVE;
+                gj["inject_mode"] = sm == RAD_STEER_NORM_PRESERVING ? "norm_preserving"
+                                  : sm >= RAD_STEER_CLAMPED_NORM_PROJ ? "clamped_norm_preserving"
+                                                                      : "additive";
+                if (cvec_.tgate_has_pid != 0 && (size_t) (g * 5 + 4) < cvec_.tgate_pid_cfg.size()) {
+                    gj["pid"] = {
+                        {"kp", cvec_.tgate_pid_cfg[(size_t) (g * 5 + 0)]},
+                        {"ki", cvec_.tgate_pid_cfg[(size_t) (g * 5 + 1)]},
+                        {"kd", cvec_.tgate_pid_cfg[(size_t) (g * 5 + 2)]},
+                        {"gamma", cvec_.tgate_pid_cfg[(size_t) (g * 5 + 3)]},
+                        {"i_max", cvec_.tgate_pid_cfg[(size_t) (g * 5 + 4)]}
+                    };
+                }
+                gs.push_back(std::move(gj));
+            }
+            tg["gates"] = std::move(gs);
+            o["token_gates"]  = std::move(tg);
+        }
     }
     return o.dump();
 }

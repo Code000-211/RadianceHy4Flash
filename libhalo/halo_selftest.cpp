@@ -8433,6 +8433,131 @@ static void hc_add_case(const Plugin& pl) {
     }
 }
 
+/* CAST v2 per-token multi-gate eval + add: verifies soft-ramp exactness, negative sign,
+ * phase masking (prefill ignored), multi-gate independent firing, and zero-interference
+ * bit-exact untouched h when all alphas are 0. */
+static void hc_token_gate_case(const Plugin& pl) {
+    const char* what = "hc_token_gate_eval + hc_token_gate_add vs f64, zero-interference exact";
+    const RadKernelInfo* re = find(pl, "hc_token_gate_eval_bf16");
+    const RadKernelInfo* ra = find(pl, "hc_token_gate_add_bf16");
+    if (!re || !ra) { ok(what, false, "row absent"); return; }
+
+    const int64_t M = 5, n = 256, hc = 4, W = hc * n, K = 3;
+    const double global_scale = 0.5;
+    std::vector<float> gtbl((size_t)(2 * K * W), 0.0f);
+    gtbl[(size_t)((K + 0) * W + 0)] = 1.0f;
+    gtbl[(size_t)((K + 1) * W + 1)] = 1.0f;
+    gtbl[(size_t)(2 * W + 2)]       = 0.25f;
+    gtbl[(size_t)((K + 2) * W + 2)] = 1.0f;
+
+    std::vector<float> gcfg = {
+        0.25f, 0.75f, 1.0f,  1.0f, 3.0f,
+        0.50f, 0.50f, 2.0f, -1.0f, 4.0f,
+        0.20f, 0.60f, 1.5f,  1.0f, 7.0f,
+    };
+    std::vector<int32_t> on = {
+        (1 << 20) | 1, (1 << 20) | 2, (1 << 20) | 3, (1 << 20) | 4, (1 << 20) | 2,
+    };
+    std::vector<uint16_t> h((size_t)(M * W), h_to_bf16(0.0f));
+    auto seth = [&](int64_t r, int64_t j, float val) { h[(size_t)(r * W + j)] = h_to_bf16(val); };
+    seth(0, 0, 1.0f); seth(0, 2, 1.25f);
+    seth(1, 0, 0.1f); seth(1, 2, 0.25f); seth(1, 3, 1.0f);
+    seth(2, 0, 0.5f); seth(2, 2, 0.25f); seth(2, 3, 0.8660254f);
+    seth(3, 1, -0.8f); seth(3, 2, 0.85f);
+    seth(4, 0, 0.8f);  seth(4, 2, 0.85f);
+
+    std::vector<float> v((size_t)(K * W));
+    for (int64_t g = 0; g < K; ++g)
+        for (int64_t c = 0; c < hc; ++c)
+            for (int64_t i = 0; i < n; ++i)
+                v[(size_t)((g * hc + c) * n + i)] = (float)(0.2 * (g + 1) * std::sin(0.13 * (double)(c * n + i) + 0.5 * (double)g));
+
+    std::vector<double> want_rg((size_t)(M * K), 0.0);
+    for (int64_t r = 0; r < M; ++r) {
+        const int ph = on[(size_t)r] & 0xF;
+        for (int64_t g = 0; g < K; ++g) {
+            const int pm = (int)gcfg[(size_t)(g * 5 + 4)];
+            if (ph < 2 || ph > 4 || ((pm >> (ph - 2)) & 1) == 0) continue;
+            double ss = 0.0, dot = 0.0;
+            for (int64_t j = 0; j < W; ++j) {
+                const double d = (double)h_bf16(h[(size_t)(r * W + j)]) - (double)gtbl[(size_t)(g * W + j)];
+                ss += d * d;
+                dot += d * (double)gtbl[(size_t)((K + g) * W + j)];
+            }
+            const double vv = (double)gcfg[(size_t)(g * 5 + 3)] * (dot / std::sqrt(ss + 1e-12));
+            const double lo = gcfg[(size_t)(g * 5 + 0)], hi = gcfg[(size_t)(g * 5 + 1)], gs = gcfg[(size_t)(g * 5 + 2)];
+            want_rg[(size_t)(r * K + g)] = (hi > lo)
+                ? (std::clamp((vv - lo) / (hi - lo), 0.0, 1.0) * gs)
+                : ((vv >= lo) ? gs : 0.0);
+        }
+    }
+    std::vector<double> want_h((size_t)(M * W));
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t c = 0; c < hc; ++c)
+            for (int64_t i = 0; i < n; ++i) {
+                double delta = 0.0;
+                for (int64_t g = 0; g < K; ++g)
+                    delta += want_rg[(size_t)(r * K + g)] * (double)v[(size_t)((g * hc + c) * n + i)];
+                want_h[(size_t)(r * W + c * n + i)] = (double)h_bf16(h[(size_t)(r * W + c * n + i)]) + global_scale * delta;
+            }
+
+    void* d_h = dalloc(h.size() * 2);
+    void* d_gtbl = dalloc(gtbl.size() * 4);
+    void* d_gcfg = dalloc(gcfg.size() * 4);
+    void* d_on = dalloc(on.size() * 4);
+    void* d_rg = dalloc((size_t)(M * K) * 4);
+    void* d_v = dalloc(v.size() * 4);
+    if (!d_h || !d_gtbl || !d_gcfg || !d_on || !d_rg || !d_v) { ok(what, false, "hipMalloc failed"); return; }
+    st_memcpy(d_h, h.data(), h.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_gtbl, gtbl.data(), gtbl.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_gcfg, gcfg.data(), gcfg.size() * 4, hipMemcpyHostToDevice);
+    fill_i32(d_on, on);
+    st_memcpy(d_v, v.data(), v.size() * 4, hipMemcpyHostToDevice);
+
+    std::vector<RadTensor> tse = {
+        T(d_h, RAD_BF16, { M, W }), T(d_gtbl, RAD_F32, { 2 * K * W }),
+        T(d_gcfg, RAD_F32, { K, 5 }), T(d_on, RAD_I32, { M }), T(d_rg, RAD_F32, { M, K }),
+    };
+    std::vector<RadParam> pse = { PI("M", M), PI("n", n), PI("hc", hc), PI("n_gates", K), PS("dtype", "bf16") };
+    RadArgs ae{}; ae.t = tse.data(); ae.n_t = (int)tse.size(); ae.p = pse.data(); ae.n_p = (int)pse.size();
+    if (re->launch(&ae, nullptr) != RAD_OK) { ok(what, false, "eval launch failed"); return; }
+
+    std::vector<RadTensor> tsa = {
+        T(d_h, RAD_BF16, { M, W }), T(d_v, RAD_F32, { K * hc, n }), T(d_rg, RAD_F32, { M, K }),
+    };
+    std::vector<RadParam> psa = { PI("M", M), PI("n", n), PI("hc", hc), PI("n_gates", K), PF("scale", global_scale), PS("dtype", "bf16") };
+    RadArgs aa{}; aa.t = tsa.data(); aa.n_t = (int)tsa.size(); aa.p = psa.data(); aa.n_p = (int)psa.size();
+    if (ra->launch(&aa, nullptr) != RAD_OK) { ok(what, false, "add launch failed"); return; }
+    st_stream_sync(nullptr);
+
+    std::vector<float> got_rg((size_t)(M * K));
+    std::vector<uint16_t> got_h(h.size());
+    st_memcpy(got_rg.data(), d_rg, got_rg.size() * 4, hipMemcpyDeviceToHost);
+    st_memcpy(got_h.data(), d_h, got_h.size() * 2, hipMemcpyDeviceToHost);
+
+    double worst_rg = 0.0, worst_h = 0.0;
+    int64_t bad = 0, touched = 0;
+    for (size_t i = 0; i < got_rg.size(); ++i) {
+        const double e = std::fabs((double)got_rg[i] - want_rg[i]);
+        worst_rg = std::max(worst_rg, e);
+        if (e > 2e-3) ++bad;
+    }
+    for (int64_t r = 0; r < M; ++r) {
+        bool zero_row = true;
+        for (int64_t g = 0; g < K; ++g) if (want_rg[(size_t)(r * K + g)] != 0.0) zero_row = false;
+        for (int64_t j = 0; j < W; ++j) {
+            const size_t k = (size_t)(r * W + j);
+            if (zero_row) { touched += got_h[k] != h[k]; continue; }
+            const double e = std::fabs((double)h_bf16(got_h[k]) - want_h[k]);
+            worst_h = std::max(worst_h, e);
+            if (e > 1e-2 * std::fabs(want_h[k]) + 1e-2) ++bad;
+        }
+    }
+    ok(what, bad == 0 && touched == 0,
+       "worst_rg=" + std::to_string(worst_rg) + " worst_h=" + std::to_string(worst_h) +
+       " bad=" + std::to_string(bad) + " zero_rows_changed=" + std::to_string(touched));
+}
+
 /* rmsnorm_p, against an f64 evaluation of the weightless normalisation.
  *
  * Two eps values: the model's (Gemma 4 issues 1e-6) and 1e-2, so a hard-wired 1e-6 or a dropped
@@ -37091,6 +37216,11 @@ static void device_phase(const Plugin& pl) {
         if (!g_case) std::printf("\nthe additive control vector, against the formula it "
                                  "implements\n");
         hc_add_case(pl);
+    }
+
+    if (sel("hc_token_gate_eval_bf16") || sel("hc_token_gate_add_bf16")) {
+        if (!g_case) std::printf("\nCAST v2 per-token multi-gate eval + add, against f64\n");
+        hc_token_gate_case(pl);
     }
 
     if (sel("gelu_mul_bf16")) {

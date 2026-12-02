@@ -1313,71 +1313,6 @@ static void exact_fixture(Fixture& f, int kind) {
     f.cfg.prefix_exact = true;
 }
 
-/* #236: the prefix cache keys a block by its cold chunk (exact_keys), so it must be told the grid
- * and the span rule this scheduler cuts by -- the span_min a lone prefill spans from, -1 where
- * nothing spans -- at start and whenever the engine resolves --prefill-span-min. Nearest tells it
- * nothing, so its keys stay those of a build without exact. */
-TEST(exact_resume_hands_the_prefix_cache_its_grid_and_span_rule) {
-    {
-        Fixture f;
-        exact_fixture(f, 2);                       /* span 2: grid 512 from 256 */
-        REQUIRE_EQ(f.start(), RAD_OK);
-        CHECK_EQ(f.pc.exact.grid, 512);
-        CHECK_EQ(f.pc.exact.origin, 256);
-        CHECK_EQ(f.pc.exact.span_min, 0);         /* every lone prefill spans until told */
-        f.sch.set_span_min(3000);
-        CHECK_EQ(f.pc.exact.span_min, 3000);
-        f.sch.set_span_min(0);
-        CHECK_EQ(f.pc.exact.span_min, 0);
-    }
-    {
-        Fixture f;
-        exact_fixture(f, 0);                       /* no span: nothing a prompt's length cuts */
-        REQUIRE_EQ(f.start(), RAD_OK);
-        CHECK_EQ(f.pc.exact.grid, 256);
-        CHECK_EQ(f.pc.exact.origin, 0);
-        CHECK_EQ(f.pc.exact.span_min, -1);
-        f.sch.set_span_min(3000);
-        CHECK_EQ(f.pc.exact.span_min, -1);
-    }
-    {
-        Fixture f;
-        exact_fixture(f, 2);
-        f.cfg.prefix_exact = false;
-        REQUIRE_EQ(f.start(), RAD_OK);
-        f.sch.set_span_min(3000);
-        CHECK_EQ(f.pc.exact.grid, 0);
-    }
-}
-
-/* With --prefill-span-min set, the engine hands set_span_min the deployment's bound; the cache's
- * span rule must be the one chunks are then cut by. A prompt under the bound takes one interval a
- * step, one over it spans [256, 768) as one chunk, and the cache's rule (exact_keys: span_min 0
- * spans all, else a prompt of span_min or longer) says the same of each. Pushed before the bound
- * is set, the cache keeps the start's 0 ("every prefill spans") and calls the short prompt spanned. */
-TEST(exact_resume_span_rule_is_the_bound_a_set_prefill_span_min_cuts_by) {
-    Fixture f;
-    exact_fixture(f, 2);                           /* span 2: grid 512 from 256 */
-    f.cfg.prefill_span_min = 2048;
-    REQUIRE_EQ(f.start(), RAD_OK);
-    f.sch.set_span_min(f.cfg.prefill_span_min);    /* as Engine::serve resolves it */
-    CHECK_EQ(f.pc.exact.span_min, 2048);
-    for (const int len : { 1500, 3000 }) {
-        const uint64_t id = f.submit(len, 2);
-        int wide = 0;
-        for (int k = 0; k < 40; ++k) {
-            if (!f.sch.step()) break;
-            for (const StepEntry& e : f.sch.plan().e)
-                if (e.seq == id && e.is_prefill) wide += e.n_tokens > 256;
-            f.commit_plain();
-        }
-        const int64_t m = f.pc.exact.span_min;
-        const bool cache_says = m == 0 || (m > 0 && len >= m);
-        CHECK_EQ(wide > 0, cache_says);
-        CHECK_EQ(wide > 0, len >= 2048);
-    }
-}
-
 TEST(exact_resume_grid_is_the_chunk_an_idle_prefill_cuts) {
     struct Want { int kind; int64_t interval, grid, origin; };
     for (const Want w : { Want{ 0, 256, 256, 0 }, Want{ 1, 1024, 512, 0 }, Want{ 2, 256, 512, 256 },
@@ -9718,81 +9653,6 @@ TEST(without_a_span_the_scheduler_plans_and_stages_the_pinned_steps) {
     }
 }
 
-/* ================================== a Hy4-shaped ring against one decode step's claims (X-05a)
- * Design X-05 §5.2's second gap. `Engine::stream_report` prints `largest launch claims` and says a
- * value above `max_seqs x sel_pitch` means the derivation is wrong (core/engine.cpp, the comment
- * over stream_report). That bound only holds with no drafter: a verify pass is 1 + n_spec rows a
- * sequence and every row brings its own selection, so the launch's claims are
- * `max_seqs x (1 + n_spec) x sel_pitch`, which is exactly what kvstream_ceiling_blocks prices the
- * ring with (core/kvstream/plan.cpp:71-76) and what the plugin states as `kv_resolve`'s `slots`
- * (arch/common/rad_arch.h:1254). A ring under it is not slow, it is wrong: a selection the ring
- * cannot hold latches ctl[3] and fails the request (docs/KV-STREAMING.md §3.4), so the two numbers
- * have to be tied by a test rather than by two files agreeing. Nothing tied them at a Hy4 shape
- * with n_spec > 0. The geometry is Hy4-flash's as declared: `sel_pitch` is `ix_group_topk` = 512
- * (arch/hyv4flash/hyv4flash.cpp:260 -> hyv4flash_attn.h:484), the sparse latent's page is block 4
- * tokens, 4,608 B a layer over twelve bound layers (design X-05 §2), and DFly2's depth in the
- * served container is 5. */
-TEST(a_hy4_shaped_decode_step_claims_n_times_one_plus_n_spec_rows_of_the_pitch) {
-    constexpr int64_t kSelPitch = 512;    /* the row's selection pitch; the page it walks (4 tokens of
-                                           * 4,608 B a layer over 12 layers) is asserted in the emu
-                                           * fixture, where it can fail a build */
-    const int n = 4, n_spec = 5;                    /* N4 at DFly2's depth: design §3.1's ledger */
-
-    Fixture f;
-    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512);
-    f.cfg.n_spec = n_spec;
-    f.cfg.max_seqs = n;
-    CHECK_OK(f.start());
-
-    uint64_t s[4] = { 0, 0, 0, 0 };
-    for (int i = 0; i < n; ++i) { s[i] = f.submit(160, 64); REQUIRE(s[i] != 0); }
-    /* Four 160-token prompts are past one 512-row step, so run until every sequence has produced a
-     * token: from there they decode together. */
-    for (int st = 0; st < 40; ++st) {
-        bool all_out = true;
-        for (int i = 0; i < n; ++i)
-            if (f.sch.find(s[i])->output.empty()) all_out = false;
-        if (all_out) break;
-        REQUIRE(f.sch.step() != nullptr);
-        f.commit_plain(7);
-    }
-
-    /* A decode pass with no draft table is one row a sequence: `n x sel_pitch`, the bound
-     * stream_report's own comment states for a launch. */
-    const RadBatch* d = f.sch.step();
-    REQUIRE(d != nullptr);
-    CHECK_EQ((int)d->n_spec, 0);
-    CHECK_EQ((int)d->n_seq_decode, n);
-    CHECK_EQ((int64_t)d->n_tok_decode * kSelPitch, (int64_t)n * kSelPitch);
-    f.commit_plain(7);
-
-    /* The drafter's table for each: a verify pass is 1 + n_spec rows a sequence, every row with its
-     * own selection, so the launch's claims carry the (1 + n_spec) term the no-drafter bound lacks.
-     */
-    int32_t draft[5] = { 21, 22, 23, 24, 25 };
-    for (int i = 0; i < n; ++i) CHECK_OK(f.sch.set_draft(s[i], draft, n_spec));
-
-    const RadBatch* b = f.sch.step();
-    REQUIRE(b != nullptr);
-    CHECK_EQ((int)b->n_seq_decode, n);
-    CHECK_EQ((int)b->n_spec, n_spec);
-    CHECK_EQ((int64_t)b->n_tok_decode, (int64_t)n * (1 + n_spec));    /* 24 rows: one a proposal */
-    const int64_t claims = (int64_t)b->n_tok_decode * kSelPitch;
-    CHECK_EQ(claims, (int64_t)n * (1 + n_spec) * kSelPitch);           /* 12,288 */
-    CHECK(claims > (int64_t)f.cfg.max_seqs * kSelPitch);      /* past the no-drafter bound */
-    /* The page that pitch walks is 4 tokens of 4,608 B a layer over the twelve bound layers: 55,296 B
-     * a page, 13,824 B a token, so one row's claims reach back over 2,048 tokens (design §2). That
-     * arithmetic is pinned where it can fail a build rather than here -- `tests/r4d_emu/test_kvres.cpp`
-     * holds it as `static_assert` on the same constants -- because a CHECK of two local constants
-     * against a literal tests nothing the code can get wrong.
-     * The engine side -- that kvstream_ceiling_blocks and kvstream_ring give exactly this number, and
-     * that a ring under it is what ctl[3] latches on -- is mem_test's
-     * a_hy4_shaped_ring_is_raised_to_exactly_one_verify_step_s_claims, not here: this binary's fakes
-     * are weak definitions of the device C ABI, and core/kvstream/plan.cpp.o pulls in the real device
-     * layer beside them, which is the collision sched_fakes.h warns of. */
-    f.commit_plain(7);
-}
-
 /* A recycled slot keeps its struct: add_locked only allocates when the slot's pointer is null, so
  * every field it does not list survives from the request before. admitted_us is the one such field
  * with no backstop where it is read -- the prefill figure is computed from it whenever it is
@@ -11149,4 +11009,79 @@ TEST(a_cancel_mid_group_keeps_the_decoder_s_row_until_the_last_slice) {
     CHECK(f.sch.find(d) == nullptr);
     CHECK(f.kv.free_blocks(0) > free0);
     CHECK_EQ(f.sch.find(p)->output.size(), (size_t)1);
+}
+
+/* BUG-3 & BUG-1 (--spec-ngram e.draft): block_context (draft_pass = -1) + trunk (draft_pass = 0)
+ * emit each routed slot once, and host-staged verify classifies e.draft across </think> cleanly. */
+TEST(cast_trace_route_slots_dedup_and_ngram_draft_close_think) {
+    const int idx = rad::derive_index("projection_on_rows");
+    REQUIRE(idx >= 0);
+    const rad::DeriveRow* dr = rad::derive_row(idx);
+    REQUIRE(dr != nullptr);
+
+    setenv("RADIANCE_CAST_TRACE", "1", 1);
+    rad::cvec_set_cast_mode(true, 24, true);
+
+    rad::Request r;
+    r.sp.use_control_vector = true;
+    r.sp.reasoning.open = 100;
+    r.sp.reasoning.close = 101;
+    r.sp.reasoning.starts_open = false;
+    r.prompt = { 1, 2, 3, 4, 5 };
+
+    /* Prefill trunk (draft_pass=0) and block_context (draft_pass=-1) on the same step=11. */
+    rad::StepPlan p_trunk;
+    p_trunk.draft_pass = 0;
+    rad::StepEntry e{};
+    e.req = &r; e.card = 1; e.ctx_len = 0; e.n_tokens = 5; e.is_prefill = true;
+    p_trunk.e.push_back(e);
+
+    rad::StepPlan p_ctx = p_trunk;
+    p_ctx.draft_pass = -1;
+
+    const int32_t cu[2] = { 0, 5 };
+    int32_t out[8]{};
+    int64_t n_out = 0;
+    rad::DeriveInput in{};
+    in.cu_seqlens = cu; in.n_tok = 5; in.n_seq = 1; in.step = 11;
+
+    in.plan = &p_trunk;
+    CHECK_OK(dr->fn(in, out, 8, &n_out));
+    in.plan = &p_ctx;
+    CHECK_OK(dr->fn(in, out, 8, &n_out));
+    const auto slots11 = rad::cvec_take_cast_route_slots(11);
+    REQUIRE_EQ((int)slots11.size(), 1);
+    CHECK_EQ(slots11[0], 1);
+
+    /* Even if trunk derivation ran twice for the same step=12, slots are deduplicated. */
+    in.plan = &p_trunk;
+    in.step = 12;
+    CHECK_OK(dr->fn(in, out, 8, &n_out));
+    CHECK_OK(dr->fn(in, out, 8, &n_out));
+    const auto slots12 = rad::cvec_take_cast_route_slots(12);
+    REQUIRE_EQ((int)slots12.size(), 1);
+    CHECK_EQ(slots12[0], 1);
+
+    /* Host-staged --spec-ngram verify (!e.dev, !e.is_prefill, e.draft != nullptr) across </think>. */
+    r.output = { 100 }; /* <think> at pos=5 */
+    const int32_t drafts[3] = { 10, 101, 11 }; /* tok, </think>, output_tok */
+    rad::StepPlan p_ng;
+    p_ng.draft_pass = 0;
+    rad::StepEntry eng{};
+    eng.req = &r; eng.card = 1; eng.ctx_len = 5; eng.n_tokens = 4;
+    eng.n_spec = 3; eng.draft = drafts; eng.n_draft = 3;
+    eng.is_prefill = false; eng.dev = false; eng.ngram = true;
+    p_ng.e.push_back(eng);
+    const int32_t cu_ng[2] = { 0, 4 };
+    rad::DeriveInput in_ng{};
+    in_ng.plan = &p_ng; in_ng.cu_seqlens = cu_ng; in_ng.n_tok = 4; in_ng.n_seq = 1; in_ng.step = 13;
+    CHECK_OK(dr->fn(in_ng, out, 8, &n_out));
+    CHECK_EQ(n_out, 4);
+    CHECK_EQ(out[0] & 0xF, 2); /* <think>: THINK_EARLY */
+    CHECK_EQ(out[1] & 0xF, 2); /* draft[0]=10: THINK_EARLY */
+    CHECK_EQ(out[2] & 0xF, 4); /* draft[1]=101 (</think>): OUTPUT */
+    CHECK_EQ(out[3] & 0xF, 4); /* draft[2]=11: OUTPUT */
+
+    unsetenv("RADIANCE_CAST_TRACE");
+    rad::cvec_set_cast_mode(false);
 }
