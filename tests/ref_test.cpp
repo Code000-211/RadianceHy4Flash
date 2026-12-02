@@ -1256,7 +1256,8 @@ TEST(plugin_surface) {
 TEST(op_vocabulary) {
     static const char* kOps[] = {
         "rmsnorm", "rmsnorm_p", "rmsnorm_add", "hc_enter", "hc_read", "hc_write", "hc_project",
-        "hc_add", "hc_cast_route", "hc_cast_add", "mtp_enter",
+        "hc_add", "hc_cast_route", "hc_cast_add", "hc_token_gate_eval", "hc_token_gate_pid",
+        "hc_token_gate_add", "hc_cast_tgate_add", "mtp_enter",
         "mhc_pre", "mhc_pre_partial", "mhc_pre_finish", "mhc_post", "mhc_contract", "swiglu_clamped", "router_sigmoid_topk", "dsa_pool", "dsa_query", "dsa_score", "mla_attn", "mla_project", "gemm_nt_f32",
         "swiglu_step", "router_sigmoid_group_topk", "mla_attn_paged",
         /* Hy4-flash: independent hyper-connections, sink attention, the compressed indexer, Engram. */
@@ -7000,6 +7001,95 @@ TEST(hc_add_per_stream_table_adds_each_streams_own_row) {
     CHECK(run("hc_add", bad) != RAD_OK);
 }
 
+/* CAST v2 Variant A: hc_token_gate_eval + hc_token_gate_add verify soft-ramp exactness (tau_lo,
+ * midpoint, tau_hi, step, negative sign), phase masking (prefill 0/1 ignored; think_early/late/
+ * output selected), multi-gate independent firing across mixed DFly2-like rows, and bit-exact
+ * zero-interference when all gates for a row are 0. */
+TEST(hc_token_gate_eval_and_add_soft_ramp_phase_mask_and_zero_interference) {
+    const int64_t M = 6, n = 4, hc = 2, hn = hc * n, K = 3;
+    T h(RAD_F32, {M, hn});
+    /* Construct rows with exact known cosines against orthogonal unit directions c0=e0, c1=e1, c2=e2,
+     * with mu0=0, mu1=0, mu2=0.25*e2:
+     *   Row 0 (phase 0 = prefill):     (1, 0, 1.25, 0...)             -> all 0 (prefill ignored)
+     *   Row 1 (phase 1 = prefill_last):(1, 0, 1.25, 0...)             -> all 0 (prefill ignored)
+     *   Row 2 (phase 2 = think_early): (0.2, 0, 0.25, sqrt(0.96)...)  -> cos0=0.2 < 0.25, cos2=0 -> all 0 (zero-interference!)
+     *   Row 3 (phase 3 = think_late):  (0.5, 0, 0.25, sqrt(0.75)...)  -> cos0=0.5 (midpoint of [0.25,0.75] -> 0.5*1.0=0.5), gate1 masked, cos2=0
+     *   Row 4 (phase 4 = output):      (0.8, -0.8, 0.85, 0...)        -> gate0 masked, gate1 (-cos1=0.8/sqrt(0.64+0.64+0.7225) wait make exact!) */
+    std::vector<float> hdata((size_t)(M * hn), 0.0f);
+    auto set = [&](int64_t r, int64_t j, float val) { hdata[(size_t)(r * hn + j)] = val; };
+    set(0, 0, 1.0f);  set(0, 2, 1.25f);
+    set(1, 0, 1.0f);  set(1, 2, 1.25f);
+    set(2, 0, 0.2f);  set(2, 2, 0.25f); set(2, 3, std::sqrt(0.96f));
+    /* Row 3 (think_late): ||h||^2 = 0.25 + 0.0625 + 0.6875 = 1.0 -> cos0 = 0.5 (midpoint -> 0.5), d2 = 0. */
+    set(3, 0, 0.5f);  set(3, 2, 0.25f); set(3, 3, std::sqrt(0.6875f));
+    /* Row 4 (output): d_1 = -0.8 (v1 = +0.685 >= 0.5 -> 2.0), d_2 = (0, -0.8, 0.6) -> cos2 = 0.6 -> 1.5. */
+    set(4, 1, -0.8f); set(4, 2, 0.85f);
+    /* Row 5 (think_early): h=(8.0, 0, 6.25) -> cos0=0.788 >= 0.75 (-> 1.0), d2=(8, 0, 6) -> cos2=0.6 (-> 1.5). */
+    set(5, 0, 8.0f);  set(5, 2, 6.25f);
+    h.f(hdata);
+
+    std::vector<float> gtbl_v((size_t)(2 * K * hn), 0.0f);
+    gtbl_v[(size_t)(2 * hn + 2)]       = 0.25f; /* mu[2] has 0.25 at channel 2 */
+    gtbl_v[(size_t)((K + 0) * hn + 0)] = 1.0f;  /* c[0] = e0 */
+    gtbl_v[(size_t)((K + 1) * hn + 1)] = 1.0f;  /* c[1] = e1 */
+    gtbl_v[(size_t)((K + 2) * hn + 2)] = 1.0f;  /* c[2] = e2 */
+    T gtbl(RAD_F32, {2 * K * hn}); gtbl.f(gtbl_v);
+
+    /* Gate 0: soft ramp [0.25, 0.75], scale=1.0, sign=+1, phase_mask=3 (think_early|think_late)
+     * Gate 1: step at 0.5, scale=2.0, sign=-1, phase_mask=4 (output only)
+     * Gate 2: soft ramp [0.2, 0.6], scale=1.5, sign=+1, phase_mask=7 (all decode) */
+    T gcfg(RAD_F32, {K, 5});
+    gcfg.f({
+        0.25f, 0.75f, 1.0f,  1.0f, 3.0f,
+        0.50f, 0.50f, 2.0f, -1.0f, 4.0f,
+        0.20f, 0.60f, 1.5f,  1.0f, 7.0f,
+    });
+    T on(RAD_I32, {M});
+    on.n({ 0, (1 << 20) | 1, (1 << 20) | 2, (1 << 20) | 3, (1 << 20) | 4, (1 << 20) | 2 });
+    T rg(RAD_F32, {M, K});
+
+    A ae; ae.t(h).t(gtbl).t(gcfg).t(on).t(rg).i("M", M).i("n", n).i("hc", hc).i("n_gates", K).s("dtype", "f32");
+    CHECK_OK(run("hc_token_gate_eval", ae));
+
+    const float want_rg[M * K] = {
+        0.0f, 0.0f, 0.0f,  /* row 0: phase 0 (prefill) */
+        0.0f, 0.0f, 0.0f,  /* row 1: phase 1 (prefill_last) */
+        0.0f, 0.0f, 0.0f,  /* row 2: below tau_lo */
+        0.5f, 0.0f, 0.0f,  /* row 3: gate 0 midpoint */
+        0.0f, 2.0f, 1.5f,  /* row 4: gate 1 (neg sign step) + gate 2 (tau_hi) */
+        1.0f, 0.0f, 1.5f,  /* row 5: gate 0 (saturated) + gate 2 (tau_hi) */
+    };
+    for (int64_t i = 0; i < M * K; ++i) CHECK_NEAR(rg.at(i), want_rg[i], 1e-5);
+
+    /* Apply hc_token_gate_add with distinct per-gate per-stream vectors and global scale=0.5. */
+    std::vector<float> vdata((size_t)(K * hc * n));
+    for (int64_t g = 0; g < K; ++g)
+        for (int64_t c = 0; c < hc; ++c)
+            for (int64_t i = 0; i < n; ++i)
+                vdata[(size_t)((g * hc + c) * n + i)] = (float)((g + 1) * 10 + c);
+    T v(RAD_F32, {K * hc, n}); v.f(vdata);
+
+    const std::vector<float> h_orig = hdata;
+    A aa; aa.t(h).t(v).t(rg).i("M", M).i("n", n).i("hc", hc).i("n_gates", K).d("scale", 0.5).s("dtype", "f32");
+    CHECK_OK(run("hc_token_gate_add", aa));
+
+    /* Rows 0, 1, 2 had all alphas == 0 -> must be bit-exact untouched! */
+    for (int64_t r = 0; r < 3; ++r)
+        for (int64_t j = 0; j < hn; ++j) {
+            const float got = h.at(r * hn + j), orig = h_orig[(size_t)(r * hn + j)];
+            CHECK_EQ(std::memcmp(&got, &orig, sizeof(float)), 0);
+        }
+    /* Rows 3, 4, 5 match h_orig + 0.5 * sum_g alpha[r, g] * v[g, c, i]. */
+    for (int64_t r = 3; r < M; ++r)
+        for (int64_t c = 0; c < hc; ++c)
+            for (int64_t i = 0; i < n; ++i) {
+                float delta = 0.0f;
+                for (int64_t g = 0; g < K; ++g)
+                    delta += want_rg[r * K + g] * vdata[(size_t)((g * hc + c) * n + i)];
+                CHECK_NEAR(h.at(r * hn + c * n + i), h_orig[(size_t)(r * hn + c * n + i)] + 0.5f * delta, 1e-4);
+            }
+}
+
 /* With `group`, hc_read also emits x as block-scaled fp8 taken over the stored (narrowed) x: byte
  * for byte what quant_act_fp8 produces from the stored x. `rotate` adds the Hadamard-rotated twin
  * beside it and leaves the plain pair as it is. */
@@ -10836,6 +10926,10 @@ std::vector<Geo> geometries() {
         G("hc_add", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).d("scale", 1.0).s("dtype", "f32")),
         G("hc_cast_route", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("n_routes", 2).i("max_slots", 4).d("min_margin", 0.0).s("dtype", "f32")),
         G("hc_cast_add", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("n_routes", 2).i("n_experts", 2).i("max_slots", 4).d("scale", 1.0).s("dtype", "f32")),
+        G("hc_token_gate_eval", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("n_gates", 2).s("dtype", "f32")),
+        G("hc_token_gate_pid", "M", 2, a.i("M", R).i("n_gates", 2).i("max_slots", 4).i("pid_hist", 65)),
+        G("hc_token_gate_add", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("n_gates", 2).d("scale", 1.0).s("dtype", "f32")),
+        G("hc_cast_tgate_add", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("n_routes", 2).i("n_experts", 2).i("max_slots", 4).i("n_gates", 2).d("scale", 1.0).d("tscale", 1.0).s("dtype", "f32")),
         G("mtp_enter", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).d("eps", 1e-6).s("dtype", "f32")),
         G("grid_embed", "M", 3, a.i("M", R).i("n", 8).i("side", 4).s("dtype", "f32")),
         G("grid_embed_pad", "M", 3, a.i("M", R).i("n", 8).i("side", 4).s("dtype", "f32")),
@@ -12050,4 +12144,126 @@ TEST(op_sam_attn_refuses_malformed_geometry) {
           .i("M", M).i("head_dim", 0).i("n_head", in.nh).i("grid_h", in.gh)
           .i("grid_w", in.gw).i("window", 0).d("scale", 0.5).s("dtype", "bf16");
     CHECK_EQ(run("sam_attn", a5), (int)RAD_E_SHAPE);
+}
+
+/* CAST v3 regression: hc_token_gate_pid accepts optional num_accepted == RAD_NONE (plain decode)
+ * and indexes multi-gate multi-row row_gates[r, g] by row stride n_gates (not laststride 1),
+ * plus rolls back DFly2 draft PID history when num_accepted == 1 on the following verify step. */
+TEST(hc_token_gate_pid_multigate_multirow_and_optional_num_accepted) {
+    const int64_t M = 3, K = 2, S = 4, H = 8;
+    T rg(RAD_F32, {M, K});
+    rg.f({ 0.5f, 0.2f,
+           0.4f, 0.6f,
+           0.1f, 0.8f });
+    T pcfg(RAD_F32, {K, 5});
+    pcfg.f({ 0.5f, 0.4f, 0.2f, 0.5f, 2.0f,
+             1.0f, 0.0f, 0.0f, 0.0f, 0.0f });
+    T gcfg(RAD_F32, {K, 5});
+    gcfg.f({ 0.0f, 1.0f, 2.0f, 1.0f, 7.0f,
+             0.0f, 1.0f, 3.0f, 1.0f, 7.0f });
+    T on(RAD_I32, {M});
+    on.n({ (1 << 8) | 2, (1 << 8) | 2, (1 << 8) | 2 });
+    T cu(RAD_I32, {2});
+    cu.n({ 0, (int)M });
+    T pstate(RAD_F32, {S, K, H, 2});
+
+    /* Step 1: num_accepted omitted (RAD_NONE) with M=3, K=2. */
+    A a1;
+    a1.t(rg).t(pcfg).t(gcfg).t(on).t(cu).tnull().t(pstate)
+      .i("n_gates", K).i("max_slots", S).i("pid_hist", H);
+    CHECK_OK(run("hc_token_gate_pid", a1));
+
+    /* Gate 1 (kp=1, ki=0, kd=0, gscale=3) must stay e_t * 3 per row; gate 0 tracks PID from 0. */
+    CHECK_NEAR(rg.at(0 * K + 1), 0.6f, 1e-5);
+    CHECK_NEAR(rg.at(1 * K + 1), 1.8f, 1e-5);
+    CHECK_NEAR(rg.at(2 * K + 1), 2.4f, 1e-5);
+    /* Gate 0: r0: u=0.5*0.5+0+0.2*0.5=0.35 -> *2=0.70, I1=0.5, e1=0.5
+     *         r1: u=0.5*0.4+0.4*0.5+0.2*(0.4-0.5)=0.38 -> *2=0.76, I2=0.5*0.5+0.4=0.65, e2=0.4 */
+    CHECK_NEAR(rg.at(0 * K + 0), 0.70f, 1e-5);
+    CHECK_NEAR(rg.at(1 * K + 0), 0.76f, 1e-5);
+
+    /* Step 2: num_accepted=[1] rolls back slot 1 to token 0's saved state (I=0.5, e=0.5). */
+    T rg2(RAD_F32, {1, K});
+    rg2.f({ 0.4f, 0.5f });
+    T on2(RAD_I32, {1});
+    on2.n({ (1 << 8) | 2 });
+    T cu2(RAD_I32, {2});
+    cu2.n({ 0, 1 });
+    T na2(RAD_I32, {1});
+    na2.n({ 1 });
+    A a2;
+    a2.t(rg2).t(pcfg).t(gcfg).t(on2).t(cu2).t(na2).t(pstate)
+      .i("n_gates", K).i("max_slots", S).i("pid_hist", H);
+    CHECK_OK(run("hc_token_gate_pid", a2));
+    CHECK_NEAR(rg2.at(0), 0.76f, 1e-5);
+    CHECK_NEAR(rg2.at(1), 1.50f, 1e-5);
+}
+
+/* BUG-2 regression: multi-chunk preemption re-prefill (crossing chunk + tail chunk with
+ * q_len <= pid_hist and 0x20 prefill bit) must commit final state to hist[0..1], and the
+ * following decode step must read hist[0] seamlessly. */
+TEST(hc_token_gate_pid_chunked_reprefill_prefill_bit_and_decode_continuation) {
+    const int64_t K = 1, S = 2, H = 65;
+    T pcfg(RAD_F32, {K, 5});
+    pcfg.f({ 0.5f, 0.5f, 0.0f, 1.0f, 100.0f }); /* kp=0.5, ki=0.5, kd=0, gamma=1, i_max=100 */
+    T gcfg(RAD_F32, {K, 5});
+    gcfg.f({ 0.0f, 1.0f, 1.0f, 1.0f, 7.0f });
+    T pstate(RAD_F32, {S, K, H, 2});
+
+    /* Chunk 1: q_len=20 crossing prompt_len at row 10 (rows 0..9 route/skip, row 10 has 0x10|0x20|2, rows 11..19 have 0x20|2). */
+    const int64_t M1 = 20;
+    T rg1(RAD_F32, {M1, K});
+    T on1(RAD_I32, {M1});
+    std::vector<float> rg1_v((size_t)M1, 0.8f);
+    std::vector<int64_t> on1_v((size_t)M1, 0);
+    on1_v[9] = (0 << 8) | 0x20 | 1; /* route */
+    on1_v[10] = (0 << 8) | 0x20 | 0x10 | 2;
+    for (int64_t r = 11; r < M1; ++r) on1_v[(size_t)r] = (0 << 8) | 0x20 | 2;
+    rg1.f(rg1_v);
+    on1.n(on1_v);
+    T cu1(RAD_I32, {2}); cu1.n({ 0, (int)M1 });
+    T na1(RAD_I32, {1}); na1.n({ 1 });
+    A a1;
+    a1.t(rg1).t(pcfg).t(gcfg).t(on1).t(cu1).t(na1).t(pstate)
+      .i("n_gates", K).i("max_slots", S).i("pid_hist", H);
+    CHECK_OK(run("hc_token_gate_pid", a1));
+    /* 10 post-prompt tokens with e=0.8 -> I_prev = 8.0f committed to hist[0]. */
+    CHECK_NEAR(pstate.at(0), 8.0f, 1e-4);
+    CHECK_NEAR(pstate.at(1), 0.8f, 1e-4);
+
+    /* Chunk 2: re-prefill tail chunk (q_len = 30 <= pid_hist(65), all rows 0x20|2, no 0x10).
+     * Slot 0 continues from 8.0 -> 8.0 + 30*0.8 = 32.0.
+     * Slot 1 starts with 0x10 on row 0 -> 30*0.8 = 24.0 (Challenger GPU Test 2B). */
+    const int64_t M2 = 30;
+    T rg2(RAD_F32, {2 * M2, K});
+    rg2.f(std::vector<float>((size_t)(2 * M2), 0.8f));
+    T on2(RAD_I32, {2 * M2});
+    std::vector<int64_t> on2_v((size_t)(2 * M2), 0);
+    for (int64_t r = 0; r < M2; ++r) {
+        on2_v[(size_t)r] = (0 << 8) | 0x20 | 2;
+        on2_v[(size_t)(M2 + r)] = (1 << 8) | 0x20 | (r == 0 ? 0x10 : 0) | 2;
+    }
+    on2.n(on2_v);
+    T cu2(RAD_I32, {3}); cu2.n({ 0, (int)M2, (int)(2 * M2) });
+    T na2(RAD_I32, {2}); na2.n({ 1, 1 });
+    A a2;
+    a2.t(rg2).t(pcfg).t(gcfg).t(on2).t(cu2).t(na2).t(pstate)
+      .i("n_gates", K).i("max_slots", S).i("pid_hist", H);
+    CHECK_OK(run("hc_token_gate_pid", a2));
+    CHECK_NEAR(pstate.at(0), 32.0f, 1e-4);
+    CHECK_NEAR(pstate.at(1), 0.8f, 1e-4);
+    const int64_t s1_off = 1 * K * H * 2;
+    CHECK_NEAR(pstate.at(s1_off + 0), 24.0f, 1e-4);
+    CHECK_NEAR(pstate.at(s1_off + 1), 0.8f, 1e-4);
+
+    /* Step 3: 1-token decode verify (no 0x20, num_accepted=[1]) continues from hist[0]. */
+    T rg3(RAD_F32, {1, K}); rg3.f({ 0.8f });
+    T on3(RAD_I32, {1}); on3.n({ (0 << 8) | 2 });
+    T cu3(RAD_I32, {2}); cu3.n({ 0, 1 });
+    T na3(RAD_I32, {1}); na3.n({ 1 });
+    A a3;
+    a3.t(rg3).t(pcfg).t(gcfg).t(on3).t(cu3).t(na3).t(pstate)
+      .i("n_gates", K).i("max_slots", S).i("pid_hist", H);
+    CHECK_OK(run("hc_token_gate_pid", a3));
+    CHECK_NEAR(pstate.at(0), 32.8f, 1e-4);
 }

@@ -266,6 +266,8 @@ private:
         int32_t   *h_pwcu = nullptr, *d_pwcu = nullptr;
         /* [n_kv_groups][max_seqs]: every conv group's state slot per sequence (see init()). */
         int32_t*   h_convslot = nullptr;
+        /* [max_seqs] AdvCvecInit for host-staged rows when CAST is active. */
+        int32_t   *h_cvec_init = nullptr, *d_cvec_init = nullptr;
 
         std::vector<Group>           groups;
     };
@@ -391,6 +393,7 @@ private:
     int32_t                bidi_grp_ = -1;
     /* Program::plugin_words: the words a sequence may carry, 0 for none. */
     int64_t                pw_cap_ = 0;
+    rad_buf                proj_on_handle_ = RAD_NULL_HANDLE;
     int64_t                n_embd_ = 0;
     std::vector<void*>     mm_dev_;
     uint16_t*              mm_host_ = nullptr;
@@ -427,7 +430,8 @@ private:
     void carve(Set& s, char* base);
     /* Reserve `need` bytes of the ring, waiting for old uploads when it is full. */
     int  reserve(int64_t need, int64_t* off);
-    int  run_derivations(const StepPlan& plan, Set& s, int64_t n_out, const int32_t*& tail);
+    int  run_derivations(const StepPlan& plan, Set& s, int64_t n_out, const int32_t*& tail,
+                         int32_t step);
     int  build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o);
 };
 

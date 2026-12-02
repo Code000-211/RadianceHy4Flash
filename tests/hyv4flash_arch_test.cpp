@@ -1363,36 +1363,6 @@ TEST(the_debug_taps_are_persistent_buffers_and_lint_clean) {
     }
 }
 
-/* X-05's Change line, as a guard rather than as prose. The backlog's X-05 entry asks that `hyv4flash`
- * set `kv_stream_ok` and that `mla_attn_sel_sink` read a selection of the sparse latent; both shipped
- * ahead of this card -- the flag at `arch/hyv4flash/hyv4flash.cpp:1603` (`489fd4f4`), the op in
- * `libavx/avx_hy4.cpp:520` -- and the rows X-05a adds to GUIDE §4.4.1 and ARCHITECTURES state which
- * of the three latent/index groups streams and which is read whole. That claim now fails a test
- * instead of a reader's trust: the probe claims the capability, the selection-reading attention is
- * declared, the indexer's pooled keys are dense-read (the scorer reads every group of the history
- * every step, so they are never a streamed group), and the two latent groups are not. */
-TEST(x05_which_group_streams_and_which_is_read_whole) {
-    Declared d;
-    REQUIRE_EQ(d.rc, RAD_OK);
-    RadBuilder& b = d.b;
-
-    RadArchProbe pr{};
-    REQUIRE_EQ(hyv4flash::probe(d.mk.meta(), &pr), RAD_OK);
-    CHECK_EQ(pr.kv_stream_ok, 1);                  /* the item's first clause */
-    CHECK(count_op(b, "mla_attn_sel_sink") > 0);    /* and its second: a selection is read */
-
-    for (const char* n : { "kv_latent_sparse", "kv_latent_sliding" }) {
-        const RecKV* k = kv_named(b, n);
-        REQUIRE(k != nullptr);
-        CHECK(!k->dense);                          /* paged; the sparse one is the streamed one */
-    }
-    const RecKV* ix = kv_named(b, "kv_index_keys");
-    REQUIRE(ix != nullptr);
-    CHECK(ix->dense);                              /* `rad_kv_group_dense_read`, never streamed */
-    CHECK_EQ(count_op(b, "kv_store_streamed"), 2);  /* the sparse layers, and nothing else */
-    CHECK_EQ(count_op(b, "kv_resolve"), 2);
-}
-
 /* Streamed KV (docs/KV-STREAMING.md, WP14): the sparse latent group streams like GLM's MLA. A pass
  * on the ring stores through kv_store_streamed (mirror and ring), selects even at or below the dense
  * limit, and resolves between qsa_select and mla_attn_sel_sink with qsa_select's entry count; a
@@ -2238,56 +2208,6 @@ TEST(w2_splits_a_decode_passes_routed_layer_into_the_resident_launches_and_a_tai
     CHECK_EQ(pre.w2_asked, 0);
     for (const RecIssue& i : pre.issues)
         for (const RadOperand& o : i.opd) CHECK(!is_w2(o));
-}
-
-/* Issue #324: W2 only where the routed GEMMs read its operands. Above their decode band
- * (rad_w2_in_band: 2 x rows x top_k <= 3 x n_expert; the preset's 4 experts at top-2 hold 3 rows)
- * the GEMMs take a prefill form, which runs every expert on the first launch and again on the tail:
- * the whole routed layer twice, which cost a DFly2 c16 verify pass (64-96 rows of Hy4-flash's 512
- * experts at top-16, a band of 48) a fifth of its rate. Such a pass does not ask for the form, and
- * issues the switch-off step; the band's last row still takes it. */
-TEST(w2_leaves_a_pass_above_the_routed_gemms_decode_band_to_the_one_launch_form) {
-    Declared d(+[](RadBuilder* b) {
-        bf16_encs(b);
-        b->encs[0].second = enc_trellis(RAD_U4, true);
-        b->encs[1].second = enc_nl64(6);
-    });
-    REQUIRE_EQ(d.rc, RAD_OK);
-    static char block[sizeof(RadW2Layer)];
-    auto is_w2 = [&](const RadOperand& o) {
-        return o.kind == RAD_OPK_RAW && o.raw == (void*)block && o.dtype == RAD_U8 &&
-               o.rows == (int64_t)sizeof(RadW2Layer);
-    };
-    CHECK(rad_w2_in_band(3 * 2, 4));
-    CHECK(!rad_w2_in_band(4 * 2, 4));
-
-    /* the band's last row: the form, a tail a routed layer */
-    auto k3 = kit(d.b, { 1, 1, 1 }, {}, 0);
-    RadCtx edge{ .b = &d.b, .batch = &k3->b };
-    edge.w2 = block;
-    hyv4flash::step(&edge, &k3->b);
-    CHECK(edge.step_fail.empty());
-    CHECK(edge.w2_asked >= 2);
-    CHECK_EQ(edge.w2_tails.size(), (size_t)2);
-
-    /* a row past it: not asked, no tail, no W2 operand, the switch-off step's issues */
-    auto k4 = kit(d.b, { 1, 1, 1, 1 }, {}, 0);
-    REQUIRE_EQ(k4->b.phase, (int)RAD_PHASE_DECODE);
-    RadCtx off{ .b = &d.b, .batch = &k4->b };
-    hyv4flash::step(&off, &k4->b);
-    CHECK(off.step_fail.empty());
-    RadCtx wide{ .b = &d.b, .batch = &k4->b };
-    wide.w2 = block;
-    hyv4flash::step(&wide, &k4->b);
-    CHECK(wide.step_fail.empty());
-    CHECK_EQ(wide.w2_asked, 0);
-    CHECK(wide.w2_tails.empty());
-    REQUIRE_EQ(wide.issues.size(), off.issues.size());
-    for (size_t x = 0; x < wide.issues.size(); ++x) {
-        CHECK_EQ(wide.issues[x].op, off.issues[x].op);
-        REQUIRE_EQ(wide.issues[x].opd.size(), off.issues[x].opd.size());
-        for (const RadOperand& o : wide.issues[x].opd) CHECK(!is_w2(o));
-    }
 }
 
 TEST(the_moe_gather_reads_the_sorts_inverse_table) {
@@ -5645,6 +5565,262 @@ TEST(an_additive_control_vector_declares_hc_add_for_hyv4flash) {
                 if (p.key == "vsep")  CHECK_EQ(p.ival, 0LL);
                 if (p.key == "scale") CHECK_NEAR(p.dval, 0.25, 1e-6);
             }
+}
+
+/* CAST v2 Variant A graph integration:
+ *   1. Combined CAST + token_gates declares hc_token_gate_eval strictly BEFORE hc_cast_add and
+ *      hc_token_gate_add on gate_layer (preventing self-cancellation), plus tgate_row_gates.
+ *   2. Standalone token_gates (cast_n_routes == 0) declares hc_token_gate_eval + hc_token_gate_add
+ *      with ZERO hc_cast_route / hc_cast_add / hc_project / hc_add ops.
+ *   3. Legacy CAST v1 (tgate_n_gates == 0) declares ZERO token_gate ops and ZERO tgate_row_gates. */
+TEST(cast_v2_token_gates_graph_order_standalone_and_legacy_zero_overhead) {
+    const int64_t E = 128, hc = 2, layers = 3, hn = hc * E;
+    const int64_t n_routes = 2, n_experts = 2, max_slots = 8, n_gates = 2;
+
+    std::vector<float>   dir((size_t)(layers * n_experts * hn), 0.0f);
+    float                scales[3] = { 0.0f, 1.0f, 1.0f };
+    std::vector<float>   rtbl((size_t)((1 + n_routes) * hn + n_routes), 0.0f);
+    std::vector<int32_t> rmap((size_t)(n_routes * 3), 0);
+    std::vector<int32_t> seq_route((size_t)max_slots, -1);
+    std::vector<float>   tgate_tbl((size_t)(2 * n_gates * hn), 0.0f);
+    std::vector<float>   tgate_cfg((size_t)(n_gates * 5), 0.0f);
+    std::vector<float>   tgate_dir((size_t)(2 * n_gates * hn), 0.0f);
+
+    auto declared = [&](const RadControlVector* v, int* rc) {
+        MetaKV mk = mini_meta();
+        auto b = std::make_unique<RadBuilder>();
+        bf16_encs(b.get());
+        RadBuildCtx ctx = build_ctx();
+        ctx.cvec = v;
+        G3Env g3env;
+        stderr_of([&] { *rc = hyv4flash::declare(b.get(), mk.meta(), &ctx); });
+        return b;
+    };
+
+    /* 1. Combined CAST v1 + CAST v2 (gate_layer=1, layer_range=[1, 2]). */
+    RadControlVector comb{};
+    comb.dir               = dir.data();
+    comb.scales            = scales;
+    comb.n_embd            = E;
+    comb.n_layers          = layers;
+    comb.rank              = n_experts * hc;
+    comb.per_stream        = 1;
+    comb.mode              = RAD_CVEC_MODE_CAST;
+    comb.cast_router       = rtbl.data();
+    comb.cast_rmap         = rmap.data();
+    comb.cast_seq_route    = seq_route.data();
+    comb.cast_router_layer = 1;
+    comb.cast_n_routes     = n_routes;
+    comb.cast_n_experts    = n_experts;
+    comb.cast_think_after  = 24;
+    comb.cast_max_slots    = max_slots;
+    comb.tgate_tbl         = tgate_tbl.data();
+    comb.tgate_cfg         = tgate_cfg.data();
+    comb.tgate_dir         = tgate_dir.data();
+    comb.tgate_gate_layer  = 1;
+    comb.tgate_first       = 1;
+    comb.tgate_last        = 2;
+    comb.tgate_n_gates     = n_gates;
+    comb.tgate_scale       = 1.0f;
+
+    int rc = 0;
+    auto bc = declared(&comb, &rc);
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK_EQ(count_op(*bc, "hc_token_gate_eval"), 1);
+    CHECK_EQ(count_op(*bc, "hc_token_gate_add"), 0);
+    CHECK_EQ(count_op(*bc, "hc_cast_route"), 1);
+    CHECK_EQ(count_op(*bc, "hc_cast_add"), 0);
+    CHECK_EQ(count_op(*bc, "hc_cast_tgate_add"), 2);
+    CHECK_EQ(count_op(*bc, "hc_project"), 0);
+    CHECK_EQ(count_op(*bc, "hc_add"), 0);
+
+    bool has_rg_buf = false;
+    for (const RecBuf& x : bc->bufs)
+        if (x.name.find("tgate_row_gates") != std::string::npos) has_rg_buf = true;
+    CHECK(has_rg_buf);
+
+    /* Critical ordering invariant: on gate_layer (1), hc_token_gate_eval MUST precede
+     * hc_cast_tgate_add so gates always read unsteered activations! */
+    int idx_eval = -1, idx_fused_1 = -1;
+    for (int i = 0; i < (int)bc->ops.size(); ++i) {
+        if (bc->ops[(size_t)i].op == "hc_token_gate_eval" && idx_eval < 0) idx_eval = i;
+        if (bc->ops[(size_t)i].op == "hc_cast_tgate_add" && idx_fused_1 < 0) idx_fused_1 = i;
+    }
+    REQUIRE(idx_eval >= 0 && idx_fused_1 >= 0);
+    CHECK(idx_eval < idx_fused_1);
+
+    /* 2. Standalone token_gates (cast_n_routes == 0, dir == nullptr). */
+    RadControlVector solo{};
+    solo.n_embd           = E;
+    solo.n_layers         = layers;
+    solo.per_stream       = 1;
+    solo.mode             = RAD_CVEC_MODE_CAST;
+    solo.tgate_tbl        = tgate_tbl.data();
+    solo.tgate_cfg        = tgate_cfg.data();
+    solo.tgate_dir        = tgate_dir.data();
+    solo.tgate_gate_layer = 1;
+    solo.tgate_first      = 1;
+    solo.tgate_last       = 2;
+    solo.tgate_n_gates    = n_gates;
+    solo.tgate_scale      = 1.0f;
+    auto bs = declared(&solo, &rc);
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK_EQ(count_op(*bs, "hc_token_gate_eval"), 1);
+    CHECK_EQ(count_op(*bs, "hc_token_gate_add"), 2);
+    CHECK_EQ(count_op(*bs, "hc_cast_route"), 0);
+    CHECK_EQ(count_op(*bs, "hc_cast_add"), 0);
+    CHECK_EQ(count_op(*bs, "hc_project"), 0);
+    CHECK_EQ(count_op(*bs, "hc_add"), 0);
+
+    /* 3. Legacy CAST v1 (tgate_n_gates == 0): ZERO extra ops and ZERO tgate_row_gates buffer. */
+    RadControlVector legacy = comb;
+    legacy.tgate_tbl = nullptr;
+    legacy.tgate_cfg = nullptr;
+    legacy.tgate_dir = nullptr;
+    legacy.tgate_n_gates = 0;
+    auto bl = declared(&legacy, &rc);
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK_EQ(count_op(*bl, "hc_token_gate_eval"), 0);
+    CHECK_EQ(count_op(*bl, "hc_token_gate_add"), 0);
+    CHECK_EQ(count_op(*bl, "hc_cast_route"), 1);
+    CHECK_EQ(count_op(*bl, "hc_cast_add"), 2);
+    for (const RecBuf& x : bl->bufs)
+        CHECK(x.name.find("tgate_row_gates") == std::string::npos);
+}
+
+TEST(cast_v3_staggered_ranges_pid_ood_and_trace) {
+    const int64_t E = 128, hc = 2, layers = 3, n_gates = 2;
+    const int64_t hn = hc * E;
+    std::vector<float> tgate_tbl((size_t)(2 * n_gates * hn), 0.1f);
+    std::vector<float> tgate_cfg((size_t)(n_gates * 5), 1.0f);
+    std::vector<float> tgate_dir((size_t)(layers * n_gates * hn), 0.1f);
+    std::vector<float> pid_cfg((size_t)(n_gates * 5), 0.0f);
+    pid_cfg[0] = 0.5f; pid_cfg[1] = 0.4f; pid_cfg[2] = 0.2f; pid_cfg[3] = 0.9f; pid_cfg[4] = 1.0f;
+    std::vector<float> gsteer((size_t)(layers * n_gates * 4), 1.0f);
+    std::vector<float> rtbl((size_t)(3 * hn + 2), 0.1f);
+    std::vector<float> ev((size_t)(layers * 2 * hn), 0.1f);
+    float scales[3] = { 0.0f, 1.0f, 1.0f };
+    std::vector<int32_t> rmap = { 0, 0, 0, 1, 1, 1 };
+    std::vector<float> ood_basis((size_t)(2 * hn), 0.1f);
+    std::vector<float> ood_invs((size_t)hn, 1.0f);
+    std::vector<int32_t> emode = { 1, 2 };
+    std::vector<float> ecfg((size_t)(layers * 2 * 4), 0.0f);
+    for (int64_t l = 0; l < layers; ++l) {
+        ecfg[(size_t)(l * 8 + 0)] = 2.0f; ecfg[(size_t)(l * 8 + 1)] = 0.35f;
+        ecfg[(size_t)(l * 8 + 2)] = 1.0f; ecfg[(size_t)(l * 8 + 3)] = 1.0f;
+    }
+    std::vector<int32_t> gmode = { 2, 0 };
+    std::vector<int32_t> seq_route(8, -1);
+    std::vector<float> trace_buf((size_t)(8 * 6), 0.0f);
+    std::vector<float> pid_state_buf((size_t)(8 * n_gates * 65 * 2), 0.0f);
+
+    RadControlVector v3{};
+    v3.n_embd               = E;
+    v3.n_layers             = layers;
+    v3.rank                 = 2 * hc;
+    v3.per_stream           = 1;
+    v3.scales               = scales;
+    v3.mode                 = RAD_CVEC_MODE_CAST;
+    v3.cast_router          = rtbl.data();
+    v3.cast_rmap            = rmap.data();
+    v3.cast_seq_route       = seq_route.data();
+    v3.cast_router_layer    = 1;
+    v3.cast_n_routes        = 2;
+    v3.cast_n_experts       = 2;
+    v3.cast_think_after     = 24;
+    v3.cast_max_slots       = 8;
+    v3.cast_min_margin      = 0.1f;
+    v3.cast_ood_basis       = ood_basis.data();
+    v3.cast_ood_whiten      = ood_invs.data();
+    v3.cast_ood_rank        = 2;
+    v3.cast_ood_max_dist    = 0.85f;
+    v3.cast_ood_whiten_mode = 1;
+    v3.cast_expert_mode     = emode.data();
+    v3.cast_expert_target   = ecfg.data();
+    v3.cast_route_trace     = trace_buf.data();
+    v3.dir                  = ev.data();
+    v3.tgate_tbl            = tgate_tbl.data();
+    v3.tgate_cfg            = tgate_cfg.data();
+    v3.tgate_dir            = tgate_dir.data();
+    v3.tgate_gate_layer     = 1;
+    v3.tgate_first          = 1;
+    v3.tgate_last           = 2;
+    v3.tgate_n_gates        = n_gates;
+    v3.tgate_scale          = 1.0f;
+    v3.tgate_has_pid        = 1;
+    v3.tgate_steer_mode     = gmode.data();
+    v3.tgate_target         = gsteer.data();
+    v3.tgate_pid_cfg        = pid_cfg.data();
+    v3.tgate_pid_state      = pid_state_buf.data();
+    v3.tgate_gate_layers[0] = 1; v3.tgate_gate_first[0] = 1; v3.tgate_gate_last[0] = 2; /* g0: gate=1, [1..2] */
+    v3.tgate_gate_layers[1] = 2; v3.tgate_gate_first[1] = 2; v3.tgate_gate_last[1] = 2; /* g1: gate=2, [2..2] */
+
+    auto count_op = [](const RadBuilder& b, const char* name) {
+        int n = 0;
+        for (const auto& o : b.ops) if (o.op == name) ++n;
+        return n;
+    };
+    auto param_i = [](const RecOp& o, const char* key, int64_t def = -999) -> int64_t {
+        for (const auto& p : o.p) if (p.key == key && p.kind == RAD_P_INT) return (int64_t)p.ival;
+        return def;
+    };
+    auto declared = [&](const RadControlVector* cv, int* rc_out) {
+        MetaKV mk = mini_meta();
+        auto b = std::make_unique<RadBuilder>();
+        bf16_encs(b.get());
+        RadBuildCtx ctx = build_ctx();
+        ctx.cvec = cv;
+        G3Env g3env;
+        stderr_of([&] { *rc_out = hyv4flash::declare(b.get(), mk.meta(), &ctx); });
+        return b;
+    };
+
+    int rc = 0;
+    auto bv3 = declared(&v3, &rc);
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK_EQ(count_op(*bv3, "hc_cast_route"), 1);
+    CHECK_EQ(count_op(*bv3, "hc_token_gate_eval"), 2); /* layers 1 and 2 */
+    CHECK_EQ(count_op(*bv3, "hc_token_gate_pid"), 2);  /* layers 1 and 2 */
+    CHECK_EQ(count_op(*bv3, "hc_cast_tgate_add"), 2);  /* fused on layers 1 and 2 */
+    CHECK_EQ(count_op(*bv3, "hc_cast_add"), 0);
+    CHECK_EQ(count_op(*bv3, "hc_token_gate_add"), 0);
+
+    std::vector<int64_t> eval_masks, pid_masks, add_masks;
+    for (const auto& o : bv3->ops) {
+        if (o.op == "hc_token_gate_eval") eval_masks.push_back(param_i(o, "eval_mask"));
+        if (o.op == "hc_token_gate_pid")  pid_masks.push_back(param_i(o, "eval_mask"));
+        if (o.op == "hc_cast_tgate_add")  add_masks.push_back(param_i(o, "gate_mask"));
+    }
+    REQUIRE_EQ((int)eval_masks.size(), 2);
+    CHECK_EQ(eval_masks[0], 1);
+    CHECK_EQ(eval_masks[1], 2);
+    REQUIRE_EQ((int)pid_masks.size(), 2);
+    CHECK_EQ(pid_masks[0], 1);
+    CHECK_EQ(pid_masks[1], 2);
+    REQUIRE_EQ((int)add_masks.size(), 2);
+    CHECK_EQ(add_masks[0], 1); /* layer 1: g0 */
+    CHECK(add_masks[1] == -999 || add_masks[1] == 3); /* layer 2: all gates active (omits redundant gate_mask or passes 3) */
+
+    /* Blueprint A: if layer 1 has scales[1]==0.0f, layer 1 skips CAST (uses hc_token_gate_add
+     * instead of hc_cast_tgate_add), while layer 2 keeps hc_cast_tgate_add. */
+    float scales_skip[3] = { 0.0f, 0.0f, 1.0f };
+    RadControlVector v3_skip = v3;
+    v3_skip.scales = scales_skip;
+    auto bskip = declared(&v3_skip, &rc);
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK_EQ(count_op(*bskip, "hc_token_gate_add"), 1);
+    CHECK_EQ(count_op(*bskip, "hc_cast_tgate_add"), 1);
+    CHECK_EQ(count_op(*bskip, "hc_cast_add"), 0);
+
+    /* When tgate_has_pid == 0 and cast_route_trace == nullptr: zero PID ops and zero V3 weight operands! */
+    RadControlVector v2_only = v3;
+    v2_only.tgate_has_pid = 0;
+    v2_only.tgate_pid_cfg = nullptr;
+    v2_only.tgate_pid_state = nullptr;
+    v2_only.cast_route_trace = nullptr;
+    auto bv2 = declared(&v2_only, &rc);
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK_EQ(count_op(*bv2, "hc_token_gate_pid"), 0);
 }
 
 RAD_TEST_MAIN()

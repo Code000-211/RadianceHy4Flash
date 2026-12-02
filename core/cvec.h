@@ -44,6 +44,7 @@ constexpr int64_t kControlVectorMaxRank = RAD_CONTROL_VECTOR_MAX_RANK;
  * unnormalised and `scales[l]` is the package scale (which may be negative). Unsteered layers carry
  * scale 0. One strength is shared by the layer's `rank` rows. */
 constexpr int64_t kCastMaxSlots = 256;
+constexpr int64_t kMaxTokenGates = RAD_CONTROL_VECTOR_MAX_TOKEN_GATES;
 
 struct ControlVector {
     std::vector<float> dir;
@@ -59,7 +60,7 @@ struct ControlVector {
     float   user_scale = 1.0f;
     std::string path;
 
-    /* CAST fields (populated when mode == RAD_CVEC_MODE_CAST). */
+    /* CAST fields (populated when mode == RAD_CVEC_MODE_CAST && cast_n_routes > 0). */
     std::vector<float>   cast_router;       /* packed [(1 + n_routes) * 4 * n_embd + n_routes] f32 */
     std::vector<int32_t> cast_rmap;         /* [n_routes * 3] i32: [think_early, think_late, output] */
     int64_t              cast_router_layer = 0;
@@ -69,8 +70,52 @@ struct ControlVector {
     float                cast_min_margin   = 0.0f;
     std::vector<std::string> cast_route_names;
 
+    /* CAST v3 optional expert geometry & OOD router fields (empty / 0 when unused = v1/v2 compat). */
+    std::vector<int32_t> cast_expert_mode;     /* [cast_n_experts] RAD_STEER_* */
+    std::vector<float>   cast_expert_target;   /* [n_layers, cast_n_experts, 4] pre-packed ecfg */
+    std::vector<float>   cast_ood_basis;       /* [cast_ood_rank, 4 * n_embd] f32 */
+    std::vector<float>   cast_ood_whiten;      /* [4 * n_embd] f32 diag inv_std */
+    int64_t              cast_ood_rank        = 0;
+    int64_t              cast_ood_whiten_mode = 0; /* 0=unit L2, 1=diag_inv_std+norm, 2=diag_mahalanobis */
+    float                cast_ood_max_dist    = 0.0f; /* > 0 && finite -> enabled */
+
+    /* CAST v2 Variant A per-token soft-ramp gates (populated when tgate_n_gates > 0).
+     * `tgate_tbl` packs [mu_0..mu_{K-1}, c_0..c_{K-1}] where each vector is 4 * n_embd f32
+     * (`c_g` is unit-normalised so s = (h - mu_g) . c_g / ||h - mu_g|| is a cosine in [-1, 1]).
+     * `tgate_cfg` holds K rows of 5 f32: {tau_lo, tau_hi, scale, sign, (float)phase_mask}.
+     * `tgate_dir` holds (tgate_last - tgate_first + 1) layers of [K * 4, n_embd] raw f32
+     * unnormalised steering directions (same convention as `direction.<l>` in `add`/`cast` mode). */
+    std::vector<float>       tgate_tbl;
+    std::vector<float>       tgate_cfg;
+    std::vector<float>       tgate_dir;
+    int64_t                  tgate_gate_layer = 0;
+    int                      tgate_first      = -1;
+    int                      tgate_last       = -1;
+    int64_t                  tgate_n_gates    = 0;
+    float                    tgate_scale      = 1.0f;
+    std::vector<std::string> tgate_names;
+
+    /* CAST v3 per-gate layer ranges, geometry & DFly2-safe PID fields (empty / 0 = v2 compat). */
+    std::vector<int32_t>     tgate_steer_mode;  /* [tgate_n_gates] RAD_STEER_* */
+    std::vector<float>       tgate_target;      /* [n_layers, tgate_n_gates, 4] pre-packed gsteer */
+    std::vector<float>       tgate_pid_cfg;     /* [tgate_n_gates, 5] {kp, ki, kd, gamma, i_max} */
+    int64_t                  tgate_has_pid    = 0;
+    std::vector<int32_t>     tgate_gate_layers; /* [tgate_n_gates] per-gate eval layer */
+    std::vector<int32_t>     tgate_gate_first;  /* [tgate_n_gates] per-gate first layer */
+    std::vector<int32_t>     tgate_gate_last;   /* [tgate_n_gates] per-gate last layer */
+
     bool loaded() const { return n_layers > 0 && n_embd > 0; }
     bool is_cast() const { return loaded() && mode == RAD_CVEC_MODE_CAST && cast_n_routes > 0; }
+    bool has_token_gates() const { return loaded() && tgate_n_gates > 0; }
+    bool covers_token_gates(int64_t l) const {
+        if (!has_token_gates()) return false;
+        if (!tgate_gate_first.empty() && tgate_gate_first.size() == tgate_gate_last.size()) {
+            for (size_t g = 0; g < tgate_gate_first.size(); ++g)
+                if (l >= tgate_gate_first[g] && l <= tgate_gate_last[g]) return true;
+            return false;
+        }
+        return l >= tgate_first && l <= tgate_last;
+    }
     /* Whether layer `l` is steered, i.e. a kernel has something to apply. Mirror of the loader's
      * range check, used by the architecture plugin at declare. */
     bool covers(int64_t l) const {
@@ -84,8 +129,7 @@ struct ControlVector {
  * JSON or names an unknown mode is refused. Without it, every layer the file carries steers in
  * `project` mode at scale 1. */
 int control_vector_load(const std::string& path, const std::string& arch, int64_t n_embd,
-                        int64_t n_model_layers, ControlVector* out, std::string* err,
-                        int64_t hc_streams = 4);
+                        int64_t n_model_layers, ControlVector* out, std::string* err);
 
 /* Where a vector for `model_path` is looked for:
  * the container's sidecar, then one generic name in the container's directory, then each
@@ -107,6 +151,9 @@ RadControlVector control_vector_view(const ControlVector& cv, const float* dir_d
 /* Upload the host table to a fresh device buffer on rank `rank`, or null on failure. The caller
  * owns the buffer and frees it with rad_dev_free. */
 const float* control_vector_upload(const ControlVector& cv, int rank);
+
+/* Total device bytes allocated per rank by `control_vector_upload(cv, rank)` (for VRAM planning). */
+int64_t control_vector_device_bytes(const ControlVector& cv);
 
 /* The layer salt a cache uses so that blocks and linear-state snapshots computed with the mode on
  * are never handed to a request with it off (or to another vector's). 0 for "off", which is also

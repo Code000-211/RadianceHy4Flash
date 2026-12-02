@@ -5215,6 +5215,205 @@ static void hy4_cases(std::vector<Hand>& hs) {
         }
     }
 
+    /* ---- hc_token_gate_eval + hc_token_gate_add: CAST v2 multi-gate soft-ramp parity ------- */
+    for (const uint32_t dt : { (uint32_t)RAD_F32, (uint32_t)RAD_BF16 }) {
+        const int64_t M = 5, n = 37, hc = 4, hn = hc * n, K = 3;
+        {
+            Hand h(dt == RAD_F32 ? "hc_token_gate_eval 3 gates mixed phases, f32"
+                                 : "hc_token_gate_eval 3 gates mixed phases, bf16",
+                   "hc_token_gate_eval", dt == RAD_F32 ? 1e-5 : 1e-4);
+            /* gtbl: [mu_0..mu_2, c_0..c_2] with deterministic unit-norm c rows. */
+            std::vector<float> gtbl((size_t)(2 * K * hn), 0.0f);
+            for (int64_t g = 0; g < K; ++g) {
+                double ss = 0.0;
+                for (int64_t j = 0; j < hn; ++j) {
+                    gtbl[(size_t)(g * hn + j)] = 0.1f * std::sin(0.07f * (float)(g * hn + j));
+                    const float cv = std::cos(0.11f * (float)(j + 1) + 0.7f * (float)g);
+                    gtbl[(size_t)((K + g) * hn + j)] = cv;
+                    ss += (double)cv * (double)cv;
+                }
+                const float inv = (float)(1.0 / std::sqrt(ss));
+                for (int64_t j = 0; j < hn; ++j) gtbl[(size_t)((K + g) * hn + j)] *= inv;
+            }
+            const float gcfg[15] = {
+                -0.10f, 0.35f, 1.0f,  1.0f, 3.0f,  /* soft ramp, think_early|think_late */
+                 0.05f, 0.05f, 1.5f, -1.0f, 4.0f,  /* step gate, negative sign, output only */
+                -0.25f, 0.25f, 0.8f,  1.0f, 7.0f,  /* soft ramp, all decode phases */
+            };
+            const int32_t on_vals[5] = {
+                0, (1 << 20) | 1, (1 << 20) | 2, (1 << 20) | 3, (1 << 20) | 4
+            };
+            h.dense(dt, { M, hn }, hfill(460, 0.8f))
+             .raw(RAD_F32, { 2 * K * hn }, gtbl.data())
+             .raw(RAD_F32, { K, 5 }, gcfg)
+             .raw(RAD_I32, { M }, on_vals)
+             .dense(RAD_F32, { M, K }, [](int64_t) { return -99.0f; }, true)
+             .pi("M", M).pi("n", n).pi("hc", hc).pi("n_gates", K)
+             .ps("dtype", dt == RAD_F32 ? "f32" : "bf16");
+            hs.push_back(std::move(h));
+        }
+        {
+            Hand h(dt == RAD_F32 ? "hc_token_gate_add 3 gates with zero-interference rows, f32"
+                                 : "hc_token_gate_add 3 gates with zero-interference rows, bf16",
+                   "hc_token_gate_add", dt == RAD_F32 ? 1e-5 : 6e-3);
+            const float rg[15] = {
+                0.0f, 0.0f, 0.0f,   /* row 0: all zero -> fast-path untouched */
+                0.5f, 0.0f, 0.0f,   /* row 1: gate 0 only */
+                0.0f, 1.5f, 0.4f,   /* row 2: gates 1 & 2 */
+                0.0f, 0.0f, 0.0f,   /* row 3: all zero -> fast-path untouched */
+                1.0f, -0.5f, 0.8f,  /* row 4: all 3 active (mixed signs) */
+            };
+            h.dense(dt, { M, hn }, hfill(461), true)
+             .dense(RAD_F32, { K * hc, n }, hfill(462, 0.4f))
+             .raw(RAD_F32, { M, K }, rg)
+             .pi("M", M).pi("n", n).pi("hc", hc).pi("n_gates", K)
+             .pf("scale", 0.75)
+             .ps("dtype", dt == RAD_F32 ? "f32" : "bf16");
+            hs.push_back(std::move(h));
+        }
+        {
+            Hand h(dt == RAD_F32 ? "hc_token_gate_add V3 gsteer modes 0/1/2 + gate_mask, f32"
+                                 : "hc_token_gate_add V3 gsteer modes 0/1/2 + gate_mask, bf16",
+                   "hc_token_gate_add", dt == RAD_F32 ? 1e-5 : 6e-3);
+            const float rg[15] = {
+                0.0f, 0.0f, 0.0f,
+                0.6f, 0.0f, 0.8f,
+                0.4f, 0.9f, 0.5f,
+                0.0f, 0.0f, 0.0f,
+                1.0f, 0.7f, 0.3f,
+            };
+            const float gs[12] = {
+                1.0f, 2.0f, 0.45f, 1.0f, /* g0: active, clamped_norm_preserving (cos) */
+                1.0f, 1.0f, 0.0f,  0.0f, /* g1: active, norm_preserving (masked out by gate_mask=5) */
+                1.0f, 2.0f, 0.30f, 0.0f, /* g2: active, clamped_norm_preserving (proj) */
+            };
+            h.dense(dt, { M, hn }, hfill(463), true)
+             .dense(RAD_F32, { K * hc, n }, hfill(464, 0.35f))
+             .raw(RAD_F32, { M, K }, rg)
+             .raw(RAD_F32, { K, 4 }, gs)
+             .pi("M", M).pi("n", n).pi("hc", hc).pi("n_gates", K)
+             .pf("scale", 0.85).pi("gate_mask", 5)
+             .ps("dtype", dt == RAD_F32 ? "f32" : "bf16");
+            hs.push_back(std::move(h));
+        }
+    }
+
+    /* ---- CAST v3: hc_cast_route, hc_cast_add, hc_token_gate_pid ----------------------- */
+    for (const uint32_t dt : { RAD_F32, RAD_BF16 }) {
+        const int64_t M = 4, n = 37, hc = 4, hn = hc * n, R = 2, E = 3, MS = 4, OR = 2;
+        {
+            Hand h(dt == RAD_F32 ? "hc_cast_route V3 (margin + Rank-R whitened OOD + trace_out), f32"
+                                 : "hc_cast_route V3 (margin + Rank-R whitened OOD + trace_out), bf16",
+                   "hc_cast_route", 1e-4);
+            const int32_t on[4] = { (0 << 8) | 1, (1 << 8) | 1, (2 << 8) | 1, (3 << 8) | 2 };
+            h.dense(dt, { M, hn }, hfill(471, 0.8f))
+             .dense(RAD_F32, { (1 + R) * hn + R }, hfill(472, 0.5f))
+             .raw(RAD_I32, { M }, on)
+             .dense(RAD_I32, { MS }, [](int64_t) { return -1.0f; }, true)
+             .dense(RAD_F32, { OR, hn }, hfill(473, 0.2f))
+             .dense(RAD_F32, { hn }, hfill(474, 1.2f))
+             .dense(RAD_F32, { MS, 6 }, sent, true)
+             .pi("M", M).pi("n", n).pi("hc", hc).pi("n_routes", R).pi("max_slots", MS)
+             .pf("min_margin", 0.05).ps("dtype", dt == RAD_F32 ? "f32" : "bf16")
+             .pi("ood_rank", OR).pf("ood_max_dist", 0.8).pi("ood_norm", 0);
+            hs.push_back(std::move(h));
+        }
+        {
+            Hand h(dt == RAD_F32 ? "hc_cast_add V3 (modes 0/1/2 proj+cos), f32"
+                                 : "hc_cast_add V3 (modes 0/1/2 proj+cos), bf16",
+                   "hc_cast_add", dt == RAD_F32 ? 1e-5 : 6e-3);
+            const int32_t on[4] = { (0 << 8) | 2, (1 << 8) | 2, (2 << 8) | 2, (3 << 8) | 1 };
+            const int32_t sr[4] = { 0, 1, -1, 0 };
+            const int32_t rm[6] = { 0, 1, 2, 2, 1, 0 };
+            const float ec[12] = {
+                1.0f, 0.0f,  0.0f, 1.0f, /* e0: norm_preserving */
+                2.0f, 0.35f, 1.0f, 1.0f, /* e1: clamped_norm_preserving (cos) */
+                2.0f, 0.40f, 0.0f, 1.0f, /* e2: clamped_norm_preserving (proj) */
+            };
+            h.dense(dt, { M, hn }, hfill(481, 0.6f), true)
+             .dense(RAD_F32, { E * hc, n }, hfill(482, 0.3f))
+             .raw(RAD_I32, { M }, on)
+             .raw(RAD_I32, { MS }, sr)
+             .raw(RAD_I32, { R, 3 }, rm)
+             .raw(RAD_F32, { E, 4 }, ec)
+             .pi("M", M).pi("n", n).pi("hc", hc).pi("n_routes", R).pi("n_experts", E).pi("max_slots", MS)
+             .pf("scale", 0.9).ps("dtype", dt == RAD_F32 ? "f32" : "bf16");
+            hs.push_back(std::move(h));
+        }
+        {
+            const int64_t K = 2;
+            Hand h(dt == RAD_F32 ? "hc_cast_tgate_add V3 fused (CAST+tgate modes 0/1/2), f32"
+                                 : "hc_cast_tgate_add V3 fused (CAST+tgate modes 0/1/2), bf16",
+                   "hc_cast_tgate_add", dt == RAD_F32 ? 1e-5 : 6e-3);
+            const int32_t on[4] = { (0 << 8) | 2, (1 << 8) | 2, (2 << 8) | 2, (3 << 8) | 1 };
+            const int32_t sr[4] = { 0, 1, -1, 0 };
+            const int32_t rm[6] = { 0, 1, 2, 2, 1, 0 };
+            const float rg[8] = { 0.0f, 0.0f, 0.7f, 0.5f, 0.8f, 0.4f, 1.0f, 1.0f };
+            const float ec[12] = {
+                1.0f, 0.0f,  0.0f, 1.0f, /* e0: norm_preserving */
+                2.0f, 0.35f, 1.0f, 1.0f, /* e1: clamped_norm_preserving (cos) */
+                2.0f, 0.40f, 0.0f, 0.0f, /* e2: inactive -> tgate-only on row 2? slot 2=-1! */
+            };
+            const float gs[8] = {
+                1.0f, 2.0f, 0.30f, 1.0f, /* g0: clamped cos */
+                1.0f, 1.0f, 0.0f,  0.0f, /* g1: norm_preserving */
+            };
+            h.dense(dt, { M, hn }, hfill(511, 0.55f), true)
+             .dense(RAD_F32, { E * hc, n }, hfill(512, 0.25f))
+             .raw(RAD_I32, { M }, on)
+             .raw(RAD_I32, { MS }, sr)
+             .raw(RAD_I32, { R, 3 }, rm)
+             .dense(RAD_F32, { K * hc, n }, hfill(513, 0.22f))
+             .raw(RAD_F32, { M, K }, rg)
+             .raw(RAD_F32, { E, 4 }, ec)
+             .raw(RAD_F32, { K, 4 }, gs)
+             .pi("M", M).pi("n", n).pi("hc", hc).pi("n_routes", R).pi("n_experts", E)
+             .pi("max_slots", MS).pi("n_gates", K).pf("scale", 0.9).pf("tscale", 0.75)
+             .ps("dtype", dt == RAD_F32 ? "f32" : "bf16").pi("gate_mask", 3);
+            hs.push_back(std::move(h));
+        }
+    }
+    {
+        const int64_t M = 4, K = 2, MS = 2, PH = 65;
+        Hand h("hc_token_gate_pid multi-row rollback + reset", "hc_token_gate_pid", 1e-5);
+        const float rg[8] = { 0.4f, 0.2f, 0.6f, 0.1f, 0.8f, 0.3f, 0.5f, 0.9f };
+        const float pcfg[10] = { 0.5f, 0.4f, 0.2f, 0.9f, 1.5f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        const float gcfg[10] = { 0.2f, 0.7f, 1.2f, 1.0f, 7.0f, 0.2f, 0.7f, 0.8f, 1.0f, 7.0f };
+        const int32_t on[4] = { (0 << 8) | 0x12, (0 << 8) | 2, (0 << 8) | 3, (1 << 8) | 4 };
+        const int32_t cu[3] = { 0, 3, 4 };
+        const int32_t na[2] = { 1, 2 };
+        h.raw(RAD_F32, { M, K }, rg, true)
+         .raw(RAD_F32, { K, 5 }, pcfg)
+         .raw(RAD_F32, { K, 5 }, gcfg)
+         .raw(RAD_I32, { M }, on)
+         .raw(RAD_I32, { 3 }, cu)
+         .raw(RAD_I32, { 2 }, na)
+         .dense(RAD_F32, { MS, K * PH * 2 }, hfill(491, 0.1f), true)
+         .pi("M", M).pi("n_gates", K).pi("max_slots", MS).pi("pid_hist", PH).pi("eval_mask", 3);
+        hs.push_back(std::move(h));
+    }
+    {
+        /* BUG-2: multi-chunk re-prefill tail (q_len <= pid_hist with 0x20 prefill bit) commits to hist[0]. */
+        const int64_t M = 30, K = 1, MS = 2, PH = 65;
+        Hand h("hc_token_gate_pid 0x20 re-prefill tail chunk", "hc_token_gate_pid", 1e-5);
+        std::vector<float> rg((size_t)M, 0.8f);
+        const float pcfg[5] = { 0.5f, 0.5f, 0.0f, 1.0f, 100.0f };
+        const float gcfg[5] = { 0.0f, 1.0f, 1.0f, 1.0f, 7.0f };
+        std::vector<int32_t> on((size_t)M, (1 << 8) | 0x20 | 2);
+        on[0] |= 0x10;
+        const int32_t cu[2] = { 0, (int32_t)M };
+        const int32_t na[1] = { 1 };
+        h.raw(RAD_F32, { M, K }, rg.data(), true)
+         .raw(RAD_F32, { K, 5 }, pcfg)
+         .raw(RAD_F32, { K, 5 }, gcfg)
+         .raw(RAD_I32, { M }, on.data())
+         .raw(RAD_I32, { 2 }, cu)
+         .raw(RAD_I32, { 1 }, na)
+         .dense(RAD_F32, { MS, K * PH * 2 }, hfill(492, 0.1f), true)
+         .pi("M", M).pi("n_gates", K).pi("max_slots", MS).pi("pid_hist", PH).pi("eval_mask", 1);
+        hs.push_back(std::move(h));
+    }
+
     /* ---- gate_mul: saturated gates -------------------------------------------------------- */
     {
         const int64_t M = 3, n = 37;

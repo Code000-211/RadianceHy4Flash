@@ -205,8 +205,12 @@ at once. Run it before adding a kernel plugin; the loader names only the first c
 | `hc_write` | `M`(range) `n` `hc` `dtype` | `y`, `inj`, `h`:inout |
 | `hc_project` | `M`(range) `n` `hc` `vsep`/opt `scale`:f64 `dtype` | `h`:inout, `v`, `on` |
 | `hc_add` | `M`(range) `n` `hc` `vsep`/opt `scale`:f64 `dtype` | `h`:inout, `v`, `on` |
-| `hc_cast_route` | `M`(range) `n` `hc` `n_routes` `max_slots` `min_margin`:f64 `dtype` | `h`, `rtbl`, `on` → `seq_route` |
-| `hc_cast_add` | `M`(range) `n` `hc` `n_routes` `n_experts` `max_slots` `scale`:f64 `dtype` | `h`:inout, `v`, `on`, `seq_route`, `rmap` |
+| `hc_cast_route` | `M`(range) `n` `hc` `n_routes` `max_slots` `min_margin`:f64 `dtype` `ood_rank`/opt `ood_max_dist`:f64/opt `ood_norm`/opt | `h`, `rtbl`, `on` → `seq_route`, `ood_basis`?, `ood_inv_std`?, `trace_out`? |
+| `hc_cast_add` | `M`(range) `n` `hc` `n_routes` `n_experts` `max_slots` `scale`:f64 `dtype` | `h`:inout, `v`, `on`, `seq_route`, `rmap`, `ecfg`? |
+| `hc_token_gate_eval` | `M`(range) `n` `hc` `n_gates` `dtype` `eval_mask`/opt `raw_mode`/opt | `h`, `gtbl`, `gcfg`, `on` → `row_gates` |
+| `hc_token_gate_pid` | `M`(range) `n_gates` `max_slots` `pid_hist` `eval_mask`/opt | `row_gates`:inout, `pid_cfg`, `gcfg`, `on`, `cu_seqlens`, `num_accepted`?, `pid_state`:inout |
+| `hc_token_gate_add` | `M`(range) `n` `hc` `n_gates` `scale`:f64 `dtype` `gate_mask`/opt | `h`:inout, `v`, `row_gates`, `gsteer`? |
+| `hc_cast_tgate_add` | `M`(range) `n` `hc` `n_routes` `n_experts` `max_slots` `n_gates` `scale`:f64 `tscale`:f64 `dtype` `gate_mask`/opt | `h`:inout, `v`, `on`, `seq_route`, `rmap`, `tv`, `row_gates`, `ecfg`?, `gsteer`? |
 | `layernorm` | `M`(range) `n` `eps`:f64 `dtype` | `x`, `w`w, `b`w? → `y` |
 | `grid_embed` | `M`(range) `n` `side` `dtype` | `x`:inout, `table`w, `coord` |
 | `grid_embed_pad` | `M`(range) `n` `side` `dtype` | `x`:inout, `table`w, `coord` |
@@ -406,13 +410,30 @@ keeps the unnormalised f32 values from the GGUF (`vsep` 0 = one shared vector, `
 per-stream table `[hc, n]`) and `scale` is any finite non-zero multiplier (negative scales invert
 the steering vector). A row whose flag is 0 is neither read nor written.
 
-`hc_cast_route` and `hc_cast_add` implement sequence-latched Conditional Activation Steering
-(`mode: "cast"`, `RAD_CVEC_MODE_CAST`). `hc_cast_route` runs at `cast.router_layer` on rows whose
-packed `on` flag carries phase `1` (last prefill token), scores the centered, L2-normalised
-`hc * n` residual activation against `rtbl` (`[mu, W[0..n_routes-1], bias[0..n_routes-1]]`), and
-latches the winning route (or `-1` if below `min_margin`) into `seq_route[slot]` on device with no
-host sync. `hc_cast_add` runs on steered layers for decode/verify rows (phase `2..4`), resolves
-`expert = rmap[seq_route[slot] * 3 + (phase - 2)]`, and applies `h[s] += scale * v[expert, s]`.
+`hc_cast_route` and `hc_cast_add` implement sequence-latched CAST routing (`mode: "cast"`,
+`RAD_CVEC_MODE_CAST`): on the last prefill token (`(on[r] & 0xF) == 1`), `hc_cast_route` scores the
+centered-normalized residual stream against `rtbl` (`[mu, W, bias]`), optionally evaluates
+Rank-R / diagonal-whitened OOD abstention against `ood_basis` / `ood_inv_std` (writing `-1` when
+`ood_dist > ood_max_dist` or margin `< min_margin`), records optional `trace_out` telemetry, and
+latches `seq_route[slot]` on device; on decode phases (`2 = think_early`, `3 = think_late`,
+`4 = output`), `hc_cast_add` looks up `rmap[seq_route[slot] * 3 + (phase - 2)]` and steers `h`
+according to optional `ecfg` (`0 = additive`, `1 = norm_preserving`, `2 = clamped_norm_preserving`
+with absolute `target_proj` or relative `target_cos`).
+
+`hc_token_gate_eval`, `hc_token_gate_pid`, and `hc_token_gate_add` implement CAST v2/v3 multi-gate
+per-token gating (up to `RAD_CONTROL_VECTOR_MAX_TOKEN_GATES` = 8 independent gates with per-gate
+`eval_mask`, `gate_mask`, and `[first_g, last_g]` layer ranges). Emitted at each gate's `gate_layer`
+*before* any steering on that layer, `hc_token_gate_eval` computes centered-normalized cosine
+`s = ((h[r] - mu[g]) . c[g]) * rsqrt(||h[r] - mu[g]||^2 + 1e-12)` and soft-ramps `v = sign * s`
+over `[tau_lo, tau_hi]` into `row_gates[r, g]` (or raw exceedance `e_t in [0, 1]` with `-1.0f`
+phase-mask sentinel when `raw_mode != 0`). When PID is active (`tgate_has_pid != 0`),
+`hc_token_gate_pid` executes a DFly2-safe card-side rolling-window leaky-PID scan indexed by
+`num_accepted - 1` (resetting on `on[r] & 0x10`). `hc_token_gate_add` fast-path exits whenever
+all active `row_gates[r, 0..K-1]` are `0.0f`, and otherwise applies additive, `norm_preserving`,
+or `clamped_norm_preserving` steering per gate via optional `gsteer`. `hc_cast_tgate_add` fuses
+`hc_cast_add` and `hc_token_gate_add` on shared layers in a single residual stream pass, loading
+and storing `h` once in registers when either CAST or token-gate steering is active and skipping
+untouched rows otherwise.
 
 `hc_read` and `hc_write` are the gated residual pair a hyper-connection model has instead of a
 pre-norm and a residual add. The stream is `hc` times the model width; every block reads a mix of

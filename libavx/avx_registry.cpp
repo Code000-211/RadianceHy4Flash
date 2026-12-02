@@ -131,15 +131,49 @@ static const RadParamSpec pHcProject[] = { P_INT("M"), P_INT("n"), P_INT("hc"), 
 static const RadOperandSpec oHcProject[] = { INOUT("h"), OPD("v"), OPD("on") };
 static const RadParamSpec pHcCastRoute[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("max_slots"),
-    P_F64("min_margin"), P_STR("dtype"),
+    P_F64("min_margin"), P_STR("dtype"), P_INTO("ood_rank"), P_F64O("ood_max_dist"),
+    P_INTO("ood_norm"),
 };
-static const RadOperandSpec oHcCastRoute[] = { OPD("h"), OPD("rtbl"), OPD("on"), OUT("seq_route") };
+static const RadOperandSpec oHcCastRoute[] = {
+    OPD("h"), OPD("rtbl"), OPD("on"), OUT("seq_route"),
+    OPD_O("ood_basis"), OPD_O("ood_inv_std"), OUT_O("trace_out"),
+};
 static const RadParamSpec pHcCastAdd[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("n_experts"),
     P_INT("max_slots"), P_F64("scale"), P_STR("dtype"),
 };
 static const RadOperandSpec oHcCastAdd[] = {
+    INOUT("h"), OPD("v"), OPD("on"), OPD("seq_route"), OPD("rmap"), OPD_O("ecfg"),
+};
+static const RadParamSpec pHcTokenGateEval[] = {
+    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_gates"), P_STR("dtype"),
+    P_INTO("eval_mask"), P_INTO("raw_mode"),
+};
+static const RadOperandSpec oHcTokenGateEval[] = {
+    OPD("h"), OPD("gtbl"), OPD("gcfg"), OPD("on"), OUT("row_gates"),
+};
+static const RadParamSpec pHcTokenGatePid[] = {
+    P_INT("M"), P_INT("n_gates"), P_INT("max_slots"), P_INT("pid_hist"), P_INTO("eval_mask"),
+};
+static const RadOperandSpec oHcTokenGatePid[] = {
+    INOUT("row_gates"), OPD("pid_cfg"), OPD("gcfg"), OPD("on"), OPD("cu_seqlens"),
+    OPD_O("num_accepted"), INOUT("pid_state"),
+};
+static const RadParamSpec pHcTokenGateAdd[] = {
+    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_gates"), P_F64("scale"), P_STR("dtype"),
+    P_INTO("gate_mask"),
+};
+static const RadOperandSpec oHcTokenGateAdd[] = {
+    INOUT("h"), OPD("v"), OPD("row_gates"), OPD_O("gsteer"),
+};
+static const RadParamSpec pHcCastTgateAdd[] = {
+    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("n_experts"),
+    P_INT("max_slots"), P_INT("n_gates"), P_F64("scale"), P_F64("tscale"), P_STR("dtype"),
+    P_INTO("gate_mask"),
+};
+static const RadOperandSpec oHcCastTgateAdd[] = {
     INOUT("h"), OPD("v"), OPD("on"), OPD("seq_route"), OPD("rmap"),
+    OPD("tv"), OPD("row_gates"), OPD_O("ecfg"), OPD_O("gsteer"),
 };
 
 static const RadParamSpec pMtpEnter[]   = { P_INT("M"), P_INT("n"), P_INT("hc"), P_F64("eps"),
@@ -1142,6 +1176,16 @@ static const RadOpSchema kSchemas[] = {
   "Sequence-latched CAST activation router." },
 { "hc_cast_add", ARR(pHcCastAdd), ARR(oHcCastAdd),
   "Sequence-latched CAST additive expert steering." },
+{ "hc_token_gate_eval", ARR(pHcTokenGateEval), ARR(oHcTokenGateEval),
+  "CAST v2/v3 per-token multi-gate evaluator: computes centered-normalized cosine soft-ramp "
+  "alphas (or raw exceedance when raw_mode!=0) into row_gates[M, n_gates] on active decode phases." },
+{ "hc_token_gate_pid", ARR(pHcTokenGatePid), ARR(oHcTokenGatePid),
+  "CAST v3 DFly2-safe card-side rolling-window leaky-PID scan over row_gates[M, n_gates]." },
+{ "hc_token_gate_add", ARR(pHcTokenGateAdd), ARR(oHcTokenGateAdd),
+  "CAST v2/v3 per-token multi-gate steering: additive, norm_preserving, or "
+  "clamped_norm_preserving via optional gsteer and gate_mask, returning untouched when inactive." },
+{ "hc_cast_tgate_add", ARR(pHcCastTgateAdd), ARR(oHcCastTgateAdd),
+  "Fused CAST sequence-latched + per-token multi-gate steering in a single stream pass." },
 { "mtp_enter", ARR(pMtpEnter), ARR(oMtpEnter),
   "MTP head entry: two norms, a per-sub-stream fc and a broadcast fc. `fc` names the two "
   "matrices' stored format; a host kernel reads them as the dense tensors it is handed." },
@@ -1942,6 +1986,18 @@ SIMPLE("avx_hc_cast_route", "hc_cast_route", "norm",
 SIMPLE("avx_hc_cast_add", "hc_cast_add", "norm",
        "CAST additive steering: applies routed expert per-stream direction", DT_FLOAT,
        L(hc_cast_add)),
+SIMPLE("avx_hc_token_gate_eval", "hc_token_gate_eval", "norm",
+       "CAST v2/v3 per-token gate eval: computes soft-ramp per-row gate alphas", DT_FLOAT,
+       L(hc_token_gate_eval)),
+SIMPLE("avx_hc_token_gate_pid", "hc_token_gate_pid", "norm",
+       "CAST v3 DFly2-safe rolling-window leaky-PID scan", DT_ANY,
+       L(hc_token_gate_pid)),
+SIMPLE("avx_hc_token_gate_add", "hc_token_gate_add", "norm",
+       "CAST v2/v3 per-token gate steering: additive, norm_preserving, or clamped_norm_preserving",
+       DT_FLOAT, L(hc_token_gate_add)),
+SIMPLE("avx_hc_cast_tgate_add", "hc_cast_tgate_add", "norm",
+       "Fused CAST v3 + multi-gate token steering in one pass",
+       DT_FLOAT, L(hc_cast_tgate_add)),
 ROWL("avx_mtp_enter", "mtp_enter", "norm",
      "MTP head entry: two norms, a per-sub-stream fc and a broadcast fc",
      DT_FLOAT ", or fc matrices of E4M3 / int8 codes with a scale plane, joined", L(mtp_enter),

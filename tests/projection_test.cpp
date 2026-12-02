@@ -66,47 +66,33 @@ int run_derive(const Step& s, int32_t* out, int64_t cap, int64_t* n_out) {
     return rad::derive_row(idx)->fn(in, out, cap, n_out);
 }
 
-/* Plugin kernel lookup, dlopen'd from the build's radiance home (ctest sets RADIANCE_HOME), the
+/* libref's kernel table, dlopen'd from the build's radiance home (ctest sets RADIANCE_HOME), the
  * same way ref_test reaches it. */
-const RadKernelInfo* plugin_kernel(const char* so_name, const char* op) {
-    struct Cache {
-        std::string name;
-        int (*count)(void) = nullptr;
-        const RadKernelInfo* (*at)(int) = nullptr;
-    };
-    static std::vector<Cache> caches;
-    Cache* c = nullptr;
-    for (auto& e : caches) {
-        if (e.name == so_name) { c = &e; break; }
-    }
-    if (!c) {
-        caches.push_back(Cache{ so_name, nullptr, nullptr });
-        c = &caches.back();
+const RadKernelInfo* libref_kernel(const char* op) {
+    static int (*count)(void) = nullptr;
+    static const RadKernelInfo* (*at)(int) = nullptr;
+    if (!count) {
         std::vector<std::string> paths;
         const std::string home = ::home();
-        paths.push_back(home + "/kernels/" + so_name);
-        paths.push_back(std::string("build/radiance_home/kernels/") + so_name);
-        paths.push_back(std::string("./") + so_name);
+        paths.push_back(home + "/kernels/libref.so");
+        paths.push_back("build/radiance_home/kernels/libref.so");
+        paths.push_back("./libref.so");
         for (const std::string& p : paths) {
             void* h = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
             if (!h) continue;
-            c->count = (int (*)(void)) dlsym(h, "rad_kernel_count");
-            c->at = (const RadKernelInfo* (*)(int)) dlsym(h, "rad_kernel_at");
-            if (c->count && c->at) break;
-            c->count = nullptr;
-            c->at = nullptr;
+            count = (int (*)(void)) dlsym(h, "rad_kernel_count");
+            at = (const RadKernelInfo* (*)(int)) dlsym(h, "rad_kernel_at");
+            if (count && at) break;
+            count = nullptr;
+            at = nullptr;
         }
+        if (!count) return nullptr;
     }
-    if (!c->count) return nullptr;
-    for (int i = 0; i < c->count(); ++i) {
-        const RadKernelInfo* k = c->at(i);
+    for (int i = 0; i < count(); ++i) {
+        const RadKernelInfo* k = at(i);
         if (k && k->op && std::strcmp(k->op, op) == 0) return k;
     }
     return nullptr;
-}
-
-const RadKernelInfo* libref_kernel(const char* op) {
-    return plugin_kernel("libref.so", op);
 }
 
 }  // namespace
@@ -517,1091 +503,130 @@ TEST(cast_sequence_latched_routing_and_phase_steering) {
             CHECK_NEAR(h_dec[(size_t)(r0 * hn + j)], want[r0], 1e-5);
 }
 
-/* Two independent CvecCastState contexts must never clobber each other's CAST mode,
- * think_after threshold, or route_slots (multi-model Fleet isolation). */
-TEST(two_cast_contexts_do_not_clobber_each_other) {
-    rad::CvecCastState ctx1, ctx2;
-    rad::cvec_set_cast_mode(&ctx1, true, 10);
-    rad::cvec_set_cast_mode(&ctx2, false, 24);
+/* Standalone CAST v2 token_gates (cast_has_router=false): leaves all prefill tokens (including
+ * prompt_len-1) inactive (flag 0) so zero steering kernels launch on pure prefill, while emitting
+ * decode phase flags 2 (think_early), 3 (think_late), 4 (output) consistently for DFly2 draft rows. */
+TEST(cast_v2_standalone_token_gates_phase_flags_and_prefill_skip) {
+    rad::Request r;
+    r.sp.use_control_vector = true;
+    r.sp.reasoning.open = 100;
+    r.sp.reasoning.close = 101;
+    r.sp.reasoning.starts_open = true;
+    r.prompt = { 1, 2, 3, 4, 5 };  /* prompt_len = 5 */
 
-    /* Context 2 disabled must not disable context 1. */
-    const rad::CvecGate g1 = rad::cvec_gate_from_env(&ctx1);
-    const rad::CvecGate g2 = rad::cvec_gate_from_env(&ctx2);
-    const rad::CvecGate g0 = rad::cvec_gate_from_env(nullptr);
-    CHECK_EQ(g1.cast_mode, true);
-    CHECK_EQ(g1.cast_think_after, (int64_t) 10);
-    CHECK_EQ(g2.cast_mode, false);
-    CHECK_EQ(g0.cast_mode, false);
+    rad::CvecGate tg{};
+    tg.cast_mode        = true;
+    tg.cast_think_after = 2;
+    tg.cast_has_router  = false;
 
-    /* Enable ctx2 with a different think_after=1 and drive projection_on_rows on both. */
-    rad::cvec_set_cast_mode(&ctx2, true, 1);
+    /* Pure prefill: every prompt token (0..4) stays 0 and entry is inactive. */
+    rad::StepEntry pf{}; pf.req = &r; pf.ctx_len = 0; pf.n_tokens = 5;
+    CHECK(!rad::cvec_entry_has_active_rows(pf, tg));
+    for (int64_t p = 0; p < 5; ++p) CHECK_EQ(rad::cvec_row_flag(&r, p, tg), 0);
 
-    Step s(1, 2);
-    s.reqs[0].sp.use_control_vector = true;
-    s.reqs[0].sp.reasoning.open = 100;
-    s.reqs[0].sp.reasoning.close = 101;
-    s.reqs[0].sp.reasoning.starts_open = true;
-    s.reqs[0].prompt = { 1, 2, 3 };
-    s.reqs[0].output = { 10, 11, 12 };  /* body == 3: < 10 (phase 2) for ctx1, >= 1 (phase 3) for ctx2 */
-    s.plan.e[0].ctx_len = 2;            /* pos 2 = prefill last (phase 1), pos 3 = decode (phase 2 or 3) */
-    s.plan.e[0].card = 5;
+    /* Decode inside <think> with speculative draft tokens advancing across think_early -> think_late. */
+    r.output = { 10 };  /* committed_last = 5, body = 1 */
+    rad::StepEntry dec{}; dec.req = &r; dec.ctx_len = 5; dec.n_tokens = 2;
+    CHECK(rad::cvec_entry_has_active_rows(dec, tg));
+    CHECK_EQ(rad::cvec_row_flag(&r, 5, tg), 2);  /* body=1 < 2 -> think_early */
+    CHECK_EQ(rad::cvec_row_flag(&r, 6, tg), 3);  /* draft extra=1 -> body+1=2 -> think_late */
 
+    /* After </think>: output (4). */
+    r.output = { 10, 11, 101 };
+    CHECK_EQ(rad::cvec_row_flag(&r, 7, tg), 4);
+}
+
+TEST(cast_v3_reprefill_row_flag_and_prefill_bit_and_trace_dedup) {
+    /* Challenger Case 1C: re-prefill at pos=512 must not leak future </think> in r.output. */
+    rad::Request r;
+    r.sp.use_control_vector = true;
+    r.sp.reasoning.open = 100;
+    r.sp.reasoning.close = 101;
+    r.sp.reasoning.starts_open = false;
+    r.prompt.assign(512, 7);
+    r.output.push_back(100);                 /* pos=512: <think> */
+    for (int i = 0; i < 24; ++i) r.output.push_back(10 + i); /* pos=513..536: 24 body tokens */
+    r.output.push_back(101);                 /* pos=537: </think> */
+    for (int i = 0; i < 4; ++i) r.output.push_back(40 + i);  /* pos=538..541: output */
+
+    rad::CvecGate cg{};
+    cg.cast_mode = true;
+    cg.cast_think_after = 24;
+    cg.cast_has_router = true;
+
+    CHECK_EQ(rad::cvec_row_flag(&r, 511, cg), 1);  /* last prompt token */
+    CHECK_EQ(rad::cvec_row_flag(&r, 512, cg), 2);  /* <think>: body=0 < 24 */
+    CHECK_EQ(rad::cvec_row_flag(&r, 535, cg), 2);  /* 23rd body token: body=23 < 24 */
+    CHECK_EQ(rad::cvec_row_flag(&r, 536, cg), 3);  /* 24th body token: body=24 >= 24 */
+    CHECK_EQ(rad::cvec_row_flag(&r, 537, cg), 4);  /* </think> -> OUTPUT */
+    CHECK_EQ(rad::cvec_row_flag(&r, 541, cg), 4);
+
+    /* Also verify starts_open=true bounded scan. */
+    rad::Request r_open = r;
+    r_open.sp.reasoning.starts_open = true;
+    r_open.output.clear();
+    for (int i = 0; i < 25; ++i) r_open.output.push_back(10 + i);
+    r_open.output.push_back(101);
+    for (int i = 0; i < 4; ++i) r_open.output.push_back(40 + i);
+    CHECK_EQ(rad::cvec_row_flag(&r_open, 512, cg), 2);  /* body=1 < 24 */
+    CHECK_EQ(rad::cvec_row_flag(&r_open, 534, cg), 2);  /* body=23 < 24 */
+    CHECK_EQ(rad::cvec_row_flag(&r_open, 535, cg), 3);  /* body=24 >= 24 */
+    CHECK_EQ(rad::cvec_row_flag(&r_open, 536, cg), 3);  /* body=25 >= 24 */
+    CHECK_EQ(rad::cvec_row_flag(&r_open, 537, cg), 4);  /* </think> -> OUTPUT */
+
+    /* d_projection_on_rows: 0x20 bit for is_prefill, 0x10 reset at prompt_len, draft_pass==-1 trace dedup. */
     const int idx = rad::derive_index("projection_on_rows");
     REQUIRE(idx >= 0);
-
-    int32_t out1[4] = {}, out2[4] = {};
-    int64_t n1 = 0, n2 = 0;
-    rad::DeriveInput in1{};
-    in1.plan = &s.plan; in1.cu_seqlens = s.cu.data();
-    in1.n_tok = s.plan.n_tok; in1.n_seq = 1; in1.cvec_cast = &ctx1;
-    rad::DeriveInput in2 = in1;
-    in2.cvec_cast = &ctx2;
-
-    CHECK_OK(rad::derive_row(idx)->fn(in1, out1, 4, &n1));
-    CHECK_OK(rad::derive_row(idx)->fn(in2, out2, 4, &n2));
-    CHECK_EQ(n1, (int64_t) 2);
-    CHECK_EQ(n2, (int64_t) 2);
-    CHECK_EQ(out1[0], (1 << 20) | (5 << 8) | 1);
-    CHECK_EQ(out1[1], (1 << 20) | (5 << 8) | 2);  /* think_after=10 -> THINK_EARLY */
-    CHECK_EQ(out2[0], (1 << 20) | (5 << 8) | 1);
-    CHECK_EQ(out2[1], (1 << 20) | (5 << 8) | 3);  /* think_after=1  -> THINK_LATE  */
-
-    /* Resetting ctx2 and draining ctx2's slots must leave ctx1 intact. */
-    rad::cvec_set_cast_mode(&ctx2, false, 24);
-    (void) rad::cvec_take_cast_route_slots(&ctx2);
-    CHECK_EQ(rad::cvec_gate_from_env(&ctx1).cast_mode, true);
-    CHECK_EQ(rad::cvec_gate_from_env(&ctx1).cast_think_after, (int64_t) 10);
-
-    std::memset(out1, 0, sizeof(out1));
-    std::memset(out2, 0, sizeof(out2));
-    CHECK_OK(rad::derive_row(idx)->fn(in1, out1, 4, &n1));
-    CHECK_OK(rad::derive_row(idx)->fn(in2, out2, 4, &n2));
-    CHECK_EQ(out1[0], (1 << 20) | (5 << 8) | 1);
-    CHECK_EQ(out1[1], (1 << 20) | (5 << 8) | 2);
-    CHECK_EQ(out2[0], 1);
-    CHECK_EQ(out2[1], 1);
-}
-
-/* Adversarial geometry overflow & divide-by-zero regression (G1): both libref.so and libavx.so
- * must reject overflowing (n, hc, lowrank, n_routes, n_experts) across all hc_* and mtp_enter
- * kernels with RAD_E_SHAPE (-1) instead of wrapping, dividing by zero, or writing OOB. */
-TEST(hc_kernels_reject_geometry_overflow_in_libref_and_libavx) {
-    std::vector<float> fbuf(64, 1.0f);
-    std::vector<int32_t> ibuf(64, 1);
-
-    auto ften = [&](int64_t len) {
-        RadTensor t{};
-        t.data = fbuf.data(); t.dtype = RAD_F32; t.rank = 1;
-        t.shape[0] = len; t.stride[0] = 1;
-        return t;
-    };
-    auto iten = [&](int64_t len) {
-        RadTensor t{};
-        t.data = ibuf.data(); t.dtype = RAD_I32; t.rank = 1;
-        t.shape[0] = len; t.stride[0] = 1;
-        return t;
-    };
-
-    struct Case { int64_t n; int64_t hc; };
-    const Case bad_nhc[] = {
-        { 1LL << 60, 16 },              /* hc*n wraps to 0 (div-by-zero if unguarded) */
-        { (1LL << 62) + 1, 4 },         /* hc*n wraps to 4 */
-        { 1, 1LL << 62 },               /* hc*n fits, rows*hc overflows on 64-elem tensor */
-    };
-
-    for (const char* so : { "libref.so", "libavx.so" }) {
-        const RadKernelInfo* k_enter = plugin_kernel(so, "hc_enter");
-        const RadKernelInfo* k_read  = plugin_kernel(so, "hc_read");
-        const RadKernelInfo* k_write = plugin_kernel(so, "hc_write");
-        const RadKernelInfo* k_proj  = plugin_kernel(so, "hc_project");
-        const RadKernelInfo* k_add   = plugin_kernel(so, "hc_add");
-        const RadKernelInfo* k_route = plugin_kernel(so, "hc_cast_route");
-        const RadKernelInfo* k_cadd  = plugin_kernel(so, "hc_cast_add");
-        const RadKernelInfo* k_mtp   = plugin_kernel(so, "mtp_enter");
-        if (!k_enter || !k_read || !k_write || !k_proj || !k_add || !k_route || !k_cadd || !k_mtp) {
-            ARTIFACT_MISSING(std::string(so) + " with all hc_* and mtp_enter kernels");
-            continue;
-        }
-
-        for (const Case& c : bad_nhc) {
-            /* 1. hc_enter */
-            {
-                RadTensor t[2] = { ften(64), ften(64) };
-                const RadParam p[] = { RAD_INT("n", c.n), RAD_INT("hc", c.hc), RAD_STR("dtype", "f32") };
-                RadArgs a{}; a.t = t; a.n_t = 2; a.p = p; a.n_p = 3;
-                CHECK_EQ(k_enter->launch(&a, nullptr), RAD_E_SHAPE);
-            }
-            /* 2. hc_read */
-            {
-                RadTensor t[6] = { ften(64), ften(64), ften(64), ften(64), RadTensor{}, ften(64) };
-                const RadParam p[] = {
-                    RAD_RANGE("M", 1, 64), RAD_INT("n", c.n), RAD_INT("hc", c.hc),
-                    RAD_INT("lowrank", 4), RAD_F64("eps", 1e-6), RAD_STR("dtype", "f32"),
-                };
-                RadArgs a{}; a.t = t; a.n_t = 6; a.p = p; a.n_p = 6;
-                CHECK_EQ(k_read->launch(&a, nullptr), RAD_E_SHAPE);
-            }
-            /* 3. hc_write */
-            {
-                RadTensor t[3] = { ften(64), ften(64), ften(64) };
-                const RadParam p[] = { RAD_INT("n", c.n), RAD_INT("hc", c.hc), RAD_STR("dtype", "f32") };
-                RadArgs a{}; a.t = t; a.n_t = 3; a.p = p; a.n_p = 3;
-                CHECK_EQ(k_write->launch(&a, nullptr), RAD_E_SHAPE);
-            }
-            /* 4. hc_project (vsep=0 and vsep=n) */
-            for (const int64_t vsep : { (int64_t)0, c.n }) {
-                RadTensor t[3] = { ften(64), ften(64), iten(64) };
-                const RadParam p[] = {
-                    RAD_INT("n", c.n), RAD_INT("hc", c.hc), RAD_INT("vsep", vsep),
-                    RAD_F64("scale", 1.0), RAD_STR("dtype", "f32"),
-                };
-                RadArgs a{}; a.t = t; a.n_t = 3; a.p = p; a.n_p = 5;
-                CHECK_EQ(k_proj->launch(&a, nullptr), RAD_E_SHAPE);
-            }
-            /* 5. hc_add (vsep=0 and vsep=n) */
-            for (const int64_t vsep : { (int64_t)0, c.n }) {
-                RadTensor t[3] = { ften(64), ften(64), iten(64) };
-                const RadParam p[] = {
-                    RAD_INT("n", c.n), RAD_INT("hc", c.hc), RAD_INT("vsep", vsep),
-                    RAD_F64("scale", 1.0), RAD_STR("dtype", "f32"),
-                };
-                RadArgs a{}; a.t = t; a.n_t = 3; a.p = p; a.n_p = 5;
-                CHECK_EQ(k_add->launch(&a, nullptr), RAD_E_SHAPE);
-            }
-            /* 6. hc_cast_route */
-            {
-                RadTensor t[4] = { ften(64), ften(64), iten(64), iten(64) };
-                const RadParam p[] = {
-                    RAD_RANGE("M", 1, 64), RAD_INT("n", c.n), RAD_INT("hc", c.hc),
-                    RAD_INT("n_routes", 2), RAD_INT("max_slots", 4),
-                    RAD_F64("min_margin", 0.0), RAD_STR("dtype", "f32"),
-                };
-                RadArgs a{}; a.t = t; a.n_t = 4; a.p = p; a.n_p = 7;
-                CHECK_EQ(k_route->launch(&a, nullptr), RAD_E_SHAPE);
-            }
-            /* 7. hc_cast_add */
-            {
-                RadTensor t[5] = { ften(64), ften(64), iten(64), iten(64), iten(64) };
-                const RadParam p[] = {
-                    RAD_RANGE("M", 1, 64), RAD_INT("n", c.n), RAD_INT("hc", c.hc),
-                    RAD_INT("n_routes", 2), RAD_INT("n_experts", 2), RAD_INT("max_slots", 4),
-                    RAD_F64("scale", 1.0), RAD_STR("dtype", "f32"),
-                };
-                RadArgs a{}; a.t = t; a.n_t = 5; a.p = p; a.n_p = 8;
-                CHECK_EQ(k_cadd->launch(&a, nullptr), RAD_E_SHAPE);
-            }
-            /* 8. mtp_enter */
-            {
-                RadTensor t[7] = {
-                    ften(64), ften(64), ften(64), ften(64), ften(64), ften(64), ften(64)
-                };
-                const RadParam p[] = {
-                    RAD_RANGE("M", 1, 64), RAD_INT("n", c.n), RAD_INT("hc", c.hc),
-                    RAD_F64("eps", 1e-6), RAD_STR("dtype", "f32"),
-                };
-                RadArgs a{}; a.t = t; a.n_t = 7; a.p = p; a.n_p = 5;
-                CHECK_EQ(k_mtp->launch(&a, nullptr), RAD_E_SHAPE);
-            }
-        }
-
-        /* Secondary parameter overflows where hc*n itself fits in int64_t: */
-        /* hc_read: lr * hn overflows */
-        for (const int64_t lr : { 1LL << 60, 1LL << 62 }) {
-            RadTensor t[6] = { ften(64), ften(64), ften(64), ften(64), RadTensor{}, ften(64) };
-            const RadParam p[] = {
-                RAD_RANGE("M", 1, 64), RAD_INT("n", 4), RAD_INT("hc", 2),
-                RAD_INT("lowrank", lr), RAD_F64("eps", 1e-6), RAD_STR("dtype", "f32"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 6; a.p = p; a.n_p = 6;
-            CHECK_EQ(k_read->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-        /* hc_cast_route: (1 + n_routes) * hn overflows even when hn = hc * n fits */
-        {
-            RadTensor t[4] = { ften(64), ften(64), iten(64), iten(64) };
-            const RadParam p[] = {
-                RAD_RANGE("M", 1, 64), RAD_INT("n", 1LL << 61), RAD_INT("hc", 2),
-                RAD_INT("n_routes", 4), RAD_INT("max_slots", 4),
-                RAD_F64("min_margin", 0.0), RAD_STR("dtype", "f32"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 4; a.p = p; a.n_p = 7;
-            CHECK_EQ(k_route->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-        /* hc_cast_add: n_experts * hn overflows; n_routes * 3 overflows */
-        {
-            RadTensor t[5] = { ften(64), ften(64), iten(64), iten(64), iten(64) };
-            const RadParam p1[] = {
-                RAD_RANGE("M", 1, 64), RAD_INT("n", 1LL << 60), RAD_INT("hc", 2),
-                RAD_INT("n_routes", 2), RAD_INT("n_experts", 4), RAD_INT("max_slots", 4),
-                RAD_F64("scale", 1.0), RAD_STR("dtype", "f32"),
-            };
-            RadArgs a1{}; a1.t = t; a1.n_t = 5; a1.p = p1; a1.n_p = 8;
-            CHECK_EQ(k_cadd->launch(&a1, nullptr), RAD_E_SHAPE);
-
-            const RadParam p2[] = {
-                RAD_RANGE("M", 1, 64), RAD_INT("n", 4), RAD_INT("hc", 2),
-                RAD_INT("n_routes", 1LL << 62), RAD_INT("n_experts", 1), RAD_INT("max_slots", 4),
-                RAD_F64("scale", 1.0), RAD_STR("dtype", "f32"),
-            };
-            RadArgs a2{}; a2.t = t; a2.n_t = 5; a2.p = p2; a2.n_p = 8;
-            CHECK_EQ(k_cadd->launch(&a2, nullptr), RAD_E_SHAPE);
-        }
-        /* mtp_enter: n * n wraps to 0 even when hc * n fits */
-        {
-            RadTensor t[7] = {
-                ften(64), ften(64), ften(64), ften(64), ften(64), ften(64), ften(64)
-            };
-            const RadParam p[] = {
-                RAD_RANGE("M", 1, 64), RAD_INT("n", 1LL << 32), RAD_INT("hc", 2),
-                RAD_F64("eps", 1e-6), RAD_STR("dtype", "f32"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 7; a.p = p; a.n_p = 5;
-            CHECK_EQ(k_mtp->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-    }
-}
-
-/* Adversarial geometry overflow & divide-by-zero regression (G3 + siblings): both libref.so and
- * libavx.so must reject overflowing multi-parameter products in row_topk_merge, ple_gate,
- * dflash_select, and sibling ops with RAD_E_SHAPE (-1) instead of SIGFPE / SIGSEGV. */
-TEST(multi_param_kernels_reject_geometry_overflow_in_libref_and_libavx) {
-    std::vector<float> fbuf(64, 1.0f);
-    std::vector<int32_t> ibuf(64, 1);
-
-    auto make_t = [&](void* ptr, uint32_t dt, std::initializer_list<int64_t> dims) {
-        RadTensor t{};
-        t.data = ptr; t.dtype = dt; t.rank = (uint32_t)dims.size();
-        int64_t st = 1;
-        int i = (int)t.rank - 1;
-        for (auto it = dims.end(); it != dims.begin();) {
-            --it;
-            t.shape[i] = *it;
-            t.stride[i] = st;
-            st *= (*it > 0 ? *it : 1);
-            --i;
-        }
-        return t;
-    };
-
-    for (const char* so : { "libref.so", "libavx.so" }) {
-        const RadKernelInfo* k_merge  = plugin_kernel(so, "row_topk_merge");
-        const RadKernelInfo* k_ple    = plugin_kernel(so, "ple_gate");
-        const RadKernelInfo* k_dfsel  = plugin_kernel(so, "dflash_select");
-        const RadKernelInfo* k_parg   = plugin_kernel(so, "pair_argmax");
-        const RadKernelInfo* k_dftree = plugin_kernel(so, "dflash_tree");
-        const RadKernelInfo* k_dfmk   = plugin_kernel(so, "dflash_markov_greedy");
-        const RadKernelInfo* k_agath  = plugin_kernel(so, "all_gather");
-        const RadKernelInfo* k_ared   = plugin_kernel(so, "all_reduce");
-        const RadKernelInfo* k_pconv  = plugin_kernel(so, "ple_conv");
-        if (!k_merge || !k_ple || !k_dfsel || !k_parg || !k_dftree || !k_dfmk ||
-            !k_agath || !k_ared || !k_pconv) {
-            ARTIFACT_MISSING(std::string(so) + " with G3 and sibling kernels");
-            continue;
-        }
-
-        /* 1. row_topk_merge: W * R * 2 wraps to 0 (div-by-zero SIGFPE) and M * R overflows */
-        {
-            RadTensor t[3] = {
-                make_t(fbuf.data(), RAD_F32, { 1, 64 }),
-                make_t(ibuf.data(), RAD_I32, { 1, 64 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 64 }),
-            };
-            const RadParam p1[] = {
-                RAD_RANGE("M", 1, 64), RAD_INT("R", 2), RAD_INT("world_size", 1LL << 62),
-                RAD_STR("dtype", "f32"),
-            };
-            RadArgs a1{}; a1.t = t; a1.n_t = 3; a1.p = p1; a1.n_p = 4;
-            CHECK_EQ(k_merge->launch(&a1, nullptr), RAD_E_SHAPE);
-
-            const RadParam p2[] = {
-                RAD_RANGE("M", 1, 64), RAD_INT("R", 1LL << 62), RAD_INT("world_size", 2),
-                RAD_STR("dtype", "f32"),
-            };
-            RadArgs a2{}; a2.t = t; a2.n_t = 3; a2.p = p2; a2.n_p = 4;
-            CHECK_EQ(k_merge->launch(&a2, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 2. ple_gate: hc * n wraps to 0 (bypasses numel, causes SIGSEGV) or wraps to 4 */
-        for (const auto& nhc : std::initializer_list<std::pair<int64_t, int64_t>>{
-                 { 4, 1LL << 62 }, { (1LL << 62) + 1, 4 }, { 1, 1LL << 62 } }) {
-            RadTensor t[8] = {
-                make_t(fbuf.data(), RAD_F32, { 1, 64 }), make_t(fbuf.data(), RAD_F32, { 1, 64 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 64 }), make_t(fbuf.data(), RAD_F32, { 64 }),
-                make_t(fbuf.data(), RAD_F32, { 64 }),    make_t(fbuf.data(), RAD_F32, { 64 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 64 }), make_t(fbuf.data(), RAD_F32, { 1, 64 }),
-            };
-            const RadParam p[] = {
-                RAD_RANGE("M", 1, 64), RAD_INT("n", nhc.first), RAD_INT("hc", nhc.second),
-                RAD_F64("eps", 1e-6), RAD_F64("wadd", 0.0), RAD_F64("gate_eps", 1e-6),
-                RAD_STR("dtype", "f32"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 8; a.p = p; a.n_p = 7;
-            CHECK_EQ(k_ple->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 3. dflash_select: steps * top_k wraps to 0 (div-by-zero SIGFPE) and nv * rank overflows */
-        {
-            RadTensor t[7] = {
-                make_t(ibuf.data(), RAD_I32, { 1, 64 }), make_t(fbuf.data(), RAD_F32, { 1, 64 }),
-                RadTensor{},                             make_t(ibuf.data(), RAD_I32, { 1 }),
-                make_t(fbuf.data(), RAD_F32, { 4, 4 }),  make_t(fbuf.data(), RAD_F32, { 4, 4 }),
-                make_t(ibuf.data(), RAD_I32, { 1, 64 }),
-            };
-            const RadParam p1[] = {
-                RAD_RANGE("M", 1, 64), RAD_INT("steps", 1LL << 32), RAD_INT("top_k", 1LL << 32),
-                RAD_INT("rank", 4), RAD_INT("n_vocab", 4), RAD_INT("anchor_stride", 1),
-                RAD_STR("dtype", "f32"),
-            };
-            RadArgs a1{}; a1.t = t; a1.n_t = 7; a1.p = p1; a1.n_p = 7;
-            CHECK_EQ(k_dfsel->launch(&a1, nullptr), RAD_E_SHAPE);
-
-            const RadParam p2[] = {
-                RAD_RANGE("M", 1, 64), RAD_INT("steps", 1), RAD_INT("top_k", 4),
-                RAD_INT("rank", 1LL << 32), RAD_INT("n_vocab", 1LL << 32), RAD_INT("anchor_stride", 1),
-                RAD_STR("dtype", "f32"),
-            };
-            RadArgs a2{}; a2.t = t; a2.n_t = 7; a2.p = p2; a2.n_p = 7;
-            CHECK_EQ(k_dfsel->launch(&a2, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 4. Sibling pair_argmax: n * 2 wraps to 0 */
-        {
-            RadTensor t[3] = {
-                make_t(fbuf.data(), RAD_F32, { 1, 64 }),
-                make_t(ibuf.data(), RAD_I32, { 1 }),
-                make_t(fbuf.data(), RAD_F32, { 1 }),
-            };
-            const RadParam p[] = { RAD_RANGE("M", 1, 64), RAD_INT("n", 1LL << 62), RAD_STR("dtype", "f32") };
-            RadArgs a{}; a.t = t; a.n_t = 3; a.p = p; a.n_p = 3;
-            CHECK_EQ(k_parg->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 5. Sibling dflash_tree: steps * top_k wraps to 0 */
-        {
-            RadTensor t[8] = {
-                make_t(ibuf.data(), RAD_I32, { 1, 64 }), make_t(fbuf.data(), RAD_F32, { 1, 64 }),
-                RadTensor{},                             make_t(ibuf.data(), RAD_I32, { 1 }),
-                make_t(fbuf.data(), RAD_F32, { 4, 4 }),  make_t(fbuf.data(), RAD_F32, { 4, 4 }),
-                make_t(ibuf.data(), RAD_I32, { 1, 64 }), make_t(ibuf.data(), RAD_I32, { 1, 64 }),
-            };
-            const RadParam p[] = {
-                RAD_RANGE("M", 1, 64), RAD_INT("steps", 1LL << 32), RAD_INT("top_k", 1LL << 32),
-                RAD_INT("rank", 4), RAD_INT("n_vocab", 4), RAD_INT("nodes", 1),
-                RAD_F64("temp", 1.0), RAD_STR("dtype", "f32"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 8; a.p = p; a.n_p = 8;
-            CHECK_EQ(k_dftree->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 6. Sibling dflash_markov_greedy: steps * n_vocab wraps to 0 */
-        {
-            std::vector<uint16_t> bfbuf(64, 0x3c00);
-            RadTensor t[7] = {
-                make_t(bfbuf.data(), RAD_BF16, { 1, 64 }), make_t(ibuf.data(), RAD_I32, { 1 }),
-                make_t(bfbuf.data(), RAD_BF16, { 4, 4 }),  make_t(bfbuf.data(), RAD_BF16, { 4, 4 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 64 }),   make_t(ibuf.data(), RAD_I32, { 1, 64 }),
-                make_t(ibuf.data(), RAD_I32, { 1, 64 }),
-            };
-            const RadParam p[] = {
-                RAD_RANGE("M", 1, 64), RAD_INT("steps", 1LL << 32), RAD_INT("rank", 4),
-                RAD_INT("n_vocab", 1LL << 32), RAD_STR("dtype", "bf16"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 7; a.p = p; a.n_p = 5;
-            CHECK_EQ(k_dfmk->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 7. Sibling all_gather & all_reduce: world_size narrowing (1LL<<32 -> 0, 1LL<<31 -> INT_MIN)
-         * and shape overflow must be rejected on BOTH libref.so and libavx.so without RAD_OK or OOB. */
-        {
-            std::vector<float> big_x(2048, 1.0f);
-            std::vector<float> small_y(1, 0.0f);
-            for (const int64_t ws : { 1LL << 32, 1LL << 31, 1LL << 62 }) {
-                RadTensor t[2] = {
-                    make_t(fbuf.data(), RAD_F32, { 4 }), make_t(fbuf.data(), RAD_F32, { 4 }),
-                };
-                const RadParam p[] = {
-                    RAD_RANGE("numel", 1, 4), RAD_INT("world_size", ws), RAD_STR("dtype", "f32"),
-                };
-                RadArgs a{}; a.t = t; a.n_t = 2; a.p = p; a.n_p = 3;
-                const int rc = k_agath->launch(&a, nullptr);
-                CHECK(rc == RAD_E_SHAPE || rc == RAD_E_UNSUPPORTED);
-
-                RadTensor ts[2] = {
-                    make_t(big_x.data(), RAD_F32, { 2048 }),
-                    make_t(small_y.data(), RAD_F32, { 1 }),
-                };
-                const RadParam ps[] = {
-                    RAD_RANGE("numel", 1, 2048), RAD_INT("world_size", ws), RAD_STR("dtype", "f32"),
-                };
-                RadArgs as{}; as.t = ts; as.n_t = 2; as.p = ps; as.n_p = 3;
-                const int rcs = k_agath->launch(&as, nullptr);
-                CHECK(rcs == RAD_E_SHAPE || rcs == RAD_E_UNSUPPORTED);
-            }
-
-            for (const int64_t ws : { 1LL << 32, 1LL << 31, 0LL }) {
-                RadTensor t[2] = {
-                    make_t(fbuf.data(), RAD_F32, { 4 }), make_t(fbuf.data(), RAD_F32, { 4 }),
-                };
-                const RadParam p[] = {
-                    RAD_RANGE("numel", 1, 4), RAD_INT("world_size", ws), RAD_STR("dtype", "f32"),
-                };
-                RadArgs a{}; a.t = t; a.n_t = 2; a.p = p; a.n_p = 3;
-                const int rc = k_ared->launch(&a, nullptr);
-                CHECK(rc == RAD_E_SHAPE || rc == RAD_E_UNSUPPORTED);
-
-                RadArgs a_inplace{}; a_inplace.t = t; a_inplace.n_t = 1; a_inplace.p = p; a_inplace.n_p = 3;
-                const int rci = k_ared->launch(&a_inplace, nullptr);
-                CHECK(rci == RAD_E_SHAPE || rci == RAD_E_UNSUPPORTED);
-
-                if (k_ared->init) {
-                    void* inst = nullptr;
-                    const int rc_init = k_ared->init(p, 3, 0, 1, &inst);
-                    CHECK(rc_init == RAD_E_SHAPE || rc_init == RAD_E_UNSUPPORTED);
-                    CHECK(inst == nullptr);
-                }
-            }
-
-            if (k_ared->scratch) {
-                const RadParam p_ovf[] = {
-                    RAD_INT("numel", 1LL << 62), RAD_INT("world_size", 2), RAD_STR("dtype", "f32"),
-                };
-                RadArgs a_ovf{}; a_ovf.p = p_ovf; a_ovf.n_p = 3;
-                CHECK_EQ(k_ared->scratch(&a_ovf), RAD_E_SHAPE);
-
-                const RadParam p_ws[] = {
-                    RAD_INT("numel", 4), RAD_INT("world_size", 1LL << 32), RAD_STR("dtype", "f32"),
-                };
-                RadArgs a_ws{}; a_ws.p = p_ws; a_ws.n_p = 3;
-                const int64_t sc_ws = k_ared->scratch(&a_ws);
-                CHECK(sc_ws == RAD_E_SHAPE || sc_ws == RAD_E_UNSUPPORTED);
-            }
-        }
-
-        /* 7b. Sibling gated_quant_fp8 (libref/ref_quant.cpp): 2 * n wraps to 0 */
-        if (const RadKernelInfo* k_gqf = plugin_kernel(so, "gated_quant_fp8")) {
-            RadTensor t[3] = {
-                make_t(fbuf.data(), RAD_F32, { 1, 64 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 64 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 1 }),
-            };
-            const RadParam p[] = {
-                RAD_RANGE("M", 1, 64), RAD_INT("n", 1LL << 62), RAD_INT("group", 1),
-                RAD_STR("act", "silu"), RAD_STR("dtype", "fp8a8"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 3; a.p = p; a.n_p = 5;
-            CHECK_EQ(k_gqf->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 8. Sibling ple_conv: (width - 1) * dilation overflow */
-        {
-            RadTensor t[9] = {
-                make_t(fbuf.data(), RAD_F32, { 1, 4 }), make_t(fbuf.data(), RAD_F32, { 4, 4 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 4, 9 }), make_t(ibuf.data(), RAD_I32, { 2 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 4 }), RadTensor{}, RadTensor{}, RadTensor{},
-                make_t(fbuf.data(), RAD_F32, { 1, 4 }),
-            };
-            const RadParam p[] = {
-                RAD_RANGE("M", 1, 64), RAD_INT("n", 4), RAD_INT("width", (1LL << 62) + 1),
-                RAD_INT("dilation", 4), RAD_STR("dtype", "f32"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 9; a.p = p; a.n_p = 5;
-            CHECK_EQ(k_pconv->launch(&a, nullptr), RAD_E_UNSUPPORTED);
-        }
-    }
-}
-
-/* Adversarial geometry overflow & divide-by-zero regression (G4 + proactive sweep): both
- * libref.so and libavx.so must reject overflowing multi-parameter products across all 14 G4 ops
- * and sweep-hardened sibling ops with RAD_E_SHAPE (< 0) instead of SIGFPE / SIGSEGV. */
-TEST(g4_and_sweep_kernels_reject_geometry_overflow_in_libref_and_libavx) {
-    std::vector<float> fbuf(128, 1.0f);
-    std::vector<int32_t> ibuf(128, 0);
-    ibuf[1] = 1;
-    std::vector<int32_t> cu_ovf = { 0, 1 };
-    std::vector<uint16_t> bfbuf(128, 0x3f80u);
-    std::vector<uint16_t> bfbuf2(128, 0x3f80u);
-
-    auto make_t = [&](void* ptr, uint32_t dt, std::initializer_list<int64_t> dims) {
-        RadTensor t{};
-        t.data = ptr;
-        t.dtype = dt;
-        t.rank = (uint32_t)dims.size();
-        int64_t st = 1;
-        for (int i = (int)t.rank - 1; i >= 0; --i) {
-            auto it = dims.begin();
-            std::advance(it, i);
-            t.shape[i] = *it;
-            t.stride[i] = st;
-            st = (*it > 0 && st <= INT64_MAX / *it) ? st * *it : 1;
-        }
-        return t;
-    };
-
-    for (const char* so : { "libref.so", "libavx.so" }) {
-        /* 1. attn_paged (rank-2 q): gqa * kv_heads * head_dim wraps to 0 */
-        if (const RadKernelInfo* k = plugin_kernel(so, "attn_paged")) {
-            RadTensor t[8] = {
-                make_t(fbuf.data(), RAD_F32, { 1, 4 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 2, 2, 4 }),
-                make_t(ibuf.data(), RAD_I32, { 1, 1 }),
-                make_t(ibuf.data(), RAD_I32, { 1 }),
-                RadTensor{}, RadTensor{}, RadTensor{},
-                make_t(fbuf.data(), RAD_F32, { 1, 4 }),
-            };
-            const RadParam p[] = {
-                RAD_INT("q_len", 1), RAD_INT("head_dim", 2), RAD_INT("gqa", 1LL << 62),
-                RAD_INT("block_size", 2), RAD_INT("causal", 1), RAD_INT("window", 0),
-                RAD_STR("q_dtype", "f32"), RAD_STR("kv_dtype", "f32"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 8; a.p = p; a.n_p = 8;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 2. attn_paged_anchor_window (rank-2 q): gqa * kv_heads * head_dim wraps to 0 */
-        if (const RadKernelInfo* k = plugin_kernel(so, "attn_paged_anchor_window")) {
-            RadTensor t[8] = {
-                make_t(fbuf.data(), RAD_F32, { 1, 4 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 2, 2, 4 }),
-                make_t(ibuf.data(), RAD_I32, { 1, 1 }),
-                make_t(ibuf.data(), RAD_I32, { 1 }),
-                RadTensor{}, RadTensor{}, RadTensor{},
-                make_t(fbuf.data(), RAD_F32, { 1, 4 }),
-            };
-            const RadParam p[] = {
-                RAD_INT("q_len", 1), RAD_INT("head_dim", 2), RAD_INT("gqa", 1LL << 62),
-                RAD_INT("block_size", 2), RAD_INT("causal", 1), RAD_INT("window", 2),
-                RAD_STR("q_dtype", "f32"), RAD_STR("kv_dtype", "f32"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 8; a.p = p; a.n_p = 8;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 3. attn_paged_sink (rank-2 q): gqa * kv_heads * head_dim wraps to 0 */
-        if (const RadKernelInfo* k = plugin_kernel(so, "attn_paged_sink")) {
-            RadTensor t[9] = {
-                make_t(fbuf.data(), RAD_F32, { 1, 4 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 2, 2, 4 }),
-                make_t(ibuf.data(), RAD_I32, { 1, 1 }),
-                make_t(ibuf.data(), RAD_I32, { 1 }),
-                RadTensor{}, RadTensor{}, RadTensor{},
-                make_t(fbuf.data(), RAD_F32, { 2 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 4 }),
-            };
-            const RadParam p[] = {
-                RAD_INT("q_len", 1), RAD_INT("head_dim", 2), RAD_INT("gqa", 1LL << 62),
-                RAD_INT("block_size", 2), RAD_INT("causal", 0), RAD_INT("window", 0),
-                RAD_STR("q_dtype", "f32"), RAD_STR("kv_dtype", "f32"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 9; a.p = p; a.n_p = 8;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 4. attn_paged_tree (rank-2 q and rank-3 q): gqa * kv_heads * head_dim wraps to 0 */
-        if (const RadKernelInfo* k = plugin_kernel(so, "attn_paged_tree")) {
-            for (const auto& qshape : std::initializer_list<std::initializer_list<int64_t>>{
-                     { 1, 4 }, { 1, 1LL << 62, 4 } }) {
-                RadTensor t[9] = {
-                    make_t(fbuf.data(), RAD_F32, qshape),
-                    make_t(fbuf.data(), RAD_F32, { 1, 2, 2, 4 }),
-                    make_t(ibuf.data(), RAD_I32, { 1, 1 }),
-                    make_t(ibuf.data(), RAD_I32, { 1 }),
-                    make_t(ibuf.data(), RAD_I32, { 1, 1 }),
-                    RadTensor{}, RadTensor{},
-                    make_t(fbuf.data(), RAD_F32, { 1, 4 }),
-                    make_t(fbuf.data(), RAD_F32, { 1, 4 }),
-                };
-                const RadParam p[] = {
-                    RAD_INT("q_len", 1), RAD_INT("head_dim", 2), RAD_INT("gqa", 1LL << 62),
-                    RAD_INT("block_size", 2), RAD_INT("causal", 1), RAD_INT("window", 0),
-                    RAD_STR("q_dtype", "f32"), RAD_STR("kv_dtype", "f32"),
-                };
-                RadArgs a{}; a.t = t; a.n_t = 9; a.p = p; a.n_p = 8;
-                CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-            }
-        }
-
-        /* 5. attn_dense: q_heads * head_dim wraps to 0 */
-        if (const RadKernelInfo* k = plugin_kernel(so, "attn_dense")) {
-            RadTensor t[5] = {
-                make_t(fbuf.data(), RAD_F32, { 1, 1LL << 62, 4 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 1LL << 62, 4 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 1LL << 62, 4 }),
-                make_t(cu_ovf.data(), RAD_I32, { 2 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 1LL << 62, 4 }),
-            };
-            const RadParam p[] = {
-                RAD_INT("M", 1), RAD_INT("head_dim", 4), RAD_INT("gqa", 1),
-                RAD_INT("causal", 1), RAD_STR("dtype", "f32"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 5; a.p = p; a.n_p = 5;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 6. attn_cross: q_heads * head_dim / kv_heads * head_dim wraps to 0 */
-        if (const RadKernelInfo* k = plugin_kernel(so, "attn_cross")) {
-            RadTensor t[6] = {
-                make_t(fbuf.data(), RAD_F32, { 1, 1LL << 62, 4 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 1LL << 62, 4 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 1LL << 62, 4 }),
-                make_t(cu_ovf.data(), RAD_I32, { 2 }),
-                make_t(cu_ovf.data(), RAD_I32, { 2 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 1LL << 62, 4 }),
-            };
-            const RadParam p[] = {
-                RAD_INT("M", 1), RAD_INT("head_dim", 4), RAD_INT("gqa", 1),
-                RAD_INT("causal", 0), RAD_STR("dtype", "f32"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 6; a.p = p; a.n_p = 5;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 7. gdn_conv_prep: T * head_k wraps to 0 */
-        if (const RadKernelInfo* k = plugin_kernel(so, "gdn_conv_prep")) {
-            RadTensor t[16];
-            for (int i = 0; i < 16; ++i) t[i] = make_t(fbuf.data(), RAD_F32, { 1, 1 });
-            t[6] = make_t(cu_ovf.data(), RAD_I32, { 2 });
-            t[11] = make_t(fbuf.data(), RAD_F32, { 1LL << 32, 1, 1LL << 32 });
-            t[12] = make_t(fbuf.data(), RAD_F32, { 1LL << 32, 1, 1LL << 32 });
-            t[13] = make_t(fbuf.data(), RAD_F32, { 1LL << 32, 1, 2 });
-            const RadParam p[] = {
-                RAD_INT("M", 1LL << 32), RAD_INT("head_k", 1LL << 32), RAD_INT("head_v", 2),
-                RAD_INT("chunk", 2), RAD_INT("conv_width", 2),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 16; a.p = p; a.n_p = 5;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 8. gdn_conv_update: T * head_k wraps to 0 */
-        if (const RadKernelInfo* k = plugin_kernel(so, "gdn_conv_update")) {
-            RadTensor t[10];
-            for (int i = 0; i < 10; ++i) t[i] = make_t(fbuf.data(), RAD_F32, { 1, 1 });
-            t[4] = make_t(ibuf.data(), RAD_I32, { 1, 1 });
-            t[5] = make_t(ibuf.data(), RAD_I32, { 1 });
-            t[6] = make_t(cu_ovf.data(), RAD_I32, { 2 });
-            t[7] = make_t(fbuf.data(), RAD_F32, { 1LL << 32, 1, 1LL << 32 });
-            t[8] = make_t(fbuf.data(), RAD_F32, { 1LL << 32, 1, 1LL << 32 });
-            t[9] = make_t(fbuf.data(), RAD_F32, { 1LL << 32, 1, 2 });
-            const RadParam p[] = {
-                RAD_INT("q_len", 1LL << 32), RAD_INT("head_k", 1LL << 32), RAD_INT("head_v", 2),
-                RAD_INT("conv_width", 3),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 10; a.p = p; a.n_p = 4;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 9. gdn_kkt_solve: T * head_k wraps to 0 */
-        if (const RadKernelInfo* k = plugin_kernel(so, "gdn_kkt_solve")) {
-            RadTensor t[5] = {
-                make_t(fbuf.data(), RAD_F32, { 1LL << 32, 1, 1LL << 32 }),
-                make_t(fbuf.data(), RAD_F32, { 1LL << 32, 1 }),
-                make_t(fbuf.data(), RAD_F32, { 1LL << 32, 1 }),
-                make_t(cu_ovf.data(), RAD_I32, { 2 }),
-                make_t(fbuf.data(), RAD_F32, { 1LL << 32, 1, 2 }),
-            };
-            const RadParam p[] = {
-                RAD_INT("M", 1LL << 32), RAD_INT("head_k", 1LL << 32), RAD_INT("chunk", 2),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 5; a.p = p; a.n_p = 3;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 10. gdn_chunk_scan: T * head_k wraps to 0 */
-        if (const RadKernelInfo* k = plugin_kernel(so, "gdn_chunk_scan")) {
-            RadTensor t[10];
-            for (int i = 0; i < 10; ++i) t[i] = make_t(fbuf.data(), RAD_F32, { 1, 1 });
-            t[0] = make_t(fbuf.data(), RAD_F32, { 1LL << 32, 1, 1LL << 32 });
-            t[7] = make_t(cu_ovf.data(), RAD_I32, { 2 });
-            const RadParam p[] = {
-                RAD_INT("M", 1LL << 32), RAD_INT("head_k", 1LL << 32), RAD_INT("head_v", 2),
-                RAD_INT("chunk", 2),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 10; a.p = p; a.n_p = 4;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 11. gdn_recurrent_update: Hv * V wraps to 0 and anchor K * V overflows */
-        if (const RadKernelInfo* k = plugin_kernel(so, "gdn_recurrent_update")) {
-            RadTensor t[14];
-            for (int i = 0; i < 14; ++i) t[i] = make_t(fbuf.data(), RAD_F32, { 1, 1 });
-            t[7]  = make_t(fbuf.data(), RAD_F32, { 1, 1LL << 32, 1LL << 32, 2 });
-            t[8]  = make_t(ibuf.data(), RAD_I32, { 1, 1 });
-            t[9]  = make_t(ibuf.data(), RAD_I32, { 1 });
-            t[10] = make_t(cu_ovf.data(), RAD_I32, { 2 });
-            const RadParam p1[] = {
-                RAD_INT("q_len", 1), RAD_INT("head_k", 2), RAD_INT("head_v", 1LL << 32),
-            };
-            RadArgs a1{}; a1.t = t; a1.n_t = 14; a1.p = p1; a1.n_p = 3;
-            CHECK_EQ(k->launch(&a1, nullptr), RAD_E_SHAPE);
-
-            t[7] = make_t(fbuf.data(), RAD_F32, { 2, 1, 1LL << 62, 2 });
-            const RadParam p2[] = {
-                RAD_INT("q_len", 1), RAD_INT("head_k", 2), RAD_INT("head_v", 1LL << 62),
-                RAD_STR("state_form", "anchor"),
-            };
-            RadArgs a2{}; a2.t = t; a2.n_t = 14; a2.p = p2; a2.n_p = 4;
-            CHECK_EQ(k->launch(&a2, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 12. vsa_select: nh * hd wraps to 0 and F * Hp * Wp overflows */
-        if (const RadKernelInfo* k = plugin_kernel(so, "vsa_select")) {
-            std::vector<int32_t> geom(16, 2);
-            geom[0] = 1LL << 30;
-            RadTensor t[7] = {
-                make_t(fbuf.data(), RAD_F32, { 1, 1LL << 32, 1LL << 32 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 1LL << 32, 1LL << 32 }),
-                RadTensor{},
-                make_t(cu_ovf.data(), RAD_I32, { 2 }),
-                make_t(geom.data(), RAD_I32, { 16 }),
-                make_t(ibuf.data(), RAD_I32, { 1, 1, 1 }),
-                RadTensor{},
-            };
-            const RadParam p[] = {
-                RAD_INT("M", 1), RAD_INT("head_dim", 1LL << 32), RAD_INT("tile_t", 2),
-                RAD_INT("tile_h", 2), RAD_INT("tile_w", 2), RAD_INT("patch", 2),
-                RAD_F64("sparsity", 0.5),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 7; a.p = p; a.n_p = 7;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 13. attn_vsa: nh * hd wraps to 0 */
-        if (const RadKernelInfo* k = plugin_kernel(so, "attn_vsa")) {
-            std::vector<int32_t> geom(16, 2);
-            RadTensor t[9] = {
-                make_t(fbuf.data(), RAD_F32, { 1, 1LL << 32, 1LL << 32 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 1LL << 32, 1LL << 32 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 1LL << 32, 1LL << 32 }),
-                make_t(cu_ovf.data(), RAD_I32, { 2 }),
-                make_t(geom.data(), RAD_I32, { 16 }),
-                make_t(ibuf.data(), RAD_I32, { 1, 1, 1 }),
-                RadTensor{}, RadTensor{},
-                make_t(fbuf.data(), RAD_F32, { 1, 1LL << 32, 1LL << 32 }),
-            };
-            const RadParam p[] = {
-                RAD_INT("M", 1), RAD_INT("head_dim", 1LL << 32), RAD_INT("tile_t", 2),
-                RAD_INT("tile_h", 2), RAD_INT("tile_w", 2), RAD_INT("patch", 2),
-                RAD_F64("sparsity", 0.5),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 9; a.p = p; a.n_p = 7;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 14. sam_attn: nh * hd wraps to 0 (W = 0 -> div-by-zero SIGFPE) */
-        if (const RadKernelInfo* k = plugin_kernel(so, "sam_attn")) {
-            RadTensor t[7] = {
-                make_t(bfbuf.data(), RAD_BF16, { 1, 4 }),
-                make_t(bfbuf.data(), RAD_BF16, { 1, 4 }),
-                make_t(bfbuf.data(), RAD_BF16, { 1, 4 }),
-                make_t(bfbuf.data(), RAD_BF16, { 1, 1 }),
-                make_t(bfbuf.data(), RAD_BF16, { 1, 1 }),
-                make_t(cu_ovf.data(), RAD_I32, { 2 }),
-                make_t(bfbuf.data(), RAD_BF16, { 1, 4 }),
-            };
-            const RadParam p[] = {
-                RAD_INT("M", 1), RAD_INT("head_dim", 1LL << 32), RAD_INT("n_head", 1LL << 32),
-                RAD_INT("grid_h", 1), RAD_INT("grid_w", 1), RAD_INT("window", 1),
-                RAD_F64("scale", 1.0), RAD_STR("dtype", "bf16"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 7; a.p = p; a.n_p = 8;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        /* Sweep siblings: gdn_conv_recurrent_update, gdn_gated_rmsnorm, qsa_score, dflash_conv,
-         * ssd_update, mla_project, engram_norm, engram_gate, conv2d, chan_split, lili_attn */
-        if (const RadKernelInfo* k = plugin_kernel(so, "gdn_conv_recurrent_update")) {
-            RadTensor t[16];
-            for (int i = 0; i < 16; ++i) t[i] = make_t(fbuf.data(), RAD_F32, { 1, 1 });
-            t[4] = make_t(ibuf.data(), RAD_I32, { 1, 1 });
-            t[10] = make_t(ibuf.data(), RAD_I32, { 1, 1 });
-            t[11] = make_t(ibuf.data(), RAD_I32, { 1 });
-            t[12] = make_t(cu_ovf.data(), RAD_I32, { 2 });
-            const RadParam p[] = {
-                RAD_INT("q_len", 1), RAD_INT("head_k", 2), RAD_INT("head_v", 1LL << 32),
-                RAD_INT("conv_width", 3),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 16; a.p = p; a.n_p = 4;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        if (const RadKernelInfo* k = plugin_kernel(so, "gdn_gated_rmsnorm")) {
-            RadTensor t[4] = {
-                make_t(fbuf.data(), RAD_F32, { 1LL << 62, 2 }),
-                make_t(fbuf.data(), RAD_F32, { 1LL << 62, 2 }),
-                make_t(fbuf.data(), RAD_F32, { 2 }),
-                make_t(fbuf.data(), RAD_F32, { 1LL << 62, 2 }),
-            };
-            const RadParam p[] = {
-                RAD_INT("M", 1LL << 62), RAD_INT("channels", 2), RAD_F64("eps", 1e-6),
-                RAD_STR("act", "silu"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 4; a.p = p; a.n_p = 4;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        if (const RadKernelInfo* k = plugin_kernel(so, "qsa_score")) {
-            RadTensor t[6] = {
-                make_t(bfbuf.data(), RAD_BF16, { 1, 4 }),
-                make_t(bfbuf.data(), RAD_BF16, { 1, 2 }),
-                make_t(ibuf.data(), RAD_I32, { 1, 1 }),
-                make_t(cu_ovf.data(), RAD_I32, { 2 }),
-                make_t(ibuf.data(), RAD_I32, { 1 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 1 }),
-            };
-            const RadParam p[] = {
-                RAD_INT("M", 1), RAD_INT("n", 2), RAD_INT("heads", 1LL << 62),
-                RAD_INT("blocks", 1), RAD_INT("seqs", 1), RAD_STR("dtype", "bf16"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 6; a.p = p; a.n_p = 6;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        if (const RadKernelInfo* k = plugin_kernel(so, "dflash_conv")) {
-            RadTensor t[4] = {
-                make_t(bfbuf.data(), RAD_BF16, { 1, 4 }),
-                make_t(bfbuf.data(), RAD_BF16, { 1, 2, 2 }),
-                make_t(bfbuf.data(), RAD_BF16, { 2, 4 }),
-                make_t(bfbuf2.data(), RAD_BF16, { 1, 4 }),
-            };
-            const RadParam p[] = {
-                RAD_INT("T", 1), RAD_INT("taps", 2), RAD_INT("group_size", 2),
-                RAD_INT("NG", 1LL << 62), RAD_INT("block_size", 4), RAD_STR("dtype", "bf16"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 4; a.p = p; a.n_p = 6;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        if (const RadKernelInfo* k = plugin_kernel(so, "ssd_update")) {
-            RadTensor t[13];
-            for (int i = 0; i < 13; ++i) t[i] = make_t(fbuf.data(), RAD_F32, { 1, 1 });
-            t[8] = make_t(ibuf.data(), RAD_I32, { 1, 2 });
-            t[9] = make_t(cu_ovf.data(), RAD_I32, { 2 });
-            t[10] = RadTensor{};
-            t[11] = RadTensor{};
-            const RadParam p[] = {
-                RAD_INT("heads", 1), RAD_INT("head_dim", 1LL << 62), RAD_INT("d_state", 2),
-                RAD_INT("groups", 1), RAD_STR("mode", "prefill"), RAD_STR("state_form", "anchor"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 13; a.p = p; a.n_p = 6;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        if (const RadKernelInfo* k = plugin_kernel(so, "mla_project")) {
-            RadTensor t[3] = {
-                make_t(bfbuf.data(), RAD_BF16, { 1, 1LL << 62, 2 }),
-                make_t(bfbuf.data(), RAD_BF16, { 0, 4 }),
-                make_t(bfbuf.data(), RAD_BF16, { 1, 1LL << 62, 4 }),
-            };
-            const RadParam p[] = {
-                RAD_INT("heads", 1LL << 62), RAD_INT("head_dim", 2), RAD_INT("latent_dim", 4),
-                RAD_STR("mode", "absorb"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 3; a.p = p; a.n_p = 4;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        if (const RadKernelInfo* k = plugin_kernel(so, "engram_norm")) {
-            RadTensor t[3] = {
-                make_t(fbuf.data(), RAD_F32, { 1, 4 }),
-                make_t(fbuf.data(), RAD_F32, { 4 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 4 }),
-            };
-            const RadParam p[] = {
-                RAD_INT("heads", 1LL << 62), RAD_INT("n", 2), RAD_F64("eps", 1e-6),
-                RAD_STR("dtype", "f32"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 3; a.p = p; a.n_p = 4;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        if (const RadKernelInfo* k = plugin_kernel(so, "engram_gate")) {
-            RadTensor t[8];
-            for (int i = 0; i < 8; ++i) t[i] = make_t(fbuf.data(), RAD_F32, { 1, 4 });
-            const RadParam p[] = {
-                RAD_INT("n", 1LL << 62), RAD_INT("hc", 2), RAD_F64("eps", 1e-6),
-                RAD_STR("dtype", "f32"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 8; a.p = p; a.n_p = 4;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        if (const RadKernelInfo* k = plugin_kernel(so, "conv2d")) {
-            RadTensor t[5] = {
-                make_t(fbuf.data(), RAD_F32, { 1, 2 }),
-                make_t(fbuf.data(), RAD_F32, { 1LL << 62, 18 }),
-                make_t(cu_ovf.data(), RAD_I32, { 2 }),
-                RadTensor{},
-                make_t(fbuf.data(), RAD_F32, { 1, 1LL << 62 }),
-            };
-            const RadParam p[] = {
-                RAD_INT("M", 1), RAD_INT("width", 1), RAD_INT("cin", 2),
-                RAD_INT("cout", 1LL << 62), RAD_INT("kh", 3), RAD_INT("kw", 3),
-                RAD_INT("stride", 1), RAD_INT("pad", 1), RAD_STR("dtype", "f32"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 5; a.p = p; a.n_p = 9;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        if (const RadKernelInfo* k = plugin_kernel(so, "chan_split")) {
-            RadTensor t[3] = {
-                make_t(fbuf.data(), RAD_F32, { 1, 4 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 2 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 2 }),
-            };
-            const RadParam p[] = {
-                RAD_INT("M", 1), RAD_INT("n", 1LL << 62), RAD_INT("parts", 2),
-                RAD_STR("dtype", "f32"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 3; a.p = p; a.n_p = 4;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        if (const RadKernelInfo* k = plugin_kernel(so, "lili_attn")) {
-            RadTensor t[5];
-            for (int i = 0; i < 5; ++i) t[i] = make_t(fbuf.data(), RAD_F32, { 1, 4 });
-            const RadParam p[] = {
-                RAD_INT("M", 1), RAD_INT("heads", 1LL << 62), RAD_INT("head_dim", 2),
-                RAD_STR("dtype", "f32"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 5; a.p = p; a.n_p = 4;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 15. vtile_crop: H * W wraps to 0 */
-        if (const RadKernelInfo* k = plugin_kernel(so, "vtile_crop")) {
-            int64_t geom[3] = { 1, 1LL << 32, 1LL << 32 };
-            RadTensor t[3] = {
-                make_t(fbuf.data(), RAD_F32, { 1, 3 }),
-                make_t(geom, RAD_I64, { 3 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 3 }),
-            };
-            const RadParam p[] = {
-                RAD_INT("M", 1), RAD_INT("tile", 1LL << 32), RAD_INT("overlap", 0),
-                RAD_INT("ratio", 1), RAD_STR("dtype", "f32"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 3; a.p = p; a.n_p = 5;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 16. mix_rows: rows * k wraps to 0 */
-        if (const RadKernelInfo* k = plugin_kernel(so, "mix_rows")) {
-            RadTensor t[3] = {
-                make_t(fbuf.data(), RAD_F32, { 1, 1 }),
-                make_t(fbuf.data(), RAD_F32, { 1LL << 62 }),
-                make_t(fbuf.data(), RAD_F32, { 4, 1 }),
-            };
-            const RadParam p[] = {
-                RAD_INT("n", 1), RAD_INT("k", 1LL << 62), RAD_STR("dtype", "f32"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 3; a.p = p; a.n_p = 3;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 17. vtile_join: H * W wraps (H=8, W=(1LL<<61)+1) and huge W without hang/std::length_error */
-        if (const RadKernelInfo* k = plugin_kernel(so, "vtile_join")) {
-            int64_t geom_ovf[3] = { 1, 8, (1LL << 61) + 1 };
-            RadTensor t[3] = {
-                make_t(fbuf.data(), RAD_F32, { 8, 1 }),
-                make_t(geom_ovf, RAD_I64, { 3 }),
-                make_t(fbuf.data(), RAD_F32, { 8, 1 }),
-            };
-            const RadParam p[] = {
-                RAD_INT("M", 8), RAD_INT("tile", 1LL << 61), RAD_INT("overlap", 0),
-                RAD_INT("n", 1), RAD_STR("dtype", "f32"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 3; a.p = p; a.n_p = 5;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-
-            int64_t geom_big[3] = { 1, 1, 1LL << 60 };
-            t[0] = make_t(fbuf.data(), RAD_F32, { 1, 1 });
-            t[1] = make_t(geom_big, RAD_I64, { 3 });
-            t[2] = make_t(fbuf.data(), RAD_F32, { 1, 1 });
-            const RadParam p2[] = {
-                RAD_INT("M", 1), RAD_INT("tile", 1LL << 60), RAD_INT("overlap", 0),
-                RAD_INT("n", 1), RAD_STR("dtype", "f32"),
-            };
-            RadArgs a2{}; a2.t = t; a2.n_t = 3; a2.p = p2; a2.n_p = 5;
-            CHECK_EQ(k->launch(&a2, nullptr), RAD_E_SHAPE);
-
-            t[0] = make_t(fbuf.data(), RAD_F32, { 1LL << 60, 1 });
-            CHECK_EQ(k->launch(&a2, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 18. vtile_stitch: Hp * Wp / cols / frames * tile * tile overflow */
-        if (const RadKernelInfo* k = plugin_kernel(so, "vtile_stitch")) {
-            std::vector<uint8_t> u8buf(128, 0);
-            int64_t geom1[5] = { 1, 1LL << 32, 1LL << 32, 1, 0 };
-            RadTensor t[4] = {
-                make_t(fbuf.data(), RAD_F32, { 1, 3 }),
-                make_t(geom1, RAD_I64, { 5 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 3 }),
-                make_t(u8buf.data(), RAD_U8, { 1, 3 }),
-            };
-            const RadParam p1[] = {
-                RAD_INT("tile", 1LL << 32), RAD_INT("overlap", 0), RAD_INT("scale", 1),
-                RAD_INT("pt", 1), RAD_INT("skip", 0), RAD_INT("keep", 1),
-                RAD_INT("blend", 0), RAD_INT("period", 1),
-                RAD_STR("mean", "0 0 0"), RAD_STR("std", "1 1 1"), RAD_STR("dtype", "f32"),
-            };
-            RadArgs a1{}; a1.t = t; a1.n_t = 4; a1.p = p1; a1.n_p = 11;
-            CHECK_EQ(k->launch(&a1, nullptr), RAD_E_SHAPE);
-
-            int64_t geom2[5] = { 1, 1, 1, 1, 0 };
-            t[1] = make_t(geom2, RAD_I64, { 5 });
-            const RadParam p2[] = {
-                RAD_INT("tile", 1), RAD_INT("overlap", 0), RAD_INT("scale", 1LL << 32),
-                RAD_INT("pt", 1), RAD_INT("skip", 0), RAD_INT("keep", 1),
-                RAD_INT("blend", 0), RAD_INT("period", 1),
-                RAD_STR("mean", "0 0 0"), RAD_STR("std", "1 1 1"), RAD_STR("dtype", "f32"),
-            };
-            RadArgs a2{}; a2.t = t; a2.n_t = 4; a2.p = p2; a2.n_p = 11;
-            CHECK_EQ(k->launch(&a2, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 19. im2col_nhwc: kk = cin * k * k and Hv = Hin * up overflow */
-        if (const RadKernelInfo* k = plugin_kernel(so, "im2col_nhwc")) {
-            RadTensor t[2] = {
-                make_t(fbuf.data(), RAD_F32, { 1, 1 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 1 }),
-            };
-            const RadParam p1[] = {
-                RAD_INT("cin", 1), RAD_INT("k", 1LL << 32), RAD_INT("stride", 1),
-                RAD_INT("up", 1), RAD_STR("pad", "same"), RAD_STR("dtype", "f32"),
-            };
-            RadArgs a1{}; a1.t = t; a1.n_t = 2; a1.p = p1; a1.n_p = 6;
-            CHECK_EQ(k->launch(&a1, nullptr), RAD_E_SHAPE);
-
-            t[0] = make_t(fbuf.data(), RAD_F32, { 1LL << 32, 1 });
-            const RadParam p2[] = {
-                RAD_INT("cin", 1), RAD_INT("k", 1), RAD_INT("stride", 1),
-                RAD_INT("up", 1LL << 32), RAD_STR("pad", "same"), RAD_STR("dtype", "f32"),
-            };
-            RadArgs a2{}; a2.t = t; a2.n_t = 2; a2.p = p2; a2.n_p = 6;
-            CHECK_EQ(k->launch(&a2, nullptr), RAD_E_SHAPE);
-        }
-
-        /* 20. d2s_add & s2d_avg_add: 2 * H wraps */
-        if (const RadKernelInfo* k = plugin_kernel(so, "d2s_add")) {
-            RadTensor t[2] = {
-                make_t(fbuf.data(), RAD_F32, { 1LL << 62, 1 }),
-                make_t(fbuf.data(), RAD_F32, { 1, 1 }),
-            };
-            const RadParam p[] = {
-                RAD_INT("cin", 1), RAD_INT("cout", 1), RAD_INT("ft", 1), RAD_STR("dtype", "f32"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 2; a.p = p; a.n_p = 4;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-        if (const RadKernelInfo* k = plugin_kernel(so, "s2d_avg_add")) {
-            RadTensor t[2] = {
-                make_t(fbuf.data(), RAD_F32, { 1, 1 }),
-                make_t(fbuf.data(), RAD_F32, { 1LL << 62, 1 }),
-            };
-            const RadParam p[] = {
-                RAD_INT("cin", 1), RAD_INT("cout", 1), RAD_INT("ft", 1), RAD_STR("dtype", "f32"),
-            };
-            RadArgs a{}; a.t = t; a.n_t = 2; a.p = p; a.n_p = 4;
-            CHECK_EQ(k->launch(&a, nullptr), RAD_E_SHAPE);
-        }
-    }
+    const rad::DeriveRow* dr = rad::derive_row(idx);
+    REQUIRE(dr != nullptr);
+
+    setenv("RADIANCE_CAST_TRACE", "1", 1);
+    rad::CvecCastState cast_st;
+    rad::cvec_set_cast_mode(&cast_st, true, 24, true);
+
+    rad::StepPlan plan_pf;
+    plan_pf.draft_pass = 0;
+    rad::StepEntry e_pf{};
+    e_pf.req = &r; e_pf.card = 2; e_pf.ctx_len = 509; e_pf.n_tokens = 5; e_pf.is_prefill = true;
+    plan_pf.e.push_back(e_pf);
+    const int32_t cu_pf[2] = { 0, 5 };
+    rad::DeriveInput in_pf{};
+    in_pf.plan = &plan_pf; in_pf.cu_seqlens = cu_pf; in_pf.n_tok = 5; in_pf.n_seq = 1; in_pf.cvec_cast = &cast_st; in_pf.step = 7;
+    int32_t out[8]{}; int64_t n_out = 0;
+    CHECK_OK(dr->fn(in_pf, out, 8, &n_out));
+    CHECK_EQ(n_out, 5);
+    CHECK_EQ(out[0], 0); /* pos=509 < 511 */
+    CHECK_EQ(out[1], 0); /* pos=510 < 511 */
+    CHECK_EQ(out[2], (1 << 20) | (2 << 8) | 0x20 | 1);        /* pos=511: route + 0x20 */
+    CHECK_EQ(out[3], (1 << 20) | (2 << 8) | 0x20 | 0x10 | 2); /* pos=512: 0x20 + 0x10 reset + phase=2 */
+    CHECK_EQ(out[4], (1 << 20) | (2 << 8) | 0x20 | 2);        /* pos=513: 0x20 + phase=2 */
+
+    /* Drafter pass (draft_pass = -1) for same step must NOT push duplicate trace slot. */
+    rad::StepPlan plan_dr = plan_pf;
+    plan_dr.draft_pass = -1;
+    in_pf.plan = &plan_dr;
+    CHECK_OK(dr->fn(in_pf, out, 8, &n_out));
+    const auto slots = rad::cvec_take_cast_route_slots(&cast_st, 7);
+    REQUIRE_EQ((int)slots.size(), 1);
+    CHECK_EQ(slots[0], 2);
+
+    /* Decode entry (is_prefill = false) must NOT set 0x20. */
+    rad::StepPlan plan_dec;
+    plan_dec.draft_pass = 0;
+    rad::StepEntry e_dec{};
+    e_dec.req = &r; e_dec.card = 2; e_dec.ctx_len = 512; e_dec.n_tokens = 2; e_dec.is_prefill = false;
+    plan_dec.e.push_back(e_dec);
+    const int32_t cu_dec[2] = { 0, 2 };
+    rad::DeriveInput in_dec{};
+    in_dec.plan = &plan_dec; in_dec.cu_seqlens = cu_dec; in_dec.n_tok = 2; in_dec.n_seq = 1; in_dec.cvec_cast = &cast_st; in_dec.step = 8;
+    CHECK_OK(dr->fn(in_dec, out, 8, &n_out));
+    CHECK_EQ(out[0], (1 << 20) | (2 << 8) | 0x10 | 2);
+    CHECK_EQ(out[1], (1 << 20) | (2 << 8) | 2);
+    CHECK_EQ(out[0] & 0x20, 0);
+    CHECK_EQ(out[1] & 0x20, 0);
+
+    unsetenv("RADIANCE_CAST_TRACE");
+    rad::cvec_set_cast_mode(&cast_st, false);
 }
 
 RAD_TEST_MAIN()

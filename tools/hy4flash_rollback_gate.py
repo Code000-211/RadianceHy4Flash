@@ -28,7 +28,7 @@ Host runs set the fake-rank environment; --gpu runs the servers under flock gpu.
 --test-ring DELTA (RADIANCE_HY4_TEST_RING) resizes the indexer tail ring of the speculative runs: the probes must then
 differ for a ring that is too small. Stdlib only.
 """
-import argparse, glob, json, os, random, re, shutil, signal, socket, subprocess, sys, time, urllib.request
+import argparse, glob, json, os, random, re, shlex, shutil, signal, socket, subprocess, sys, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.dirname(HERE)
@@ -54,11 +54,16 @@ def free_port():
 
 
 class Server:
-    def __init__(self, cmd, env, logpath, gpu):
+    def __init__(self, cmd, env, logpath, gpu, tp=1, gpu_lock=None):
         self.logpath = logpath
         self.log = open(logpath, "w+")
-        pre = ["flock", "/root/work/claude-scratch/gpu.lock"] if gpu else []
-        self.proc = subprocess.Popen(pre + [str(c) for c in cmd], env=env, stdout=self.log, stderr=subprocess.STDOUT,
+        argv = [str(c) for c in cmd]
+        if gpu:
+            gpu_bin = f"/usr/local/bin/gpu{tp if tp in (1, 2, 4) else 2}"
+            lock_path = gpu_lock or os.environ.get("RADIANCE_GPU_LOCK")
+            inner = [gpu_bin, "sg", "render", "-c", shlex.join(argv)]
+            argv = ["flock", lock_path] + inner if lock_path else inner
+        self.proc = subprocess.Popen(argv, env=env, stdout=self.log, stderr=subprocess.STDOUT,
                                      start_new_session=True)
 
     def text(self):
@@ -128,8 +133,8 @@ class Run:
         shutil.rmtree(self.dump, ignore_errors=True)
         os.makedirs(self.dump)
         env = os.environ.copy()
-        env.update(RADIANCE_HOME=os.path.join(a.build, "radiance_home"), OMP_NUM_THREADS=str(a.threads),
-                   RADIANCE_LOG_STEPS="1")
+        env.update(RADIANCE_HOME=a.radiance_home or os.path.join(a.build, "radiance_home"),
+                   OMP_NUM_THREADS=str(a.threads), RADIANCE_LOG_STEPS="1")
         env["RADIANCE_KERNELS"] = a.kernels.replace(",", ":")
         if not a.gpu:
             env.update(ROCR_VISIBLE_DEVICES="99", HIP_VISIBLE_DEVICES="", RADIANCE_HOST_VRAM_MIB=str(a.host_vram_mib),
@@ -150,9 +155,13 @@ class Run:
             cmd.append("--no-prefix-cache")
         if "libref" in a.kernels.split(","):
             cmd.append("--debug-accept-reference-kernels")
-        self.srv = Server(cmd + extra, env, os.path.join(a.work, tag + ".log"), a.gpu)
+        if a.common_extra:
+            cmd.extend(a.common_extra.split())
+        self.srv = Server(cmd + extra, env, os.path.join(a.work, tag + ".log"), a.gpu, a.tp, a.gpu_lock)
         if not self.srv.wait_ready(self.port, a.ready_timeout):
-            sys.exit(f"{tag}: server did not come up:\n" + self.srv.text()[-3000:])
+            txt = self.srv.text()[-3000:]
+            self.srv.stop()
+            sys.exit(f"{tag}: server did not come up:\n" + txt)
 
     def gen(self, ids, n, warm=False):
         """-> (gen, logprobs, step log text of this request). warm: a prefix-cache warm-up request first."""
@@ -182,7 +191,8 @@ def committed_rows(steps, P, N):
     """For each decode step: (step, ctx, rows accepted, rows), clipped to positions < P + N - 1 (the last token has no row)."""
     out = []
     dec = [s for s in steps if s["kind"] != "prefill"]
-    end = P + N - 1
+    P_eff = dec[0]["ctx"] if dec else P
+    end = P_eff + N - 1
     for i, s in enumerate(dec):
         c = s["ctx"]
         nxt = dec[i + 1]["ctx"] if i + 1 < len(dec) else end
@@ -193,7 +203,9 @@ def committed_rows(steps, P, N):
 
 def rejection_stats(steps, P, N, window, dense):
     st = dict(steps=0, rows=0, rejected=0, closing_rejected=0, past_window=0, past_dense=0, reject_all=0)
-    end = P + N - 1
+    dec = [s for s in steps if s["kind"] != "prefill"]
+    P_eff = dec[0]["ctx"] if dec else P
+    end = P_eff + N - 1
     for step, c, acc, n in committed_rows(steps, P, N):
         st["steps"] += 1
         st["rows"] += n
@@ -267,6 +279,10 @@ def main():
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--dfly-extra", default="", help="extra server flags of the dfly modes, e.g. "
                     "'--draft-coupling on --draft-verify traversal --draft-depth adaptive' (WP13.8)")
+    ap.add_argument("--common-extra", default="", help="extra server flags passed to ALL runs (plain + speculative)")
+    ap.add_argument("--radiance-home", default=None, help="override RADIANCE_HOME (default <build>/radiance_home)")
+    ap.add_argument("--gpu-lock", default=os.environ.get("RADIANCE_GPU_LOCK"),
+                    help="optional flock path when --gpu is enabled (or set RADIANCE_GPU_LOCK)")
     a = ap.parse_args()
     a.kernels = a.kernels or ("libr4d_hy4flash,libavx" if a.gpu else "libref")
     a.work = a.work or os.path.join(a.build, "rollback_gate")
