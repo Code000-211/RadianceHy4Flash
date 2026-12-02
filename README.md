@@ -120,7 +120,7 @@ Add under `models.<name>:` alongside your CAST control vector:
 ```yaml
     control-vector: /srv/models/cast-v3.gguf
     ttc-default-mode: auto
-    ttc-max-n: 4
+    ttc-max-n: 3
     max-ttc-seqs: 16
     ttc-elastic: true
     ttc-early-cancel: true
