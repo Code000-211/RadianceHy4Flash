@@ -729,6 +729,13 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--diagnose-corpus", { "/c.jsonl", "--diagnose", "/d" } },
         { "--diagnose-baseline", { "/b.json", "--diagnose", "/d" } },
         { "--ngram-placement-layers", { "1=ram,11=disk,21=disk,31=disk" } },
+        { "--max-ttc-seqs", { "16" } },
+        { "--ttc-default-mode", { "auto" } },
+        { "--ttc-max-n", { "4" } },
+        { "--ttc-elastic", { "true" } },
+        { "--ttc-early-cancel", { "true" } },
+        { "--ttc-effort-n", { "low=1,medium=2,high=4,xhigh=8" } },
+        { "--ttc-cast-routes", { "deep_reasoning,code_tech" } },
     };
     return v;
 }
