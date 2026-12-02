@@ -4883,21 +4883,16 @@ TEST(dfly2_folds_q_rope_into_mla_attn_sel_sink_unless_disabled) {
 }
 
 TEST(dfly2_chain_fuses_gate_had_quant_i8g_and_falls_back_cleanly) {
-    /* Active on rotated i8 c_d: gate_had_quant_i8g with act="silu", inputs=(cg, cup), no gcp/ucp */
+    /* Wide-group gate_had_quant_i8g is intentionally disabled in the DFly2 correction FFN
+     * (f4649b737: restored depth-5 acceptance from 1.34 to 2.63). Verify st0.op_gated == 0
+     * and that the clean unfused gcp + ucp + silu + cdq path runs across all 5 chain steps. */
     {
         DeclDfly d(5, dfly_meta(1, true, 256), 1, 0, dfly_i8_encs);
         REQUIRE_EQ(d.rc, RAD_OK);
         const auto& df = d.df();
         REQUIRE(df.served);
         const auto& st0 = df.steps[0];
-        REQUIRE(st0.op_gated != 0);
-        const RecOp* gop = d.b.op_of(st0.op_gated);
-        REQUIRE(gop != nullptr);
-        CHECK_EQ(gop->op, std::string("gate_had_quant_i8g"));
-        CHECK_EQ(pstr(gop, "act"), std::string("silu"));
-        REQUIRE_EQ(gop->reads.size(), (size_t)2);
-        CHECK_EQ(gop->reads[0], df.cg);
-        CHECK_EQ(gop->reads[1], df.cup);
+        CHECK_EQ(st0.op_gated, (rad_op)0);
         auto trunk = kit(d.b, std::vector<int>(2, 6), {});
         trunk->b.positions_h = trunk->pos.data();
         auto ctxp = context_pass(d.b, *trunk);
@@ -4905,21 +4900,19 @@ TEST(dfly2_chain_fuses_gate_had_quant_i8g_and_falls_back_cleanly) {
         auto ps = run_passes(d.b, hyv4flash::step, { trunk.get(), ctxp.get(), qp.k.get() }, 0, 1);
         CHECK_PASSES(d.b, ps);
         CHECK_LINT(d.b, ps[2].get());
-        int gated = 0, gcp = 0, ucp = 0, silu = 0, cdq = 0;
+        int gcp = 0, ucp = 0, silu = 0, cdq = 0;
         for (const auto& s : ps[2]->issues) {
             for (const auto& st : df.steps) {
-                gated += (s.op == st.op_gated);
                 gcp += (s.op == st.op_gcp);
                 ucp += (s.op == st.op_ucp);
                 silu += (s.op == st.op_silu);
             }
             cdq += (s.op == df.c_d.lin.op_q);
         }
-        CHECK_EQ(gated, 5);
-        CHECK_EQ(gcp, 0);
-        CHECK_EQ(ucp, 0);
-        CHECK_EQ(silu, 0);
-        CHECK_EQ(cdq, 0);
+        CHECK_EQ(gcp, 5);
+        CHECK_EQ(ucp, 5);
+        CHECK_EQ(silu, 5);
+        CHECK_EQ(cdq, 5);
     }
     /* Fallback when gate_had_quant_i8g is refused by the kernel library or RADIANCE_HY4_FUSED_QUANT=0 */
     for (int mode : { 0, 1 }) {

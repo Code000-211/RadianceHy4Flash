@@ -296,10 +296,14 @@ __device__ __forceinline__ void where_pair(const RadW2Layer* L, uint32_t e,
     const bool ok0 = (u0 >= base && u0 - base < bytes);
     const bool ok1 = (u1 >= base && u1 - base < bytes);
     if (!ok0 && !ok1) return;
+#if defined(__HIP__)
     __shared__ uint32_t s_done;
     if (threadIdx.x == 0u) s_done = sys_load(L->done);
     w2_lds_barrier();
     const uint32_t d = s_done;
+#else
+    const uint32_t d = sys_load(L->done);
+#endif
     if ((d >> RAD_W2_DONE_BITS) != (seq & (0xffffffffu >> RAD_W2_DONE_BITS)) ||
         (d & ((1u << RAD_W2_DONE_BITS) - 1u)) <= j)
         return;

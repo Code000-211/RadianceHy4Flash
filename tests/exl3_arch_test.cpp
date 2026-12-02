@@ -200,7 +200,16 @@ static void run_moe_step(const rad::arch::MoeFP8& moe, RadCtx* c, int64_t n_tok)
 }
 
 static void test_moe_exl3i_gated() {
-    std::printf("[TEST] Checking MoeFP8 gated SwiGLU decode (fused moe_exl3_gate_up_down)...\n");
+    std::printf("[TEST] Checking MoeFP8 gated SwiGLU decode (default unfused + opt-in fused op_gud)...\n");
+    {   /* Default (RADIANCE_EXL3_FUSED_GUD unset): op_gud is disabled, unfused b_xih + op_gu + op_dn used. */
+        unsetenv("RADIANCE_EXL3_FUSED_GUD");
+        MoeGatedEnv env;
+        init_gated_exl3i(env, 48, 64, 16, 256, 7.0);
+        assert(env.moe.op_gud == 0 && env.moe.b_xih != 0 && env.moe.op_gu != 0 && env.moe.op_dn != 0);
+        assert(!find_op(env.b, EXL3I_OP_MOE_GUD));
+        assert(find_op(env.b, EXL3I_OP_MOE_GU) && find_op(env.b, EXL3I_OP_MOE_DN));
+    }
+    setenv("RADIANCE_EXL3_FUSED_GUD", "1", 1);
     MoeGatedEnv env;
     init_gated_exl3i(env, 48, 64, 16, 256, 7.0);
     const RadBuilder& b = env.b;

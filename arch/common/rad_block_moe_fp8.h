@@ -1983,9 +1983,11 @@ inline int MoeFP8::declare_exl3i(RadBuilder* b, Names& nm, int l) {
     std::vector<rad_weight> tab;
     /* Fused moe_exl3_gate_up_down uses grid=(1, max_units) with 49 KB LDS (1 WG/CU),
      * starving a 64-CU GPU (only top_k=8 WGs at M=1 -> 1.13-2.05 ms/layer vs unfused
-     * grid=(N/128, max_units) with RateInt/RateFrac specialization). Keep disabled until
-     * a column-parallel or split-K fused variant exists. */
-    if (false && !ung && F <= EXL3I_MOE_FUSED_MAX_W && c.swiglu_limit <= 65504.0 &&
+     * grid=(N/128, max_units) with RateInt/RateFrac specialization). Off by default;
+     * opt-in via RADIANCE_EXL3_FUSED_GUD=1 for testing/experiments. */
+    const char* gud_env = std::getenv("RADIANCE_EXL3_FUSED_GUD");
+    const bool allow_gud = gud_env && gud_env[0] == '1' && gud_env[1] == '\0';
+    if (allow_gud && !ung && F <= EXL3I_MOE_FUSED_MAX_W && c.swiglu_limit <= 65504.0 &&
         rad_op_declared(b, EXL3I_OP_MOE_GUD)) {
         tab.clear();
         tab.reserve((size_t)(7 * ne));
