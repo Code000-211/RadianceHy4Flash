@@ -417,7 +417,7 @@ def t1_f14_radisa_check_or_check_all(ctx: E2EContext) -> str:
         assert_rc(res, 0, "radisa check-all")
         return "radisa check-all passed across compile_commands.json"
 
-    for rel in ("libr4d_hy4flash/r4d_dfly.hip", "libr4d_hy4flash/r4d_moe.hip", "plugin/spechub/spechub.hip"):
+    for rel in ("libr4d_hy4flash/r4d_dfly.hip", "libr4d_hy4flash/r4d_moe_iqr.hip", "plugin/spechub/spechub.hip"):
         tu = ctx.require_file(ctx.repo_root / rel, rel)
         res = ctx.run(
             [
@@ -438,7 +438,7 @@ def t1_f14_radisa_check_or_check_all(ctx: E2EContext) -> str:
             timeout=300,
         )
         assert_rc(res, 0, f"radisa check {rel}")
-    return "radisa check (fast mode) passed on r4d_dfly.hip, r4d_moe.hip, spechub.hip"
+    return "radisa check (fast mode) passed on r4d_dfly.hip, r4d_moe_iqr.hip, spechub.hip"
 
 
 def t1_f14_radisa_collect_and_audit(ctx: E2EContext) -> str:

@@ -34,6 +34,13 @@ int         force_level(int lvl);
  * false undoes it. */
 void moew4_permute(const uint8_t* s, uint8_t* d, int64_t bytes, bool forward);
 
+/* One 16-row tile of an IQR trellis weight into its `nkb` stored units (r4d_iqr.h, "the codes:
+ * lane segments"): `rows` is the tile's first row of B-bit codes (2 <= B <= 7, LSB first), rows
+ * `rb` bytes apart; unit kb, at `out` + kb * 256 * B, holds for each lane l and column
+ * e = 0..3 the 16 codes of column 128 kb + 4 l + e bottom-up (row 15 first). Reads only the
+ * tile's own bytes. */
+void iqr_trellis_tile(const uint8_t* rows, int64_t rb, int B, int64_t nkb, uint8_t* out);
+
 /* One 16-row tile of a w2a8 weight's u2 codes into its `kpb` stored units (r4d_layout.cpp,
  * w2_slot): `rows` is the tile's first row of codes (four a byte, the first in the low bits), rows
  * `rb` bytes apart; unit kb, at `out` + 512 kb, holds for half lh and row r, at

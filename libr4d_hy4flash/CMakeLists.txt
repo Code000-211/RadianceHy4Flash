@@ -39,14 +39,19 @@ set(R4D_UNITS
   "r4d_idx_util|"
   # Hy4-flash MoE, Router, W2, Keyed Buffers
   "r4d_moe|"
+  "r4d_moe_iqr|"
   "r4d_glm|"
   "r4d_keyed|"
-  # Hy4-flash GEMMs (BF16, i8/IQ8R, lm_head)
+  # Hy4-flash GEMMs (BF16, i8/IQ8R, IQR trellis, lm_head)
   "r4d_gemm_bf16_nt_m16|"
   "r4d_gemm_bf16_nt_m64|"
   "r4d_gemm_bf16_nt_tiled|"
   "r4d_gemm_fp8a8|"
   "r4d_gemm_fp8a16_nt_m1|"
+  "r4d_gemm_iqr|"
+  "r4d_gemm_iqr_p1|"
+  "r4d_gemm_iqr_p2|"
+  "r4d_gemm_iqr_p3|"
   # Quantisation & fused producers + calibration
   "r4d_quant_act_fp8|"
   "r4d_fused_quant_fp8|"
@@ -97,7 +102,7 @@ foreach(u ${R4D_UNITS})
   list(APPEND R4D_SRC "${src}")
 endforeach()
 
-set(R4D_DECLARATION r4d_rows.cpp r4d_layout.cpp r4d_fp8_layout.cpp r4d_shapes.cpp
+set(R4D_DECLARATION r4d_rows.cpp r4d_layout.cpp r4d_fp8_layout.cpp r4d_iqr_layout.cpp r4d_shapes.cpp
                     r4d_fuse.cpp r4d_hsimd.cpp)
 include(${CMAKE_CURRENT_LIST_DIR}/../cmake/RadSimdLevels.cmake)
 rad_simd_level_objects(r4d_hsimd ${CMAKE_CURRENT_SOURCE_DIR}/r4d_hsimd_kernels.cpp R4D_HSIMD_OBJS

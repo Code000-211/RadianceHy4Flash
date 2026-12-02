@@ -2060,6 +2060,29 @@ static const RadOperandSpec oGemmNtQGated[] = {
     { "scale",    RAD_OPD_OUT,    0 },
     { "out_bf16", RAD_OPD_OUT,    1 },
 };
+/* Two IQR weights of one activation's codes, read in one launch -- a decode step's `q_nope` and
+ * `q_rope`. Its own op rather than a flag on `gemm_nt_q` -- an op's operand count is fixed -- with
+ * gemm_nt_q's operands as the prefix and the second weight's after them, so the first part reads
+ * exactly as it does alone. The two weights are one form and one K but not one N: the second's N
+ * is `N2`, and each part's blocks are its own launch's, which is why the two Ns are separate. */
+static const RadParamSpec pGemmNtQDual[] = {
+    { "M",     RAD_P_INT, RAD_REQUIRED },
+    { "N",     RAD_P_INT, RAD_REQUIRED },
+    { "N2",    RAD_P_INT, RAD_REQUIRED },
+    { "K",     RAD_P_INT, RAD_REQUIRED },
+    { "group", RAD_P_INT, RAD_REQUIRED },
+    { "dtype", RAD_P_STR, RAD_REQUIRED },
+};
+static const RadOperandSpec oGemmNtQDual[] = {
+    { "a",        RAD_OPD_IN,     0 },
+    { "a_scale",  RAD_OPD_IN,     0 },
+    { "b",        RAD_OPD_WEIGHT, 0 },
+    { "b_scale",  RAD_OPD_WEIGHT, 0 },
+    { "y",        RAD_OPD_OUT,    0 },
+    { "b2",       RAD_OPD_WEIGHT, 0 },
+    { "b2_scale", RAD_OPD_WEIGHT, 0 },
+    { "y2",       RAD_OPD_OUT,    0 },
+};
 /* The same fold over an OCP-MXFP4 gate_up weight, which gemm_nt_q reads with a per-row reference
  * exponent (`b_ref`). A schema of its own, since an op's operand count is fixed for the plugins
  * built against it. */
@@ -4333,6 +4356,14 @@ static const RadOpSchema kSchemas[] = {
            "columns) and optionally the bf16 product, and no [M, 2n] tensor is ever written. "
            "Byte-identical to the two ops it replaces, which is what makes it substitutable "
            "rather than a second numerical path."),
+    SCHEMA("gemm_nt_q_dual", pGemmNtQDual, oGemmNtQDual,
+           "two GEMMs of ONE activation's codes over two weights of one encoding and one K, in one "
+           "launch: `b` -> `y` (N columns) and `b2` -> `y2` (N2 columns), the same [M, K] `a` and "
+           "its scales read twice. The two launches' blocks are concatenated in one grid, each "
+           "part doing exactly what its own launch does -- a part taking four waves a tile puts "
+           "two of its 16-row tiles in a block, one taking eight one -- so both outputs are "
+           "byte-identical to the pair of `gemm_nt_q` calls it replaces. A decode step's launch: "
+           "the pair costs one launch and one ramp instead of two."),
     SCHEMA("gate_quant_fp8", pGateQuantFp8, oGateQuantFp8,
            "the same, with the gate in its own operand rather than packed beside x."),
     SCHEMA("gate_had_quant_i8g", pGateQuantFp8, oGateQuantFp8,
@@ -5828,6 +5859,13 @@ static const RadConstraint cMoeGemmI8[] = {
     C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8 i8a8h"),
     C_IN("a_group", "128 256"),
 };
+/* The op over experts stored as IQR weights (r4d_iqr.h's computed trellis under one f32 scale a
+ * row), against the rotated int8 activation: `i8a8h` as the int8 experts', the layout hook
+ * telling the two encodings apart. A class's rows are whole 16-row tiles a part. */
+static const RadConstraint cMoeGemmIqr[] = {
+    C_GE("M", 1), C_DIV("N", 16), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8h"), C_IN("a_group", "128 256"),
+};
 static const RadConstraint cMoeGemmW4I8[] = {
     C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 65536),
     C_GE("top_k", 1), C_EQ("group", 128),
@@ -5981,6 +6019,33 @@ static const RadConstraint cGemmNtI8A8Rb8Tiled[] = {
 static const RadConstraint cGemmNtI8A8Rb32Tiled[] = {
     C_DIV("K", R4D_FP8_BLOCK), C_DIV("N", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK),
     C_IN("dtype", "i8a8 i8a8h"), C_GE("w_rb", 32), C_DIV("w_rb", 32),
+};
+/* The IQR weights (r4d_gemm_iqr.hip): the int8 twins' bands over a weight kept at its codes' width.
+ * K a multiple of 256, the narrow tile's K step, which both rows check so they serve one band. */
+static const RadConstraint cGemmNtIqrM64[] = {
+    C_LE("M", 64), C_DIV("K", 256), C_DIV("N", 16), C_EQ("group", R4D_FP8_BLOCK),
+    C_IN("dtype", "i8a8 i8a8h"),
+};
+/* The gated fold over an IQR gate_up weight, to the 16-token tile's band: the gated width a whole
+ * number of 128-column groups, silu only (gated_had_quant_i8g's mode the fold compiles). */
+static const RadConstraint cGemmNtQGatedIqr[] = {
+    C_LE("M", 16), C_DIV("K", 256), C_DIV("N", 256), C_EQ("group", R4D_FP8_BLOCK),
+    C_IN("dtype", "i8a8h"), C_IN("act", "silu"),
+};
+static const RadConstraint cGemmNtIqrTiled[] = {
+    C_DIV("K", 256), C_DIV("N", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK),
+    C_IN("dtype", "i8a8 i8a8h"),
+};
+/* Two IQR weights of one input in one launch (K-02's q_nope and q_rope). One token a step: the
+ * GEMV, where the pair is two launches' launch and ramp cost, and the one band both parts' blocks
+ * are laid out for -- wider passes keep both Lins' own launches. Both weights one encoding, hence
+ * one K; each N a multiple of its own launch's block and its own: 16 columns, and 32 from 4096
+ * columns up, where that launch's block is two tiles and the two halves of a block are its. The
+ * constraint below holds the 16 every N needs; a wide part's 32 is the launch's, which refuses a
+ * pair outside its block before it emits (`dual_launch`). */
+static const RadConstraint cGemmNtQIqrDual[] = {
+    C_LE("M", 1), C_DIV("K", 256), C_DIV("N", 16), C_DIV("N2", 16),
+    C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "i8a8 i8a8h"),
 };
 /* libr4d's `K DIV 4`, renamed to docs/OPS.md's `n` as in every quantiser row here. */
 static const RadConstraint cQuantActFp8[] = {
@@ -6573,6 +6638,10 @@ static const int64_t kMoeGatherForm[] = { 0, 1, 2, 3 };
 static const RadTunable tMoeGather[] = {
   { "form", kMoeGatherForm, NELEM(kMoeGatherForm), 0,
     "1 a column a thread, 2 a wave a token, 3 sixteen slots; 0 = the launcher's rule" },
+};
+static const int64_t kMoeMap[] = { 0, 4, 8 };
+static const RadTunable tMoeIqrMap[] = {
+  { "map", kMoeMap, NELEM(kMoeMap), 0, "4 the run map, 8 the packed map; 0 = by rows an expert" },
 };
 static const int64_t kMoeDownMt[] = { 0, 2, 4 };
 static const RadTunable tMoeDown[] = {
@@ -7634,6 +7703,20 @@ static const RadKernelInfo kKernels[] = {
   r4d_rad_layout_i8_logits, r4d_rad_relayout_i8_logits,
   nullptr, r4d_rad_unrelayout_i8_logits },
 
+
+{ "logits_gemm_iqr", "logits_gemm", "vocab",
+  "logits_gemm_i8 over an IQR head kept at its codes' width: each lane's sixteen codes read at "
+  "their width and looked up in the head's table by byte permutes, then the int8 head's matvec "
+  "or WMMA tile",
+  "logits_gemm_fp8's: any M, n_embd a multiple of 128",
+  "bf16 x, an IQR head (r4d_iqr.h's lm form: 2- to 6-bit codes indexing an int8 table, a bf16 "
+  "scale per ROW per 128 columns in the row's tail), F32 LOGITS OUT, fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_LOGITS_FP8,
+  ROW(cLogitsGemmFp8), NOTUNE,
+  nullptr, nullptr, r4d_rad_logits_gemm_iqr, nullptr,
+  r4d_rad_layout_iqr_logits, r4d_rad_relayout_iqr_logits,
+  nullptr, r4d_rad_unrelayout_iqr_logits },
+
 /* ---------------------------- the decomposed sampler chain (r4d_sample_stages_f32.hip) ------
  *
  * Distinct from sample_chain, which fuses temperature, softmax, top_k, top_p, min_p and the draw
@@ -8607,6 +8690,70 @@ static const RadKernelInfo kKernels[] = {
   r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block,
   nullptr, r4d_rad_unrelayout_i8_block },
 
+{ "gemm_iqr_nt_m64", "gemm_nt_q", "gemm",
+  "gemm_i8a8_nt_m16 over an IQR weight (r4d_iqr.h) kept at its codes' width: each wave fetches its "
+  "16 rows' codes a K tile ahead and decodes each 64-K supertile into its int8 fragments just "
+  "before the supertile's WMMA steps (tables and trellis states from LDS)",
+  "M <= 64; K a multiple of 256; N a multiple of 16, and of a trellis's run",
+  "i8 A with an f32 scale per (row, 128 K), W an IQR form's codes, decoding to int8 values with a "
+  "scale per row per 128 K (bf16, or E4M3 under an f32; on a tcq_rb trellis its block's), bf16 C; "
+  "above 16 tokens the int8 narrow tile's split, accumulation and fold, so its output bytes; to "
+  "16 tokens -- to 64 for the computed trellis under one f32 scale a row or a bf16 scale a (row, "
+  "128), whose K-parallel tile takes up to four token tiles a block -- the product within f32 "
+  "rounding",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_FP8_M16,
+  ROW(cGemmNtIqrM64), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_iqr_m64, r4d_rad_gemm_iqr_m64_scratch,
+  r4d_rad_layout_iqr, r4d_rad_relayout_iqr,
+  nullptr, r4d_rad_unrelayout_iqr },
+
+{ "gemm_iqr_gated", "gemm_nt_q_gated", "gemm",
+  "gemm_iqr_nt_m64's GEMV and 16-token tile over a gate_up weight with gated_had_quant_i8g's pass "
+  "in the epilogue: a block per 16-column tile of the gated output, the plain kernel's waves on the "
+  "gate rows' tile and as many on the up rows', the product in the op's scratch and the last of a "
+  "128-column group's blocks to arrive rotating and quantising it, so the [M, 2n] bf16 plane and "
+  "the quantiser's launch are gone",
+  "M <= 16; K a multiple of 256; N a multiple of 256 (the gated width of the 128-column group), "
+  "and of a trellis's run; act silu; an IQR weight's codes, gate rows then up rows",
+  "i8 A with an f32 scale per (row, 128 K), W an IQR form's codes (as gemm_iqr_nt_m64), and the "
+  "QUANTISER's outputs: int8 codes of the rotated product, an f32 scale per (row, 128 columns) and "
+  "an optional bf16 product. Byte-identical to gemm_iqr_nt_m64 followed by gated_had_quant_i8g",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGemmNtQGatedIqr), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_iqr_gated, r4d_rad_gemm_iqr_gated_scratch,
+  r4d_rad_layout_iqr, r4d_rad_relayout_iqr, nullptr, r4d_rad_unrelayout_iqr,
+  /* The byte-identity claim above, as a chain of two rows of this plugin (r4d_fuse.cpp). */
+  r4d_fuse_gemm_nt_q_gated_iqr },
+
+{ "gemm_iqr_dual", "gemm_nt_q_dual", "gemm",
+  "two IQR weights of one activation's codes in one launch: the two GEMV grids concatenated, one "
+  "eight-wave block size, a part that takes four waves a tile carrying two of its 16-row tiles in "
+  "a block and a part that takes eight one, each tile folded over its own waves as its own launch "
+  "folds it (K-02's q_nope and q_rope)",
+  "M == 1; both weights one encoding and one K; K a multiple of 256, each N of 16 and of a "
+  "trellis's run (of 32 from 4096 columns up, where its launch's block is two tiles)",
+  "i8 A with an f32 scale per (row, 128 K) read by both, W and W2 an IQR form's codes with their "
+  "scales, bf16 C and C2. Byte-identical to the two gemm_iqr_nt_m64 launches it replaces -- each "
+  "part's blocks are the blocks of its own launch",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGemmNtQIqrDual), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_iqr_dual, nullptr,
+  r4d_rad_layout_iqr_dual, r4d_rad_relayout_iqr_dual, nullptr, r4d_rad_unrelayout_iqr_dual,
+  /* The byte-identity claim above, as a chain of two rows of this plugin (r4d_fuse.cpp). */
+  r4d_fuse_gemm_nt_q_dual_iqr },
+
+{ "gemm_iqr_tiled", "gemm_nt_q", "gemm",
+  "the prefill GEMM over an IQR weight: the call decodes the weight's codes into the int8 fragment "
+  "plane in its scratch, once, and runs gemm_i8a8_tiled (or its rb8 / rb32 fold on a tcq_rb "
+  "trellis) over it",
+  "any M; K a multiple of 256 and N of 128",
+  "as gemm_iqr_nt_m64, through the int8 prefill tile's arithmetic and output bytes",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_FP8_TILED,
+  ROW(cGemmNtIqrTiled), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_iqr_tiled, r4d_rad_gemm_iqr_tiled_scratch,
+  r4d_rad_layout_iqr, r4d_rad_relayout_iqr,
+  nullptr, r4d_rad_unrelayout_iqr },
+
 /* Band read off the entry point's own rejection tests, not a kernel-side row. */
 
 
@@ -8778,6 +8925,33 @@ static const RadKernelInfo kKernels[] = {
   r4d_rad_layout_moe_i8_mod4, nullptr,
   r4d_shape_moe_gemm_i8_mod4 },
 
+{ "moe_gemm_iqr", "moe_gemm_q", "moe",
+  "moe_gemm_q over experts stored as IQR weights, each at its codes' width in VRAM: a block serves "
+  "one run of up to sixteen sorted rows against a group of the expert's 16-row tiles, a wave "
+  "decoding each 128-K unit of its tile into int8 fragments through its own LDS just before the "
+  "unit's WMMA steps against the run's activation rows; the (tile, run) grid inside the decode "
+  "band, the run map in the op's scratch above it",
+  "N a multiple of 16 a part and of the trellis's run, K a multiple of 128, group 128, at most "
+  "512 experts; a computed trellis (tcq_code=mad) of two to six bits under one f32 scale a row",
+  "i8 activation with an f32 scale per (row, 128 or 256 of K), each expert an IQR weight (codes, "
+  "the code's constants) and its scales (f32 a row, f32 a 128-K block), /fwht128 against "
+  "had_quant_act_i8g's activation; bf16 out, the product within f32 rounding",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cMoeGemmIqr), ROW(tMoeIqrMap), nullptr,
+  nullptr, nullptr, r4d_rad_moe_gemm_iqr, r4d_rad_moe_gemm_iqr_scratch,
+  r4d_rad_layout_moe_iqr, r4d_rad_relayout_moe_iqr, nullptr, r4d_rad_unrelayout_moe_iqr },
+
+{ "moe_gemm_iqr_mod4", "moe_gemm_q_mod4", "moe",
+  "moe_gemm_iqr over four classes of experts by number mod 4: the same kernel, each run reading "
+  "its class's table",
+  "as moe_gemm_iqr, every class",
+  "as moe_gemm_iqr",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cMoeGemmIqr), ROW(tMoeIqrMap), nullptr,
+  nullptr, nullptr, r4d_rad_moe_gemm_iqr_mod4, r4d_rad_moe_gemm_iqr_scratch,
+  r4d_rad_layout_moe_iqr_mod4, r4d_rad_relayout_moe_iqr_mod4, nullptr,
+  r4d_rad_unrelayout_moe_iqr_mod4 },
+
 { "moe_gemm_w4a8i8", "moe_gemm_q", "moe",
   "moe_gemm_w4a8 against an INT8 activation: the same stored planes, the nibbles expanded to int8 "
   "levels for the iu8 WMMA and each scale group's int32 sum folded to f32",
@@ -8877,6 +9051,17 @@ static const RadKernelInfo kKernels[] = {
   r4d_rad_layout_i8_logits, r4d_rad_relayout_i8_logits,
   /* No opd_shape, for logit_rerank's reason: the declared shape and the stored row differ. */
   nullptr, r4d_rad_unrelayout_i8_logits },
+
+{ "logit_rerank_iqr", "logit_rerank", "select",
+  "logit_rerank over an IQR head: the same candidates rescored against logits_gemm_iqr's rows",
+  "logit_rerank's: any M, R <= 32, bf16 x and the IQR lm_head rows logits_gemm_iqr stores",
+  "bf16 in, f32 values + i32 ids out, ties to the lower id",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cLogitRerank), NOTUNE,
+  nullptr, nullptr, r4d_rad_logit_rerank_iqr, nullptr,
+  r4d_rad_layout_iqr_logits, r4d_rad_relayout_iqr_logits,
+  /* No opd_shape, for logit_rerank's reason: the declared shape and the stored row differ. */
+  nullptr, r4d_rad_unrelayout_iqr_logits },
 
 { "rowtopk_merge", "row_topk_merge", "select",
   "the global top-R of world_size all-gathered per-rank candidate sets",
@@ -10100,7 +10285,8 @@ extern "C" int rad_kernel_chain(int i) {
          * routed trellis GEMM at decode heights (their other forms stay plain), the computed
          * trellis's GEMV and 16-token tile, plain and gated, and the 128-group gated and gate
          * quantisers (the gated one for E4M3 codes too, which the w4 experts read) */
-        "hc_read_e4m3", "router_gemm_topk_scatter_bf16", "gated_had_quant_i8g",
+        "hc_read_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
+        "gemm_iqr_nt_m64", "gemm_iqr_dual", "gemm_iqr_gated", "gated_had_quant_i8g",
         "gate_had_quant_i8g",
         /* G-3: the clamped SwiGLU with the rotated int8 quantiser on its pass */
         "swiglu_clamped_had_quant_i8g",
@@ -10140,6 +10326,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* the draft head's pass: its entry, the two-bit vocabulary GEMM (the quantiser with the
          * group sums it reads is quant_act_i8's other form) and the candidates' rescoring */
         "mtp_enter_bf16", "mtp_enter_e4m3", "gemm_w2a8_nt", "logit_rerank_i8",
+        "logit_rerank_iqr",
         /* the plain bf16 decode layer of the small models: the rotary and the gate's sigmoid,
          * the split-KV decode and merge at four and eight query heads a KV head (Qwen3.5-0.8B
          * and siblings, MiniCPM5), and the windowed attention at head_dim 128 (Unlimited-OCR).

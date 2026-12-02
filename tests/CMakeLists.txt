@@ -47,10 +47,12 @@ set(RAD_TESTS_WITH_LEGACY chatparse_test)
 # recorded hash of the stored bytes. libr4d_hy4flash's layout sources are host-only, so they are compiled in,
 # with -ffp-contract=off as libr4d_hy4flash uses, so scale conversions round identically.
 # r4d_ar_links_test checks libr4d_hy4flash's header-only link reader, so it needs only the include path.
+# relayout_iqr_test holds the IQR relayout to the stored form r4d_iqr.h describes, so it also
+# compiles r4d_iqr_layout.cpp.
 # r4d_fuse_test holds the chains libr4d_hy4flash's fused rows declare (r4d_fuse.cpp) to their steps' ops and
 # operands, and the operand descriptions those rows publish (r4d_shapes.cpp) to what their kernels
 # accept, so it compiles both.
-set(RAD_TESTS_WITH_R4D_HOST relayout_parity_test r4d_ar_links_test r4d_fuse_test)
+set(RAD_TESTS_WITH_R4D_HOST relayout_parity_test r4d_ar_links_test relayout_iqr_test r4d_fuse_test)
 # Their relayouts' vector loops, at every CPU level (libr4d_hy4flash/r4d_hsimd.h), built for these tests
 # whether or not libr4d_hy4flash itself is.
 include(${CMAKE_SOURCE_DIR}/cmake/RadSimdLevels.cmake)
@@ -199,6 +201,9 @@ foreach(t ${RAD_TESTS})
     if(n STREQUAL relayout_parity_test)
       target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/tools/opshapes.cpp)
       target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/tools)
+    endif()
+    if(n STREQUAL relayout_iqr_test)
+      target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr4d_hy4flash/r4d_iqr_layout.cpp)
     endif()
     # r4d_fuse_test calls libr4d_hy4flash's `replaces` hooks: the chains a fused row publishes, which is
     # what r4d_hy4flash_selftest and rad-kbench's fusion oracle declare and run (abi/rad_abi.h, RadFuseFn).
