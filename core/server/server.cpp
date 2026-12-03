@@ -1455,6 +1455,19 @@ static std::string ttc_extract_branch_content(const OaiRequest& r, const std::st
     return !pm.content.empty() ? std::move(pm.content) : raw_text;
 }
 
+template <class Gens>
+static bool ttc_any_branch_has_tool_calls(const OaiRequest& r, const Gens& gens) {
+    if (!r.parse_tools || !r.reply_parser) return false;
+    for (const auto& g : gens) {
+        if (g.finish == Finish::Error || g.finish == Finish::Cancelled || g.text.empty()) continue;
+        std::unique_ptr<IReplyReader> rd = r.reply_parser->open();
+        rd->feed(g.text, nullptr);
+        rd->finish(nullptr);
+        if (!rd->message().tool_calls.empty()) return true;
+    }
+    return false;
+}
+
 ChoiceOut Server::ttc_build_choice(const OaiRequest& r, const Generation& g) {
     ChoiceOut c;
     c.index = 0;
@@ -1832,7 +1845,13 @@ HttpResponse Server::ttc_blocking_completion(const HttpRequest& req, OaiRequest&
             OaiRequest jr;
             std::vector<Generation> jgens;
             ApiError jerr;
-            if (ttc_start_judge(r, tr.mode, candidates, &jr, &jgens, &jerr) == RAD_OK) {
+            /* Preserve exact tool-call syntax: if any branch emitted tool calls under Refine,
+             * fall back to General judge (pick best branch verbatim) instead of prose synthesis. */
+            const TtcMode judge_mode =
+                (tr.mode == TtcMode::Refine && ttc_any_branch_has_tool_calls(r, gens))
+                    ? TtcMode::General
+                    : tr.mode;
+            if (ttc_start_judge(r, judge_mode, candidates, &jr, &jgens, &jerr) == RAD_OK) {
                 ++judge_calls;
                 for (;;) {
                     pump(jgens, jr);
@@ -1855,7 +1874,7 @@ HttpResponse Server::ttc_blocking_completion(const HttpRequest& req, OaiRequest&
                 usage.cached += ju.cached;
                 if (usage.reasoning >= 0 && ju.reasoning >= 0) usage.reasoning += ju.reasoning;
 
-                if (tr.mode == TtcMode::Refine) {
+                if (judge_mode == TtcMode::Refine) {
                     if (!jgens.empty() && jgens[0].finish != Finish::Error &&
                         jgens[0].finish != Finish::Cancelled && !jgens[0].text.empty()) {
                         refined_choice = ttc_build_choice(r, jgens[0]);
@@ -2163,6 +2182,10 @@ HttpResponse Server::ttc_streaming_completion(const HttpRequest& req, OaiRequest
             }
 
             ApiError jerr;
+            if (st->tr.mode == TtcMode::Refine &&
+                ttc_any_branch_has_tool_calls(st->r, st->gens)) {
+                st->tr.mode = TtcMode::General;
+            }
             if (self->ttc_start_judge(st->r, st->tr.mode, st->candidates, &st->jr, &st->jgens,
                                       &jerr) == RAD_OK) {
                 ++st->judge_calls;

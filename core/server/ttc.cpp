@@ -274,9 +274,9 @@ TtcResolved ttc_resolve(const TtcConfig& server_cfg, int64_t max_ttc_seqs,
                         std::string_view user_prompt, const SchedMetrics& sm,
                         int64_t server_in_flight) {
     TtcResolved out;
+    (void)tools_present;
     if (req_opt.internal) { out.bypass_reason = "internal"; return out; }
     if (!is_chat_oai)     { out.bypass_reason = "non_chat"; return out; }
-    if (tools_present)    { out.bypass_reason = "tools";    return out; }
     if (multi_prompt_or_n){ out.bypass_reason = "multi_n";  return out; }
 
     /* Resolve mode: explicit request > server default; if request sets n > 1 with server mode Off,

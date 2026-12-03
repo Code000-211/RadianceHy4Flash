@@ -137,7 +137,7 @@ Add under `models.<name>:` alongside your CAST control vector:
 | `ttc-cast-routes` | *(empty = all)* | Comma-separated CAST route names that trigger parallel branching; non-matching prompts stay `N = 1` |
 | `ttc-effort-n` | *(unset)* | Optional per-`reasoning_effort` override map (e.g. `low=1,medium=2,high=4,xhigh=8`) |
 
-**Per-request overrides:** Pass `"ttc": {"mode": "math", "n": 4, "elastic": true, "early_cancel": true}` in the `/v1/chat/completions` JSON body or `X-TTC-N`, `X-TTC-Mode`, `X-TTC-Elastic`, `X-TTC-Early-Cancel` HTTP headers. Precedence: **JSON body > HTTP headers > server defaults**. Requests with tools/functions automatically bypass to `N = 1`.
+**Per-request overrides:** Pass `"ttc": {"mode": "math", "n": 4, "elastic": true, "early_cancel": true}` in the `/v1/chat/completions` JSON body or `X-TTC-N`, `X-TTC-Mode`, `X-TTC-Elastic`, `X-TTC-Early-Cancel` HTTP headers. Precedence: **JSON body > HTTP headers > server defaults**. Requests with `tools` work natively with TTC (if branches emit tool calls under `refine`, the judge picks the best branch verbatim to preserve tool-call syntax).
 
 ---
 
