@@ -736,6 +736,9 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--ttc-early-cancel", { "true" } },
         { "--ttc-effort-n", { "low=1,medium=2,high=4,xhigh=8" } },
         { "--ttc-cast-routes", { "deep_reasoning,code_tech" } },
+        { "--ttc-route-mode", { "auto,patch,refine" } },
+        { "--ttc-patch-max-hunks", { "5" } },
+        { "--ttc-patch-max-delta", { "0.15" } },
     };
     return v;
 }
@@ -2053,13 +2056,30 @@ TEST(ttc_flags_reach_their_fields_and_refuse_invalid_values) {
         CHECK_EQ(c.effective_max_ttc_seqs(), (int64_t)8);
     }
 
-    /* General mode and explicit bool spellings. */
+    /* General, Patch, and Refine modes + patch budget + per-route mode list. */
     {
         Config c;
         CHECK_EQ(parse({ "--ttc-default-mode", "general", "--ttc-elastic", "on", "--ttc-early-cancel", "1" }, &c), RAD_OK);
         CHECK_EQ((int)c.ttc.mode, (int)TtcMode::General);
         CHECK(c.ttc.elastic);
         CHECK(c.ttc.early_cancel);
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--ttc-default-mode", "patch",
+                         "--ttc-patch-max-hunks", "4",
+                         "--ttc-patch-max-delta", "0.12",
+                         "--ttc-route-mode", "off,auto,math,general,patch,refine" }, &c), RAD_OK);
+        CHECK_EQ((int)c.ttc.mode, (int)TtcMode::Patch);
+        CHECK_EQ(c.ttc.patch_max_hunks, 4);
+        CHECK_NEAR(c.ttc.patch_max_delta, 0.12f, 1e-6);
+        REQUIRE_EQ(c.ttc.route_mode.size(), (size_t)6);
+        CHECK_EQ((int)c.ttc.route_mode[0], (int)TtcMode::Off);
+        CHECK_EQ((int)c.ttc.route_mode[1], (int)TtcMode::Auto);
+        CHECK_EQ((int)c.ttc.route_mode[2], (int)TtcMode::Math);
+        CHECK_EQ((int)c.ttc.route_mode[3], (int)TtcMode::General);
+        CHECK_EQ((int)c.ttc.route_mode[4], (int)TtcMode::Patch);
+        CHECK_EQ((int)c.ttc.route_mode[5], (int)TtcMode::Refine);
     }
 
     /* Invalid values are refused. */
@@ -2073,7 +2093,13 @@ TEST(ttc_flags_reach_their_fields_and_refuse_invalid_values) {
              { "--ttc-effort-n", "turbo=3" },
              { "--ttc-effort-n", "high=0" },
              { "--ttc-effort-n", "high=17" },
-             { "--ttc-effort-n", "malformed" } }) {
+             { "--ttc-effort-n", "malformed" },
+             { "--ttc-route-mode", "auto,bogus" },
+             { "--ttc-route-mode", "" },
+             { "--ttc-patch-max-hunks", "0" },
+             { "--ttc-patch-max-hunks", "21" },
+             { "--ttc-patch-max-delta", "0.005" },
+             { "--ttc-patch-max-delta", "0.75" } }) {
         Config c;
         CHECK_EQ(parse(bad, &c), RAD_E_INVAL);
     }
