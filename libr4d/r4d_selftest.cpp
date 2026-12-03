@@ -40818,7 +40818,17 @@ static void device_phase(const Plugin& pl) {
             mla_sink_i8_check(pl, false, 32, { 1, 1, 1 }, { 511, 512, 513 }, 512, 4, rot);
             mla_sink_i8_check(pl, false, 16, { 8, 4 }, { 520, 2100 }, 512, 16, rot);
             mla_sink_i8_check(pl, false, 8, { 2, 1 }, { 4097, 600 }, 0, 4, rot);
+            /* #364: `kv_rot` is its own instance, so each of them at 64 heads a workgroup (hg 4,
+             * the TP1 prefill's): unsplit at a prefill height (stable 0), split (the merge's
+             * epilogue) and fused (stable 1 past the split cap), with the window and without. */
+            mla_sink_i8_check(pl, false, 64, { 80 }, { 600 }, 512, 4, rot, 0);
+            mla_sink_i8_check(pl, false, 64, { 80 }, { 2100 }, 0, 4, rot, 0);
+            mla_sink_i8_check(pl, false, 64, { 8, 4 }, { 520, 2100 }, 512, 4, rot);
+            mla_sink_i8_check(pl, false, 64, { 80 }, { 600 }, 512, 4, rot, 1);
         }
+        /* #364: the plain bf16 instance (no `kv_rot`) at a TP1 prefill height, 64 heads a
+         * workgroup, unsplit, against libref. */
+        mla_sink_check(pl, false, 64, { 256 }, { 1024 }, 512, 4, 0, 0);
         /* WP16 3.4.1, the stable law past the old split caps (16 rows with a window, 32 at
          * window 0): several streams' verify rows equal their single-row decode; against libref. */
         mla_sink_check(pl, false, 64, { 20 }, { 600 }, 512, 4, 0, 1);
