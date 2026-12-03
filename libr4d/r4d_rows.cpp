@@ -12533,6 +12533,10 @@ extern "C" int rad_kernel_chain(int i) {
          * no chained form: tried, Qwen3.5-0.8B's step gained 1.5% and Qwen3.8-27B's as bf16
          * lost 2.5% (47.4 to 48.6 ms), its long bf16 GEMMs slowed by what launches ahead. */
         "moe_gather_bf16", "moe_gather_inv_bf16",
+        /* ...and the one that also writes the sum's int8 codes (K-19), its sixteen-slot form at
+         * decode heights (the wide form stays plain): unchained, the routed GEMMs on either side
+         * of it could not launch ahead of its barrier packet */
+        "moe_gather_inv_i8g",
         /* a DFlash2 drafter's block: its windowed attention and merge at head_dim 128 and four
          * query heads a KV head, and the int8 cache's store */
         "attn_decode_h128_gqa4_i8", "attn_decode_h128_gqa4_bf16kv",

@@ -25375,12 +25375,12 @@ static void moefuse_gather(const Plugin& pl, int64_t rows, bool slice, int iters
  * `moe_gather_inv`'s shared arm with a zero gate (its rows are still read, its sum adds nothing).
  * Timed, the pair and the one launch alone. */
 static void moefuse_gather_q8(const Plugin& pl, int64_t rows, int64_t g8, bool f32w, int pin,
-                             int iters) {
+                             int iters, bool chain = false) {
     const bool check = iters < 0;
     if (iters == 0) iters = 200;
     const char* what = "moe_gather_inv_i8g";
-    const std::string lbl = fmt("%s, group %lld%s", what, (long long)g8,
-                                pin ? fmt(", form %d", pin).c_str() : "");
+    const std::string lbl = fmt("%s, group %lld%s%s", what, (long long)g8,
+                                pin ? fmt(", form %d", pin).c_str() : "", chain ? ", chained" : "");
     const int64_t ne = 288, k = 16, n = 4096, nkb = n / g8, slots = rows * k;
     const RadKernelInfo* gi = find(pl, "moe_gather_inv_bf16");
     const RadKernelInfo* gq = find(pl, "moe_gather_inv_i8g");
@@ -25440,6 +25440,9 @@ static void moefuse_gather_q8(const Plugin& pl, int64_t rows, int64_t g8, bool f
                                   PS("dtype", "bf16"), PS("act", "none") };
     std::vector<RadParam> p_q = { PI("M", rows), PI("n", n), PI("top_k", k),
                                   PS("dtype", "bf16"), PI("group", g8) };
+    /* The chained form (r4dchain_moe_gather16_q8, up to 64 rows): no engine record reaches
+     * r4d_selftest, so its wait and add do nothing and the bytes must be the plain pair's. */
+    if (chain) p_q.push_back(PI("chain", 1));
     std::vector<RadParam> p_z = { PI("M", rows), PI("n", n), PI("group", g8),
                                   PS("dtype", "bf16") };
     std::vector<RadTensor> g_old = { T(d_ye, RAD_BF16, { slots, n }),
@@ -40618,6 +40621,10 @@ static void device_phase(const Plugin& pl) {
             moefuse_gather_q8(pl, 40, 128, false, pin, -1);
             moefuse_gather_q8(pl, 40, 256, true, 3, -1);
         }
+        /* chained: decode heights up to the chained form's 64 rows, and 65, past it */
+        for (int64_t rows : { 1, 8, 64, 65 })
+            for (bool f32w : { false, true }) moefuse_gather_q8(pl, rows, 128, f32w, 0, -1, true);
+        moefuse_gather_q8(pl, 8, 256, true, 0, -1, true);
     }
     if (sel("moe_scatter_inv_i32") || sel("moe_gather_inv_bf16")) {
         /* 512 slots is moe_gather's self-scan bound, 1024 the sort's one workgroup. */

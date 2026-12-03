@@ -81,6 +81,7 @@ using r4d_moegather::gather_kernel16_q8;
 using r4d_moegather::kGatherCols;
 using r4d_moegather::r4dchain_moe_gather;
 using r4d_moegather::r4dchain_moe_gather16;
+using r4d_moegather::r4dchain_moe_gather16_q8;
 constexpr uint32_t kBlock = 128;          // the fp8 scale block, along K and along N
 /* Run-map entry that owns no expert: rows above `off[n_expert]` are dropped slots whose output must
  * be zeroed. Declared here because the GEMM reads it; the map is built further down. */
@@ -3763,8 +3764,12 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given, bool quant
 
     /* The eight-column form's grid, one group of eight columns a lane. */
     const bool form16 = sixteen && gpin != 1;
-    /* The quantising form has no scalar and no chained kernel: it is the two 256-column-wave forms
-     * above, and their codes need the whole wave live (a chained call brackets the body). */
+    /* The chained form where the row resolved with `chain` and this launch is the op's only one
+     * (no prepass before it: a decode step). */
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && (self || given) && M <= 64;
+    /* The quantising form has no scalar: it is the two 256-column-wave forms above, and their
+     * codes need the whole wave live, which the chained sixteen-slot form keeps (its bracket is
+     * outside the body, r4d_moe_gather.h). The wide form stays plain. */
     if (quant) {
         if (!form16) return R4D_NO(RAD_E_UNSUPPORTED);
         const unsigned gy = (unsigned)((n + 256 * kGatherCols - 1) / (256 * kGatherCols));
@@ -3780,8 +3785,13 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given, bool quant
                            (uint32_t)sh_ld, (uint32_t)sg_ld, sig,                                \
                            (uint8_t*)q8->data, (float*)s8->data, (uint32_t)q_ld,                 \
                            (uint32_t)s_ld, (uint32_t)g8)
-        if (ew->dtype == RAD_F32) R4D_MGQ(gather_kernel16_q8<256, true>);
-        else                      R4D_MGQ(gather_kernel16_q8<256>);
+        if (chain) {
+            if (ew->dtype == RAD_F32) R4D_MGQ(r4dchain_moe_gather16_q8<256, true>);
+            else                      R4D_MGQ(r4dchain_moe_gather16_q8<256>);
+        } else {
+            if (ew->dtype == RAD_F32) R4D_MGQ(gather_kernel16_q8<256, true>);
+            else                      R4D_MGQ(gather_kernel16_q8<256>);
+        }
 #undef R4D_MGQ
         R4D_MOE_CHK();
         return RAD_OK;
@@ -3789,9 +3799,6 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given, bool quant
     const unsigned gy = form16
         ? (unsigned)((n + 256 * kGatherCols - 1) / (256 * kGatherCols))
         : (unsigned)((n + 255) / 256);
-    /* The chained form where the row resolved with `chain` and this launch is the op's only one
-     * (no prepass before it: a decode step). */
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && (self || given) && M <= 64;
 #define R4D_MG(...)                                                                              \
     hipLaunchKernelGGL((__VA_ARGS__), dim3((unsigned)M, gy), dim3(256), 0, (hipStream_t)s,       \
                        (const uint16_t*)ye->data, (const void*)ew->data, inv,                    \
