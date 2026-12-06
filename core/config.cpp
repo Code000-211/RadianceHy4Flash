@@ -105,9 +105,10 @@ static const Flag g_flags[] = {
     { "--max-ttc-seqs",       "N",      "lightweight decode slot ceiling for parallel KV-shared TTC\n"
                                         "branches (decoupled from --max-num-seqs KV reservation;\n"
                                         "0 = auto: 2 x --max-num-seqs when TTC is enabled)" },
-    { "--ttc-default-mode",   "MODE",   "off (default) | auto | math | general | refine -- native C++\n"
-                                        "KV-shared parallel Test-Time Compute mode (refine synthesizes\n"
-                                        "a single corrected answer from the parallel branches)" },
+    { "--ttc-default-mode",   "MODE",   "off (default) | auto | math | general | patch | refine --\n"
+                                        "native C++ KV-shared parallel Test-Time Compute mode\n"
+                                        "(patch picks best draft + bounded diff patch; refine\n"
+                                        "synthesizes a deduplicated union from parallel branches)" },
     { "--ttc-max-n",          "N",      "default/ceiling branch count for native TTC (1..16; default 1)" },
     { "--ttc-elastic",        "BOOL",   "true (default) | false -- dynamically clamp TTC N under live\n"
                                         "scheduler concurrency and KV headroom" },
@@ -118,6 +119,12 @@ static const Flag g_flags[] = {
     { "--ttc-cast-routes",    "ROUTES", "comma-separated CAST route names that trigger parallel TTC\n"
                                         "(e.g. deep_reasoning,ml_research_ideation,code_tech;\n"
                                         "empty = all routes). Prefills once, forks only on match" },
+    { "--ttc-route-mode",     "LIST",   "M0,M1,...: optional per-CAST-route TTC modes\n"
+                                        "(off|auto|math|general|patch|refine; overrides cast.ttc_route_mode)" },
+    { "--ttc-patch-max-hunks","N",      "maximum Search/Replace hunks allowed in patch mode (1..20;\n"
+                                        "default 5)" },
+    { "--ttc-patch-max-delta","RATIO",  "maximum mutated character ratio allowed in patch mode\n"
+                                        "(0.01..0.50; default 0.15)" },
     { "--max-model-len",      "N",      "context bound; 0 takes the model's training context" },
     { "--rope-scaling",       "SPEC",   "yarn:FACTOR[:ORIG]: static YaRN over the container's own rotary\n"
                                         "keys, no reconvert (docs/YARN.md); none: off" },
@@ -932,11 +939,12 @@ int config_parse(int argc, char** argv, Config* c) {
             std::string lo = v;
             for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
             if      (lo == "off" || lo == "none" || lo == "false" || lo == "0") c->ttc.mode = TtcMode::Off;
-            else if (lo == "auto")    c->ttc.mode = TtcMode::Auto;
-            else if (lo == "math")    c->ttc.mode = TtcMode::Math;
-            else if (lo == "general") c->ttc.mode = TtcMode::General;
-            else if (lo == "refine" || lo == "synthesize" || lo == "synth") c->ttc.mode = TtcMode::Refine;
-            else { RAD_ERR("--ttc-default-mode takes off, auto, math, general or refine -- got '%s'", v); return RAD_E_INVAL; }
+            else if (lo == "auto")                                              c->ttc.mode = TtcMode::Auto;
+            else if (lo == "math")                                              c->ttc.mode = TtcMode::Math;
+            else if (lo == "general" || lo == "code")                           c->ttc.mode = TtcMode::General;
+            else if (lo == "patch" || lo == "pick_patch" || lo == "pick-patch") c->ttc.mode = TtcMode::Patch;
+            else if (lo == "refine" || lo == "synthesize" || lo == "synth")     c->ttc.mode = TtcMode::Refine;
+            else { RAD_ERR("--ttc-default-mode takes off, auto, math, general, patch or refine -- got '%s'", v); return RAD_E_INVAL; }
         }
         else if (S("--ttc-max-n"))             {
             int64_t n = 1;
@@ -995,6 +1003,52 @@ int config_parse(int argc, char** argv, Config* c) {
                 if (!tok.empty()) c->ttc.cast_routes.push_back(std::move(tok));
                 at = end + 1;
             }
+        }
+        else if (S("--ttc-route-mode"))        {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            c->ttc.route_mode.clear();
+            const std::string all = v;
+            size_t at = 0;
+            while (at <= all.size()) {
+                const size_t end = std::min(all.find(',', at), all.size());
+                std::string lo = all.substr(at, end - at);
+                while (!lo.empty() && std::isspace((unsigned char)lo.front())) lo.erase(lo.begin());
+                while (!lo.empty() && std::isspace((unsigned char)lo.back()))  lo.pop_back();
+                if (!lo.empty()) {
+                    for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+                    if (c->ttc.route_mode.size() >= 16) {
+                        RAD_ERR("--ttc-route-mode accepts at most 16 route entries");
+                        return RAD_E_INVAL;
+                    }
+                    if      (lo == "off" || lo == "none" || lo == "false" || lo == "0") c->ttc.route_mode.push_back(TtcMode::Off);
+                    else if (lo == "auto")                                              c->ttc.route_mode.push_back(TtcMode::Auto);
+                    else if (lo == "math")                                              c->ttc.route_mode.push_back(TtcMode::Math);
+                    else if (lo == "general" || lo == "code")                           c->ttc.route_mode.push_back(TtcMode::General);
+                    else if (lo == "patch" || lo == "pick_patch" || lo == "pick-patch") c->ttc.route_mode.push_back(TtcMode::Patch);
+                    else if (lo == "refine" || lo == "synthesize" || lo == "synth")     c->ttc.route_mode.push_back(TtcMode::Refine);
+                    else { RAD_ERR("--ttc-route-mode invalid entry '%s'", lo.c_str()); return RAD_E_INVAL; }
+                }
+                at = end + 1;
+            }
+            if (c->ttc.route_mode.empty()) {
+                RAD_ERR("--ttc-route-mode requires at least one mode entry");
+                return RAD_E_INVAL;
+            }
+        }
+        else if (S("--ttc-patch-max-hunks"))   {
+            int64_t n = 5;
+            if (!num(1, 20, &n)) return RAD_E_INVAL;
+            c->ttc.patch_max_hunks = (int)n;
+        }
+        else if (S("--ttc-patch-max-delta"))   {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            char* e = nullptr;
+            const double d = std::strtod(v, &e);
+            if (e == v || *e || !(d >= 0.01 && d <= 0.50)) {
+                RAD_ERR("--ttc-patch-max-delta takes a ratio in [0.01, 0.50] -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+            c->ttc.patch_max_delta = (float)d;
         }
         else if (S("--max-model-len"))         { if (!num(0, INT64_MAX, &c->max_ctx)) return RAD_E_INVAL; }
         else if (S("--rope-scaling")) {
@@ -2049,6 +2103,7 @@ const ShowRow kShow[] = {
               case TtcMode::Auto:    return std::string("auto");
               case TtcMode::Math:    return std::string("math");
               case TtcMode::General: return std::string("general");
+              case TtcMode::Patch:   return std::string("patch");
               case TtcMode::Refine:  return std::string("refine");
               default:               return std::string("off");
           } } },
@@ -2071,6 +2126,23 @@ const ShowRow kShow[] = {
               s += rn;
           }
           return s; } },
+    { "--ttc-route-mode",     [](const Config& c) {
+          if (c.ttc.route_mode.empty()) return std::string("(from control vector / auto)");
+          std::string s;
+          for (TtcMode m : c.ttc.route_mode) {
+              if (!s.empty()) s += ",";
+              switch (m) {
+                  case TtcMode::Auto:    s += "auto"; break;
+                  case TtcMode::Math:    s += "math"; break;
+                  case TtcMode::General: s += "general"; break;
+                  case TtcMode::Patch:   s += "patch"; break;
+                  case TtcMode::Refine:  s += "refine"; break;
+                  default:               s += "off"; break;
+              }
+          }
+          return s; } },
+    { "--ttc-patch-max-hunks",[](const Config& c) { return num(c.ttc.patch_max_hunks); } },
+    { "--ttc-patch-max-delta",[](const Config& c) { return std::to_string(c.ttc.patch_max_delta); } },
     { "--max-model-len",      [](const Config& c) {
           return c.max_ctx ? num(c.max_ctx) : std::string("0 (the model's training context)"); } },
     { "--rope-scaling",       [](const Config& c) { return or_none(c.rope_scaling, "the checkpoint's own"); } },

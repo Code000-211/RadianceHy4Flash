@@ -1,6 +1,7 @@
 /* cvec.cpp -- loading and validating a GGUF control vector (core/cvec.h). The reader is
  * core/text/gguf.cpp, which maps the file and sizes its tensors. */
 #include "cvec.h"
+#include "rad_core.h"
 
 #include "text/gguf.h"
 
@@ -193,6 +194,7 @@ struct PackageJson {
     std::vector<float>   cast_bias;
     std::vector<int32_t> cast_rmap;
     std::vector<std::string> cast_route_names;
+    std::vector<TtcMode>     cast_ttc_route_mode;
     /* CAST v3 expert geometry & OOD router metadata (optional). */
     std::vector<int32_t>            cast_expert_mode;
     std::vector<bool>               cast_expert_has_proj;
@@ -550,6 +552,30 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
                 if (const auto rn = cj->find("route_names"); rn != cj->end() && rn->is_array()) {
                     for (const auto& nm : *rn)
                         if (nm.is_string()) out->cast_route_names.push_back(nm.get<std::string>());
+                }
+                if (const auto trm = cj->find("ttc_route_mode"); trm != cj->end() && !trm->is_null()) {
+                    if (!trm->is_array()) {
+                        *why = "control vector " + path + ": cast.ttc_route_mode must be an array of mode strings";
+                        return RAD_E_INVAL;
+                    }
+                    for (const auto& v : *trm) {
+                        if (!v.is_string()) {
+                            *why = "control vector " + path + ": cast.ttc_route_mode entries must be strings";
+                            return RAD_E_INVAL;
+                        }
+                        std::string lo = v.get<std::string>();
+                        for (char& ch : lo) ch = (char) std::tolower((unsigned char) ch);
+                        if      (lo == "off" || lo == "none" || lo == "false" || lo == "0") out->cast_ttc_route_mode.push_back(TtcMode::Off);
+                        else if (lo == "auto")                                              out->cast_ttc_route_mode.push_back(TtcMode::Auto);
+                        else if (lo == "math")                                              out->cast_ttc_route_mode.push_back(TtcMode::Math);
+                        else if (lo == "general" || lo == "code")                           out->cast_ttc_route_mode.push_back(TtcMode::General);
+                        else if (lo == "patch" || lo == "pick_patch" || lo == "pick-patch") out->cast_ttc_route_mode.push_back(TtcMode::Patch);
+                        else if (lo == "refine" || lo == "synthesize" || lo == "synth")     out->cast_ttc_route_mode.push_back(TtcMode::Refine);
+                        else {
+                            *why = "control vector " + path + ": invalid cast.ttc_route_mode entry '" + lo + "'";
+                            return RAD_E_INVAL;
+                        }
+                    }
                 }
                 auto parse_think_exit_obj = [&](const Json& te, const std::string& pfx,
                                                 CastThinkExitConfig* cfg) -> int {
@@ -973,6 +999,11 @@ int control_vector_load(const std::string& path, const std::string& arch, int64_
             out->cast_think_after  = pj.cast_think_after;
             out->cast_min_margin   = pj.cast_min_margin;
             out->cast_route_names  = pj.cast_route_names;
+            if (!pj.cast_ttc_route_mode.empty()) {
+                if ((int64_t) pj.cast_ttc_route_mode.size() != n_routes)
+                    return fail("control vector " + path + ": cast.ttc_route_mode length must equal n_routes");
+                out->cast_ttc_route_mode = pj.cast_ttc_route_mode;
+            }
             out->cast_think_exit           = pj.cast_think_exit;
             out->cast_think_exit_by_effort = pj.cast_think_exit_by_effort;
 

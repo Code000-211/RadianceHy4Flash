@@ -36,6 +36,8 @@
 
 namespace rad {
 
+enum class TtcMode : uint8_t;
+
 /* Stage-2 Zero-KV `</think>` sampler logit-bias exit (ported from PR #762/#772).
  * Operates purely on sampler logits while `in_think && t_think >= min_think_tokens` using a
  * token safety ceiling (`max_think_tokens`) and/or adaptive `reserve_output_tokens`, never
@@ -154,6 +156,10 @@ struct ControlVector {
     int64_t              cast_think_after  = 24;
     float                cast_min_margin   = 0.0f;
     std::vector<std::string> cast_route_names;
+    /* Optional per-route TTC execution mode overrides from `cast.ttc_route_mode` (host-side only,
+     * zero impact on cast_salt or GPU buffers). */
+    std::vector<TtcMode>     cast_ttc_route_mode;
+    bool has_cast_ttc_route_mode() const { return !cast_ttc_route_mode.empty(); }
 
     /* CAST v3 optional expert geometry & OOD router fields (empty / 0 when unused = v1/v2 compat). */
     std::vector<int32_t> cast_expert_mode;     /* [cast_n_experts] RAD_STEER_* */
